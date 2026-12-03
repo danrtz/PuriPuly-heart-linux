@@ -3,7 +3,12 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 #[cfg(any(windows, test))]
 use std::ffi::{CStr, CString};
+#[cfg(windows)]
+use std::rc::Rc;
 
+#[cfg(all(windows, test))]
+#[path = "openvr_session_tests.rs"]
+mod session_tests;
 use thiserror::Error;
 #[cfg(windows)]
 use windows::core::Interface;
@@ -136,7 +141,7 @@ impl OverlayPlacementApi for OpenVrPlacementApi<'_> {
             .SetOverlayWidthInMeters
             .ok_or_else(missing_overlay_method("SetOverlayWidthInMeters"))?;
         let error = unsafe { set_width(self.overlay_handle, width_meters) };
-        map_overlay_init_error(self.overlay_api, "SetOverlayWidthInMeters", error)
+        map_overlay_error("calibration", error)
     }
 
     fn set_hmd_relative_transform(&mut self, transform: [[f32; 4]; 3]) -> Result<(), OpenVrError> {
@@ -154,11 +159,7 @@ impl OverlayPlacementApi for OpenVrPlacementApi<'_> {
                 &mut transform,
             )
         };
-        map_overlay_init_error(
-            self.overlay_api,
-            "SetOverlayTransformTrackedDeviceRelative",
-            error,
-        )
+        map_overlay_error("calibration", error)
     }
 }
 
@@ -290,6 +291,21 @@ pub enum OpenVrError {
     #[cfg_attr(target_os = "linux", error("OpenXR calibration failed: {0}"))]
     #[cfg_attr(not(target_os = "linux"), error("openvr calibration failed: {0}"))]
     Calibration(String),
+    #[error("native OpenVR failure: {0}")]
+    Native(crate::runtime_diagnostics::NativeFailure),
+}
+
+impl OpenVrError {
+    pub fn native_failure(&self) -> crate::runtime_diagnostics::NativeFailure {
+        use crate::runtime_diagnostics::NativeFailure;
+        match self {
+            Self::Init(_) => NativeFailure::new("openvr_init", None),
+            Self::AdapterSelection(_) => NativeFailure::new("adapter_selection", None),
+            Self::Submit(_) => NativeFailure::new("submit", None),
+            Self::Calibration(_) => NativeFailure::new("calibration", None),
+            Self::Native(failure) => *failure,
+        }
+    }
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -297,9 +313,8 @@ pub enum OpenVrError {
 enum OpenVrBackgroundInitError {
     #[error("SteamVR runtime is not running")]
     NoServerForBackgroundApp,
-    #[cfg_attr(target_os = "linux", error("OpenXR initialization failed: {0}"))]
-    #[cfg_attr(not(target_os = "linux"), error("openvr init failed: {0}"))]
-    Init(String),
+    #[error("openvr init failed: {0}")]
+    Init(crate::runtime_diagnostics::NativeFailure),
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -311,9 +326,8 @@ pub(crate) enum OpenVrStartupPreflightError {
     SteamVrNotRunning,
     #[error("VR headset not found")]
     HmdNotFound,
-    #[cfg_attr(target_os = "linux", error("OpenXR initialization failed: {0}"))]
-    #[cfg_attr(not(target_os = "linux"), error("openvr init failed: {0}"))]
-    Init(String),
+    #[error("openvr init failed: {0}")]
+    Init(crate::runtime_diagnostics::NativeFailure),
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -595,6 +609,26 @@ pub struct OpenVrOverlay {
 }
 
 impl OpenVrOverlay {
+    pub fn in_session(
+        session: &OpenVrSession,
+        surface_identity: &str,
+    ) -> Result<Self, OpenVrError> {
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                backend: OpenVrBackend::Windows(WindowsOpenVrOverlay::in_session(
+                    session.inner.clone(),
+                    surface_identity,
+                )?),
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (session, surface_identity);
+            Err(OpenVrError::Init("OpenVR requires Windows".into()))
+        }
+    }
+
     pub fn new(overlay_instance_id: &str) -> Result<Self, OpenVrError> {
         Ok(Self {
             backend: OpenVrBackend::new(overlay_instance_id)?,
@@ -603,6 +637,110 @@ impl OpenVrOverlay {
 
     pub fn output_adapter(&self) -> OpenVrOutputAdapter {
         self.backend.output_adapter()
+    }
+
+    pub fn set_tracked_presentation(
+        &mut self,
+        device: u32,
+        transform: [[f32; 4]; 3],
+        width: f32,
+        alpha: f32,
+    ) -> Result<(), OpenVrError> {
+        #[cfg(windows)]
+        {
+            let OpenVrBackend::Windows(overlay) = &mut self.backend;
+            let presentation = (device, transform, width, alpha);
+            if overlay.tracked_presentation == Some(presentation) {
+                return Ok(());
+            }
+            overlay.tracked_presentation = None;
+            overlay.card_presentation = None;
+            let api = overlay.overlay_api();
+            let set_transform =
+                api.SetOverlayTransformTrackedDeviceRelative
+                    .ok_or_else(missing_overlay_method(
+                        "SetOverlayTransformTrackedDeviceRelative",
+                    ))?;
+            let set_width = api
+                .SetOverlayWidthInMeters
+                .ok_or_else(missing_overlay_method("SetOverlayWidthInMeters"))?;
+            let set_alpha = api
+                .SetOverlayAlpha
+                .ok_or_else(missing_overlay_method("SetOverlayAlpha"))?;
+            let mut matrix = openvr_sys::HmdMatrix34_t { m: transform };
+            for error in unsafe {
+                [
+                    set_transform(overlay.overlay_handle, device, &mut matrix),
+                    set_width(overlay.overlay_handle, width),
+                    set_alpha(overlay.overlay_handle, alpha),
+                ]
+            } {
+                map_overlay_error("calibration", error)?;
+            }
+            overlay.applied_placement_policy = None;
+            overlay.tracked_presentation = Some(presentation);
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (device, transform, width, alpha);
+            Err(OpenVrError::Init("OpenVR requires Windows".into()))
+        }
+    }
+
+    pub fn set_card_presentation(
+        &mut self,
+        device: Option<u32>,
+        transform: [[f32; 4]; 3],
+        width: f32,
+        alpha: f32,
+        texel_aspect: f32,
+        bounds: [f32; 4],
+    ) -> Result<(), OpenVrError> {
+        #[cfg(windows)]
+        {
+            let OpenVrBackend::Windows(overlay) = &mut self.backend;
+            let presentation = (device, transform, width, alpha, texel_aspect, bounds);
+            if overlay.card_presentation == Some(presentation) {
+                return Ok(());
+            }
+            overlay.card_presentation = None;
+            overlay.tracked_presentation = None;
+            overlay.applied_placement_policy = None;
+            let api = overlay.overlay_api();
+            let mut matrix = openvr_sys::HmdMatrix34_t { m: transform };
+            let error = unsafe {
+                if let Some(device) = device {
+                    api.SetOverlayTransformTrackedDeviceRelative
+                        .ok_or_else(missing_overlay_method("SetOverlayTransformTrackedDeviceRelative"))?
+                        (overlay.overlay_handle, device, &mut matrix)
+                } else {
+                    api.SetOverlayTransformAbsolute
+                        .ok_or_else(missing_overlay_method("SetOverlayTransformAbsolute"))?
+                        (overlay.overlay_handle, openvr_sys::ETrackingUniverseOrigin_TrackingUniverseStanding, &mut matrix)
+                }
+            };
+            map_overlay_error("calibration", error)?;
+            let [uMin, vMin, uMax, vMax] = bounds;
+            let mut bounds = openvr_sys::VRTextureBounds_t { uMin, vMin, uMax, vMax };
+            for error in unsafe {
+                [
+                    api.SetOverlayWidthInMeters.ok_or_else(missing_overlay_method("SetOverlayWidthInMeters"))?(overlay.overlay_handle, width),
+                    api.SetOverlayAlpha.ok_or_else(missing_overlay_method("SetOverlayAlpha"))?(overlay.overlay_handle, alpha),
+                    api.SetOverlayTexelAspect.ok_or_else(missing_overlay_method("SetOverlayTexelAspect"))?(overlay.overlay_handle, texel_aspect),
+                    api.SetOverlayTextureBounds.ok_or_else(missing_overlay_method("SetOverlayTextureBounds"))?(overlay.overlay_handle, &mut bounds),
+                ]
+            } {
+                map_overlay_error("calibration", error)?;
+            }
+            overlay.card_presentation = Some(presentation);
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (device, transform, width, alpha, texel_aspect, bounds);
+            Err(OpenVrError::Init("OpenVR requires Windows".into()))
+        }
     }
 }
 
@@ -648,6 +786,369 @@ impl OverlayFrameSubmitter for OpenVrOverlay {
     }
 }
 
+impl OverlayTextureSubmitter for OpenVrOverlay {
+    fn set_overlay_texture(&self, texture_handle: *mut c_void) -> Result<(), OpenVrError> {
+        match &self.backend {
+            #[cfg(windows)]
+            OpenVrBackend::Windows(overlay) => overlay.set_overlay_texture(texture_handle),
+            #[cfg(target_os = "linux")]
+            OpenVrBackend::Linux(_) => Err(OpenVrError::Submit("OpenXR takes rendered frames".into())),
+            #[cfg(not(any(windows, target_os = "linux")))]
+            OpenVrBackend::Test(overlay) => overlay.set_overlay_texture(texture_handle),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackedHand {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LegacyVrInput {
+    pub head: [[f32; 4]; 3],
+    pub left: [[f32; 4]; 3],
+    pub right: [[f32; 4]; 3],
+    pub left_handgrip: [[f32; 4]; 3],
+    pub right_handgrip: [[f32; 4]; 3],
+    pub reference_epoch: u64,
+    pub left_index: u32,
+    pub right_index: u32,
+    pub grip: bool,
+    pub right_grip: bool,
+}
+
+pub struct OpenVrSession {
+    #[cfg(windows)]
+    inner: Rc<WindowsOpenVrSession>,
+}
+
+impl OpenVrSession {
+    pub fn new() -> Result<Self, OpenVrError> {
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                inner: Rc::new(WindowsOpenVrSession::new()?),
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            Err(OpenVrError::Init("OpenVR requires Windows".into()))
+        }
+    }
+
+    pub fn legacy_input(&self) -> Option<LegacyVrInput> {
+        #[cfg(windows)]
+        {
+            self.inner.legacy_input()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    pub fn wrist_reference(&self) -> Option<crate::photo::calibration::WristReference> {
+        #[cfg(windows)]
+        {
+            let references = self.inner.hand_references.borrow();
+            let hand = references.hands[1].as_ref()?;
+            Some(crate::photo::calibration::WristReference {
+                model: hand.model.to_str().ok()?.to_owned(),
+                serial: hand.serial.to_str().ok()?.to_owned(),
+                handgrip_transform: hand.transform,
+            })
+        }
+        #[cfg(not(windows))]
+        { None }
+    }
+
+    pub fn wrist_reference_matches(&self, reference: &crate::photo::calibration::WristReference) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner.hand_references.borrow().hands[1].as_ref().is_some_and(|hand| {
+                hand.model.to_bytes() == reference.model.as_bytes()
+                    && hand.serial.to_bytes() == reference.serial.as_bytes()
+                    && hand.transform == reference.handgrip_transform
+            })
+        }
+        #[cfg(not(windows))]
+        { let _ = reference; false }
+    }
+
+    pub fn pulse(&self, hand: TrackedHand) -> bool {
+        #[cfg(windows)]
+        {
+            let api = unsafe { &*self.inner.system_api };
+            let Some(input) = self.inner.legacy_input() else {
+                return false;
+            };
+            let index = match hand {
+                TrackedHand::Left => input.left_index,
+                TrackedHand::Right => input.right_index,
+            };
+            let Some(pulse) = api.TriggerHapticPulse else {
+                return false;
+            };
+            unsafe {
+                pulse(index, 0, 900);
+            }
+            true
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = hand;
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
+struct OpenVrRuntimeLease {
+    shutdown: fn(),
+}
+
+#[cfg(windows)]
+impl Drop for OpenVrRuntimeLease {
+    fn drop(&mut self) {
+        (self.shutdown)();
+    }
+}
+
+#[cfg(windows)]
+struct HandReference {
+    index: u32,
+    model: CString,
+    serial: CString,
+    transform: [[f32; 4]; 3],
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct PhotoHandReferences {
+    initialized: bool,
+    render_models: Option<*mut openvr_sys::VR_IVRRenderModels_FnTable>,
+    hands: [Option<HandReference>; 2],
+    epoch: u64,
+}
+
+#[cfg(windows)]
+impl PhotoHandReferences {
+    fn invalidate(&mut self) {
+        if self.hands.iter().any(Option::is_some) {
+            self.hands = [None, None];
+            self.epoch += 1;
+        }
+    }
+
+    fn sample(
+        &mut self,
+        api: &openvr_sys::VR_IVRSystem_FnTable,
+        indices: [u32; 2],
+        states: &mut [openvr_sys::VRControllerState_t; 2],
+    ) -> Option<([[[f32; 4]; 3]; 2], u64)> {
+        if !self.initialized {
+            self.initialized = true;
+            self.render_models = initialize_render_models_api().ok();
+        }
+        let render_models = unsafe { &*self.render_models? };
+        let component_state = render_models.GetComponentState?;
+        let property = api.GetStringTrackedDeviceProperty?;
+        let controller_state = api.GetControllerState?;
+        for (hand, index) in indices.into_iter().enumerate() {
+            let mut model = std::mem::MaybeUninit::<
+                [i8; openvr_sys::k_unMaxPropertyStringSize as usize],
+            >::uninit();
+            let mut serial = std::mem::MaybeUninit::<
+                [i8; openvr_sys::k_unMaxPropertyStringSize as usize],
+            >::uninit();
+            let read = |name, buffer: *mut i8| {
+                let mut error = openvr_sys::ETrackedPropertyError_TrackedProp_Success;
+                let length = unsafe {
+                    property(
+                        index,
+                        name,
+                        buffer,
+                        openvr_sys::k_unMaxPropertyStringSize,
+                        &mut error,
+                    )
+                } as usize;
+                (error == openvr_sys::ETrackedPropertyError_TrackedProp_Success
+                    && length > 1
+                    && length <= openvr_sys::k_unMaxPropertyStringSize as usize)
+                    .then_some(length)
+            };
+            let model_len = read(
+                openvr_sys::ETrackedDeviceProperty_Prop_RenderModelName_String,
+                model.as_mut_ptr().cast(),
+            )?;
+            let serial_len = read(
+                openvr_sys::ETrackedDeviceProperty_Prop_SerialNumber_String,
+                serial.as_mut_ptr().cast(),
+            )?;
+            let model = CStr::from_bytes_with_nul(unsafe {
+                std::slice::from_raw_parts(model.as_ptr().cast::<u8>(), model_len)
+            })
+            .ok()?;
+            let serial = CStr::from_bytes_with_nul(unsafe {
+                std::slice::from_raw_parts(serial.as_ptr().cast::<u8>(), serial_len)
+            })
+            .ok()?;
+            if !unsafe {
+                controller_state(
+                    index,
+                    &mut states[hand],
+                    std::mem::size_of_val(&states[hand]) as u32,
+                )
+            } {
+                return None;
+            }
+            let mut mode = openvr_sys::RenderModel_ControllerMode_State_t::default();
+            let mut component = openvr_sys::RenderModel_ComponentState_t::default();
+            if !unsafe {
+                component_state(
+                    model.as_ptr().cast_mut(),
+                    c"handgrip".as_ptr().cast_mut(),
+                    &mut states[hand],
+                    &mut mode,
+                    &mut component,
+                )
+            } || !crate::photo::interaction::valid_transform(
+                component.mTrackingToComponentLocal.m,
+            ) {
+                return None;
+            }
+            let transform = component.mTrackingToComponentLocal.m;
+            match &mut self.hands[hand] {
+                Some(cached)
+                    if cached.index == index
+                        && cached.model.as_c_str() == model
+                        && cached.serial.as_c_str() == serial =>
+                {
+                    if cached.transform != transform {
+                        cached.transform = transform;
+                        self.epoch += 1;
+                    }
+                }
+                entry => {
+                    *entry = Some(HandReference {
+                        index,
+                        model: model.to_owned(),
+                        serial: serial.to_owned(),
+                        transform,
+                    });
+                    self.epoch += 1;
+                }
+            }
+        }
+        Some((
+            [
+                self.hands[0].as_ref()?.transform,
+                self.hands[1].as_ref()?.transform,
+            ],
+            self.epoch,
+        ))
+    }
+}
+
+#[cfg(windows)]
+struct WindowsOpenVrSession {
+    overlay_api: *mut openvr_sys::VR_IVROverlay_FnTable,
+    system_api: *mut openvr_sys::VR_IVRSystem_FnTable,
+    compositor_api: Option<*mut openvr_sys::VR_IVRCompositor_FnTable>,
+    output_adapter: OpenVrOutputAdapter,
+    hand_references: RefCell<PhotoHandReferences>,
+    _runtime: OpenVrRuntimeLease,
+}
+
+#[cfg(windows)]
+impl WindowsOpenVrSession {
+    fn new() -> Result<Self, OpenVrError> {
+        let runtime = initialize_overlay_runtime()?;
+        let overlay_api = initialize_overlay_api()?;
+        let system_api = initialize_system_api()?;
+        let compositor_api = initialize_compositor_api().ok();
+        let output_adapter = identify_openvr_output_adapter(unsafe { &*system_api })?;
+        Ok(Self {
+            overlay_api,
+            system_api,
+            compositor_api,
+            output_adapter,
+            hand_references: RefCell::new(PhotoHandReferences::default()),
+            _runtime: runtime,
+        })
+    }
+
+    fn legacy_input(&self) -> Option<LegacyVrInput> {
+        let input = self.sample_legacy_input();
+        if input.is_none() {
+            self.hand_references.borrow_mut().invalidate();
+        }
+        input
+    }
+
+    fn sample_legacy_input(&self) -> Option<LegacyVrInput> {
+        let api = unsafe { &*self.system_api };
+        if api
+            .IsInputAvailable
+            .is_some_and(|available| !unsafe { available() })
+        {
+            return None;
+        }
+        let role = api.GetTrackedDeviceIndexForControllerRole?;
+        let left_index =
+            unsafe { role(openvr_sys::ETrackedControllerRole_TrackedControllerRole_LeftHand) };
+        let right_index =
+            unsafe { role(openvr_sys::ETrackedControllerRole_TrackedControllerRole_RightHand) };
+        if left_index == right_index
+            || left_index == 0
+            || right_index == 0
+            || left_index >= openvr_sys::k_unMaxTrackedDeviceCount
+            || right_index >= openvr_sys::k_unMaxTrackedDeviceCount
+        {
+            return None;
+        }
+        let mut poses = [openvr_sys::TrackedDevicePose_t::default();
+            openvr_sys::k_unMaxTrackedDeviceCount as usize];
+        unsafe {
+            api.GetDeviceToAbsoluteTrackingPose?(
+                openvr_sys::ETrackingUniverseOrigin_TrackingUniverseStanding,
+                0.0,
+                poses.as_mut_ptr(),
+                poses.len() as u32,
+            );
+        }
+        let pose = |index: u32| {
+            let pose = &poses[index as usize];
+            (pose.bDeviceIsConnected
+                && pose.bPoseIsValid
+                && crate::photo::interaction::valid_transform(pose.mDeviceToAbsoluteTracking.m))
+            .then_some(pose.mDeviceToAbsoluteTracking.m)
+        };
+        let head = pose(0)?;
+        let left = pose(left_index)?;
+        let right = pose(right_index)?;
+        let mut states = [openvr_sys::VRControllerState_t::default(); 2];
+        let ([left_handgrip, right_handgrip], reference_epoch) = self
+            .hand_references
+            .borrow_mut()
+            .sample(api, [left_index, right_index], &mut states)?;
+        Some(LegacyVrInput {
+            head,
+            left,
+            right,
+            left_handgrip,
+            right_handgrip,
+            reference_epoch,
+            left_index,
+            right_index,
+            grip: states[0].ulButtonPressed & (1u64 << openvr_sys::EVRButtonId_k_EButton_Grip) != 0,
+            right_grip: states[1].ulButtonPressed & (1u64 << openvr_sys::EVRButtonId_k_EButton_Grip) != 0,
+        })
+    }
+}
+
 enum OpenVrBackend {
     #[cfg(windows)]
     Windows(WindowsOpenVrOverlay),
@@ -680,9 +1181,8 @@ impl OpenVrPreflightApi for WindowsOpenVrPreflightApi {
         if init_error == openvr_sys::EVRInitError_VRInitError_Init_NoServerForBackgroundApp {
             return Err(OpenVrBackgroundInitError::NoServerForBackgroundApp);
         }
-        Err(OpenVrBackgroundInitError::Init(format!(
-            "VR_InitInternal failed: {}",
-            vr_init_error_name(init_error)
+        Err(OpenVrBackgroundInitError::Init(crate::runtime_diagnostics::NativeFailure::new(
+            "openvr_init", Some(init_error as i32),
         )))
     }
 
@@ -856,25 +1356,27 @@ struct WindowsOpenVrOverlay {
     overlay_handle: openvr_sys::VROverlayHandle_t,
     placement_policy: OverlayPlacementPolicy,
     applied_placement_policy: Option<OverlayPlacementPolicy>,
+    tracked_presentation: Option<(u32, [[f32; 4]; 3], f32, f32)>,
+    card_presentation: Option<(Option<u32>, [[f32; 4]; 3], f32, f32, f32, [f32; 4])>,
     visible: bool,
     output_adapter: OpenVrOutputAdapter,
+    _session: Rc<WindowsOpenVrSession>,
 }
 
 #[cfg(windows)]
 impl WindowsOpenVrOverlay {
     fn new(overlay_instance_id: &str) -> Result<Self, OpenVrError> {
-        let overlay_api = initialize_overlay_api()?;
-        let system_api = initialize_system_api()?;
-        let compositor_api = initialize_compositor_api().ok();
-        let output_adapter = match identify_openvr_output_adapter(unsafe { &*system_api }) {
-            Ok(adapter) => adapter,
-            Err(error) => {
-                unsafe {
-                    openvr_sys::VR_ShutdownInternal();
-                }
-                return Err(error);
-            }
-        };
+        Self::in_session(Rc::new(WindowsOpenVrSession::new()?), overlay_instance_id)
+    }
+
+    fn in_session(
+        session: Rc<WindowsOpenVrSession>,
+        overlay_instance_id: &str,
+    ) -> Result<Self, OpenVrError> {
+        let overlay_api = session.overlay_api;
+        let system_api = session.system_api;
+        let compositor_api = session.compositor_api;
+        let output_adapter = session.output_adapter.clone();
         let overlay_handle = create_overlay_handle(overlay_api, overlay_instance_id)?;
 
         let mut instance = Self {
@@ -884,8 +1386,11 @@ impl WindowsOpenVrOverlay {
             overlay_handle,
             placement_policy: OverlayPlacementPolicy::default(),
             applied_placement_policy: None,
+            tracked_presentation: None,
+            card_presentation: None,
             visible: false,
             output_adapter,
+            _session: session,
         };
         instance.configure_overlay()?;
         Ok(instance)
@@ -901,7 +1406,7 @@ impl WindowsOpenVrOverlay {
             .SetOverlayRenderingPid
             .ok_or_else(missing_overlay_method("SetOverlayRenderingPid"))?;
         let error = unsafe { set_overlay_rendering_pid(self.overlay_handle, std::process::id()) };
-        map_overlay_init_error(self.overlay_api(), "SetOverlayRenderingPid", error)?;
+        map_overlay_error("openvr_init", error)?;
 
         let set_overlay_flag = self
             .overlay_api()
@@ -914,7 +1419,7 @@ impl WindowsOpenVrOverlay {
                 true,
             )
         };
-        map_overlay_init_error(self.overlay_api(), "SetOverlayFlag", error)?;
+        map_overlay_error("openvr_init", error)?;
         self.apply_placement()
     }
 
@@ -924,7 +1429,7 @@ impl WindowsOpenVrOverlay {
             .ShowOverlay
             .ok_or_else(missing_overlay_method("ShowOverlay"))?;
         let error = unsafe { show_overlay(self.overlay_handle) };
-        map_overlay_init_error(self.overlay_api(), "ShowOverlay", error)
+        map_overlay_error("show_overlay", error)
     }
 
     fn hide_overlay(&self) -> Result<(), OpenVrError> {
@@ -933,7 +1438,7 @@ impl WindowsOpenVrOverlay {
             .HideOverlay
             .ok_or_else(missing_overlay_method("HideOverlay"))?;
         let error = unsafe { hide_overlay(self.overlay_handle) };
-        map_overlay_init_error(self.overlay_api(), "HideOverlay", error)
+        map_overlay_error("hide_overlay", error)
     }
 
     fn overlay_api(&self) -> &openvr_sys::VR_IVROverlay_FnTable {
@@ -954,6 +1459,8 @@ impl WindowsOpenVrOverlay {
             return Ok(());
         }
         self.applied_placement_policy = None;
+        self.tracked_presentation = None;
+        self.card_presentation = None;
         self.placement_policy
             .apply(self.overlay_api(), self.overlay_handle)?;
         self.applied_placement_policy = Some(self.placement_policy.clone());
@@ -989,9 +1496,8 @@ impl WindowsOpenVrOverlay {
             .ok_or_else(missing_overlay_method("DestroyOverlay"))
             .and_then(|destroy| {
                 let error = unsafe { destroy(self.overlay_handle) };
-                map_overlay_init_error(self.overlay_api(), "DestroyOverlay", error)
+                map_overlay_error("cleanup_release", error)
             });
-        unsafe { openvr_sys::VR_ShutdownInternal() };
         self.overlay_api = std::ptr::null_mut();
         self.system_api = std::ptr::null_mut();
         self.compositor_api = None;
@@ -1151,6 +1657,7 @@ impl SpatialReanchorApi for WindowsOpenVrOverlay {
         origin: SpatialTrackingOrigin,
         transform: [[f32; 4]; 3],
     ) -> Result<(), OpenVrError> {
+        self.tracked_presentation = None;
         let set_transform = self
             .overlay_api()
             .SetOverlayTransformAbsolute
@@ -1163,7 +1670,7 @@ impl SpatialReanchorApi for WindowsOpenVrOverlay {
                 &mut transform,
             )
         };
-        map_overlay_submit_error(self.overlay_api(), "SetOverlayTransformAbsolute", error)
+        map_overlay_error("reanchor", error)
     }
 }
 
@@ -1201,20 +1708,20 @@ fn identify_openvr_output_adapter(
         HighPart: high,
     };
     let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }
-        .map_err(|_| OpenVrError::AdapterSelection("DXGI adapter factory unavailable".into()))?;
+        .map_err(|error| OpenVrError::Native(crate::runtime_diagnostics::NativeFailure::new("adapter_selection", Some(error.code().0))))?;
     let adapter: IDXGIAdapter = unsafe { factory.EnumAdapterByLuid(luid) }
-        .map_err(|_| OpenVrError::AdapterSelection("DXGI adapter lookup failed".into()))?;
+        .map_err(|error| OpenVrError::Native(crate::runtime_diagnostics::NativeFailure::new("adapter_selection", Some(error.code().0))))?;
     let description = unsafe { adapter.GetDesc() }
-        .map_err(|_| OpenVrError::AdapterSelection("output adapter identity unavailable".into()))?;
+        .map_err(|error| OpenVrError::Native(crate::runtime_diagnostics::NativeFailure::new("adapter_selection", Some(error.code().0))))?;
     let resolved_identity = AdapterIdentity::DxgiLuid {
         high: description.AdapterLuid.HighPart,
         low: description.AdapterLuid.LowPart,
     };
     let adapter1: IDXGIAdapter1 = adapter
         .cast()
-        .map_err(|_| OpenVrError::AdapterSelection("adapter classification unavailable".into()))?;
+        .map_err(|error| OpenVrError::Native(crate::runtime_diagnostics::NativeFailure::new("adapter_selection", Some(error.code().0))))?;
     let description1 = unsafe { adapter1.GetDesc1() }
-        .map_err(|_| OpenVrError::AdapterSelection("adapter classification unavailable".into()))?;
+        .map_err(|error| OpenVrError::Native(crate::runtime_diagnostics::NativeFailure::new("adapter_selection", Some(error.code().0))))?;
     validate_resolved_adapter(
         requested_identity,
         resolved_identity,
@@ -1275,7 +1782,7 @@ impl OverlayTextureSubmitter for WindowsOpenVrOverlay {
             eColorSpace: openvr_sys::EColorSpace_ColorSpace_Auto,
         };
         let error = unsafe { method(self.overlay_handle, &mut descriptor) };
-        map_overlay_submit_error(self.overlay_api(), "SetOverlayTexture", error)
+        map_overlay_error("submit_frame", error)
     }
 }
 
@@ -1341,7 +1848,7 @@ impl Drop for WindowsOpenVrOverlay {
 }
 
 #[cfg(windows)]
-fn initialize_overlay_api() -> Result<*mut openvr_sys::VR_IVROverlay_FnTable, OpenVrError> {
+fn initialize_overlay_runtime() -> Result<OpenVrRuntimeLease, OpenVrError> {
     let mut init_error = openvr_sys::EVRInitError_VRInitError_None;
     unsafe {
         openvr_sys::VR_InitInternal(
@@ -1350,24 +1857,32 @@ fn initialize_overlay_api() -> Result<*mut openvr_sys::VR_IVROverlay_FnTable, Op
         );
     }
     if init_error != openvr_sys::EVRInitError_VRInitError_None {
-        return Err(OpenVrError::Init(format!(
-            "VR_InitInternal failed: {}",
-            vr_init_error_name(init_error)
+        return Err(OpenVrError::Native(crate::runtime_diagnostics::NativeFailure::new(
+            "openvr_init", Some(init_error as i32),
         )));
     }
+    Ok(OpenVrRuntimeLease {
+        shutdown: shutdown_overlay_runtime,
+    })
+}
 
+#[cfg(windows)]
+fn shutdown_overlay_runtime() {
+    unsafe {
+        openvr_sys::VR_ShutdownInternal();
+    }
+}
+
+#[cfg(windows)]
+fn initialize_overlay_api() -> Result<*mut openvr_sys::VR_IVROverlay_FnTable, OpenVrError> {
     let overlay_interface_version = fn_table_interface_version(openvr_sys::IVROverlay_Version)?;
     let mut interface_error = openvr_sys::EVRInitError_VRInitError_None;
     let overlay_api = unsafe {
         openvr_sys::VR_GetGenericInterface(overlay_interface_version.as_ptr(), &mut interface_error)
     };
     if interface_error != openvr_sys::EVRInitError_VRInitError_None || overlay_api == 0 {
-        unsafe {
-            openvr_sys::VR_ShutdownInternal();
-        }
-        return Err(OpenVrError::Init(format!(
-            "VR_GetGenericInterface failed: {}",
-            vr_init_error_name(interface_error)
+        return Err(OpenVrError::Native(crate::runtime_diagnostics::NativeFailure::new(
+            "openvr_init", Some(interface_error as i32),
         )));
     }
 
@@ -1382,16 +1897,26 @@ fn initialize_system_api() -> Result<*mut openvr_sys::VR_IVRSystem_FnTable, Open
         openvr_sys::VR_GetGenericInterface(system_interface_version.as_ptr(), &mut interface_error)
     };
     if interface_error != openvr_sys::EVRInitError_VRInitError_None || system_api == 0 {
-        unsafe {
-            openvr_sys::VR_ShutdownInternal();
-        }
-        return Err(OpenVrError::Init(format!(
-            "VR_GetGenericInterface failed: {}",
-            vr_init_error_name(interface_error)
+        return Err(OpenVrError::Native(crate::runtime_diagnostics::NativeFailure::new(
+            "openvr_init", Some(interface_error as i32),
         )));
     }
 
     Ok(system_api as *mut openvr_sys::VR_IVRSystem_FnTable)
+}
+
+#[cfg(windows)]
+fn initialize_render_models_api() -> Result<*mut openvr_sys::VR_IVRRenderModels_FnTable, OpenVrError>
+{
+    let version = fn_table_interface_version(openvr_sys::IVRRenderModels_Version)?;
+    let mut error = openvr_sys::EVRInitError_VRInitError_None;
+    let api = unsafe { openvr_sys::VR_GetGenericInterface(version.as_ptr(), &mut error) };
+    if error != openvr_sys::EVRInitError_VRInitError_None || api == 0 {
+        return Err(OpenVrError::Native(crate::runtime_diagnostics::NativeFailure::new(
+            "openvr_init", Some(error as i32),
+        )));
+    }
+    Ok(api as *mut openvr_sys::VR_IVRRenderModels_FnTable)
 }
 
 #[cfg(windows)]
@@ -1406,9 +1931,8 @@ fn initialize_compositor_api() -> Result<*mut openvr_sys::VR_IVRCompositor_FnTab
         )
     };
     if interface_error != openvr_sys::EVRInitError_VRInitError_None || compositor_api == 0 {
-        return Err(OpenVrError::Init(format!(
-            "VR_GetGenericInterface (compositor) failed: {}",
-            vr_init_error_name(interface_error)
+        return Err(OpenVrError::Native(crate::runtime_diagnostics::NativeFailure::new(
+            "openvr_init", Some(interface_error as i32),
         )));
     }
 
@@ -1447,12 +1971,8 @@ fn create_overlay_handle(
         )
     };
     if error != openvr_sys::EVROverlayError_VROverlayError_None {
-        unsafe {
-            openvr_sys::VR_ShutdownInternal();
-        }
-        return Err(OpenVrError::Init(format!(
-            "CreateOverlay failed: {}",
-            overlay_error_name(unsafe { &*overlay_api }, error)
+        return Err(OpenVrError::Native(crate::runtime_diagnostics::NativeFailure::new(
+            "openvr_init", Some(error as i32),
         )));
     }
     Ok(handle)
@@ -1464,62 +1984,19 @@ fn missing_overlay_method(method_name: &'static str) -> impl FnOnce() -> OpenVrE
 }
 
 #[cfg(windows)]
-fn map_overlay_init_error(
-    overlay_api: &openvr_sys::VR_IVROverlay_FnTable,
-    method_name: &str,
+fn map_overlay_error(
+    stage: &'static str,
     error: openvr_sys::EVROverlayError,
 ) -> Result<(), OpenVrError> {
     if error == openvr_sys::EVROverlayError_VROverlayError_None {
         return Ok(());
     }
-    Err(OpenVrError::Init(format!(
-        "{method_name} failed: {}",
-        overlay_error_name(overlay_api, error)
+    Err(OpenVrError::Native(crate::runtime_diagnostics::NativeFailure::new(
+        stage, Some(error as i32),
     )))
 }
 
-#[cfg(windows)]
-fn map_overlay_submit_error(
-    overlay_api: &openvr_sys::VR_IVROverlay_FnTable,
-    method_name: &str,
-    error: openvr_sys::EVROverlayError,
-) -> Result<(), OpenVrError> {
-    if error == openvr_sys::EVROverlayError_VROverlayError_None {
-        return Ok(());
-    }
-    Err(OpenVrError::Submit(format!(
-        "{method_name} failed: {}",
-        overlay_error_name(overlay_api, error)
-    )))
-}
 
-#[cfg(windows)]
-fn overlay_error_name(
-    overlay_api: &openvr_sys::VR_IVROverlay_FnTable,
-    error: openvr_sys::EVROverlayError,
-) -> String {
-    let Some(get_error_name) = overlay_api.GetOverlayErrorNameFromEnum else {
-        return format!("code {error}");
-    };
-    let name = unsafe { get_error_name(error) };
-    if name.is_null() {
-        return format!("code {error}");
-    }
-    unsafe { CStr::from_ptr(name) }
-        .to_string_lossy()
-        .into_owned()
-}
-
-#[cfg(windows)]
-fn vr_init_error_name(error: openvr_sys::EVRInitError) -> String {
-    let name = unsafe { openvr_sys::VR_GetVRInitErrorAsSymbol(error) };
-    if name.is_null() {
-        return format!("code {error}");
-    }
-    unsafe { CStr::from_ptr(name) }
-        .to_string_lossy()
-        .into_owned()
-}
 
 #[cfg(test)]
 mod tests {
@@ -1541,7 +2018,7 @@ mod tests {
     enum FakeBackgroundInitResult {
         Ok,
         NoServer,
-        OtherError(&'static str),
+        OtherError(i32),
     }
 
     struct FakePreflightApi {
@@ -1626,8 +2103,8 @@ mod tests {
                 FakeBackgroundInitResult::NoServer => {
                     Err(OpenVrBackgroundInitError::NoServerForBackgroundApp)
                 }
-                FakeBackgroundInitResult::OtherError(message) => {
-                    Err(OpenVrBackgroundInitError::Init(message.to_string()))
+                FakeBackgroundInitResult::OtherError(code) => {
+                    Err(OpenVrBackgroundInitError::Init(crate::runtime_diagnostics::NativeFailure::new("openvr_init", Some(code))))
                 }
             }
         }
@@ -1667,9 +2144,9 @@ mod tests {
             ),
             (
                 true,
-                FakeBackgroundInitResult::OtherError("unexpected"),
+                FakeBackgroundInitResult::OtherError(301),
                 true,
-                Err(OpenVrStartupPreflightError::Init("unexpected".to_string())),
+                Err(OpenVrStartupPreflightError::Init(crate::runtime_diagnostics::NativeFailure::new("openvr_init", Some(301)))),
                 0,
             ),
             (true, FakeBackgroundInitResult::Ok, true, Ok(()), 1),

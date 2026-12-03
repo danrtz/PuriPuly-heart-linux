@@ -9,11 +9,14 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass
+from dataclasses import fields as dataclass_fields
 from datetime import datetime
 from itertools import islice
 from threading import RLock
 from uuid import uuid4
+
+import httpx
 
 from puripuly_heart.config.provider_values import STTProviderName
 from puripuly_heart.core.diagnostic_codes import (
@@ -26,13 +29,26 @@ from puripuly_heart.core.diagnostic_validation import (
     QWEN_FAILURE_NUMERIC_FIELDS,
     stt_startup_failure_code,
 )
+from puripuly_heart.core.first_party_http import is_cf_ray
 from puripuly_heart.core.lifecycle import LIFECYCLE_SHUTDOWN_PHASE_ORDER
 from puripuly_heart.core.local_asr.local_stt_assets import (
     LOCAL_QWEN_GPU_MODEL_ID,
     REQUIRED_CPU_LOCAL_STT_MODEL_IDS,
 )
-from puripuly_heart.core.messages import DIAGNOSTIC_CATEGORIES, SEVERITIES, ErrorDiagnostics
-from puripuly_heart.core.network_diagnostics import TRANSPORT_ENUM_FIELDS, TRANSPORT_NUMERIC_FIELDS
+from puripuly_heart.core.messages import (
+    DIAGNOSTIC_CATEGORIES,
+    DIAGNOSTIC_VISIBILITIES,
+    SEVERITIES,
+    DiagnosticCategory,
+    ErrorDiagnostics,
+)
+from puripuly_heart.core.network_diagnostics import (
+    TRANSPORT_ENUM_FIELDS,
+    TRANSPORT_NUMERIC_FIELDS,
+    classify_transport_error,
+    safe_transport_fields,
+    transport_exception_chain,
+)
 from puripuly_heart.core.openrouter.managed_operation_identity import is_valid_operation_id
 from puripuly_heart.core.qq_auth_diagnostics import ENUM_FIELDS as QQ_ENUM_FIELDS
 from puripuly_heart.core.qq_auth_diagnostics import STAGES as QQ_STAGES
@@ -42,6 +58,8 @@ DIAGNOSTIC_RECORD_MAX_BYTES = 4096
 DIAGNOSTIC_HISTORY_MAX_RECORDS = 256
 DIAGNOSTIC_HISTORY_MAX_BYTES = 512 * 1024
 DIAGNOSTIC_QUERY_MAX_RECORDS = 100
+DIAGNOSTIC_CAUSE_MAX_COUNT = 8
+DIAGNOSTIC_CAUSE_MAX_DEPTH = 3
 DIAGNOSTIC_RECORD_ATTRIBUTE = "_puripuly_heart_failure"
 DIAGNOSTIC_PROJECTION_ATTRIBUTE = "_puripuly_heart_failure_projection"
 DISPOSITIONS = frozenset(
@@ -74,6 +92,8 @@ _NUMERIC_FIELDS = (
             "winerror",
             "exit_code",
             "attempts",
+            "authorization_attempt",
+            "loopback_port",
             "count",
             "frame_count",
             "vad_sample_count",
@@ -119,6 +139,7 @@ _NUMERIC_FIELDS = _NUMERIC_FIELDS | frozenset(
 _NUMERIC_FIELDS = _NUMERIC_FIELDS | frozenset({"logging_oversized_rejected"})
 _NUMERIC_FIELDS = _NUMERIC_FIELDS | frozenset({"dropped"})
 _NUMERIC_FIELDS = _NUMERIC_FIELDS | frozenset({"pending_temporary_directories"})
+_NUMERIC_FIELDS = _NUMERIC_FIELDS | frozenset({"source_attempt"})
 _UNIT_INTERVAL_FIELDS = frozenset(
     {"speech_probability_min", "speech_probability_max", "speech_threshold"}
 )
@@ -144,6 +165,7 @@ _BOOLEAN_FIELDS = frozenset(
         "rollback_succeeded",
         "managed_secret_present",
         "token_present",
+        "client_id_reused",
         "opened",
         "frames_received",
         "silence_observed",
@@ -174,7 +196,38 @@ _ENUM_FIELDS = {
     **OPENAI_FAILURE_ENUM_FIELDS,
     **QWEN_FAILURE_ENUM_FIELDS,
     **{key: frozenset(values) for key, values in QQ_ENUM_FIELDS.items()},
+    "retry_outcome": frozenset({"succeeded", "failed", "cancelled"}),
+    "agent_endpoint": frozenset(
+        {"broker_token", "relay_classify", "relay_response", "relay_support"}
+    ),
+    "agent_failure": frozenset(
+        {
+            "edge_challenge",
+            "unexpected_html",
+            "unexpected_http_status",
+            "invalid_response",
+            "invalid_support_receipt",
+            "stream_interrupted",
+            "stream_invalid",
+        }
+    ),
+    "service_code": frozenset(
+        {
+            "service_authentication_failed",
+            "service_authentication_unavailable",
+            "service_rate_limited",
+            "service_turn_exhausted",
+            "service_busy",
+            "request_too_large",
+            "service_allowance_exhausted",
+            "service_shutdown",
+            "unsupported_protocol",
+        }
+    ),
+    "source_kind": frozenset({"huggingface", "huggingface_mirror", "modelscope", "local"}),
+    "backend": frozenset({"cpu", "gpu"}),
     "channel": frozenset({"self", "peer"}),
+    "channel_availability": frozenset({"continue", "recovering", "unavailable"}),
     "audio_failure_code": AUDIO_DIAGNOSE_FAILURE_CODES | {"none"},
     "audio_restore_self": frozenset(
         {"not_needed", "restored", "skipped", "failed", "cleanup_pending"}
@@ -342,6 +395,7 @@ _ENUM_FIELDS = {
             "RuntimeLoggingService",
             "ApplicationShutdownCoordinator",
             "ApplicationControlHost",
+            "TranslatorApp",
         }
     ),
     "callback_name": frozenset(
@@ -358,6 +412,7 @@ _ENUM_FIELDS = {
             "emit_diagnostic",
             "freeze",
             "drain_and_close",
+            "settle_window_theme_write",
         }
     ),
     "delivery_ack_status": frozenset(QQ_ENUM_FIELDS["ack_status"]),
@@ -412,6 +467,7 @@ _COMPONENTS = frozenset(
         "application_runtime_logging",
         "provider.stt",
         "provider.llm",
+        "provider.photo",
         "provider.openrouter.auth",
         "provider.runtime",
         "capture.self",
@@ -444,10 +500,28 @@ _COMPONENTS = frozenset(
         "managed_usage",
         "managed_auth",
         "translation.turn",
+        "translation_request",
         "managed_connection_auth",
         "qq_managed_auth",
         "manual_typing",
         "local_asr_provisioning",
+        "clipboard",
+        "updater",
+        "ui.foundation",
+        "headless.presentation",
+        "control.transport",
+        "lifecycle.scope",
+        "lifecycle.shutdown",
+        "ui_audio_settings",
+        "ui_i18n",
+        "ui_model_assets",
+        "ui_application",
+        "gui_launcher",
+        "api_key_verification",
+        "model_assets",
+        "settings_projection",
+        "telemetry",
+        "managed_openrouter_release",
     }
 )
 _BOUNDARIES = (
@@ -480,6 +554,65 @@ _BOUNDARIES = (
             "source_read",
             "probe",
             "translate",
+            "translation_probe",
+            "agent_tool",
+            "support_report",
+            "agent_chat",
+            "tool_dispatch",
+            "bundle",
+            "upload",
+            "response",
+            "watcher_start",
+            "watcher_stop",
+            "clipboard_read",
+            "clipboard_callback",
+            "clipboard_cleanup",
+            "clipboard_loop",
+            "clipboard_submit",
+            "submit_drain",
+            "update_check",
+            "page_task",
+            "shutdown_task",
+            "control_request",
+            "fallback_commit",
+            "task_done",
+            "close_callback",
+            "host_api_enumeration",
+            "microphone_enumeration",
+            "desktop_output_enumeration",
+            "desktop_output_cleanup",
+            "bundle_load",
+            "locale_discovery",
+            "message_format",
+            "asset_operation",
+            "model_list_scroll",
+            "star_prompt",
+            "usage_refresh",
+            "runtime_preparation",
+            "discord_auth",
+            "discord_translation_start",
+            "managed_auth_admission",
+            "window_center",
+            "window_hide",
+            "save_window_theme",
+            "ui_task_cleanup",
+            "startup_cleanup",
+            "update_notification",
+            "gui_startup",
+            "gui_runtime",
+            "gui_cleanup",
+            "secret_save",
+            "cpu_install",
+            "gpu_install",
+            "gemma_install",
+            "download",
+            "remove",
+            "render_settings",
+            "refresh_settings_after_openrouter_pkce_success",
+            "telemetry_send",
+            "telemetry_persist",
+            "telemetry_notification",
+            "managed_delivery_store",
             "installation",
             "save",
             "settings_save",
@@ -694,6 +827,10 @@ _BOUNDARIES = (
             "persist_qq_pending_delivery_ack",
             "persist_recovered_managed_claim_source",
             "preflight_managed_identity",
+            "photo_broker_access",
+            "photo_broker_token",
+            "photo_relay",
+            "photo_relay_allowance",
             "qq_assert",
             "recover_managed_operation",
             "recover_qq_managed_key_delivery",
@@ -785,9 +922,220 @@ _ENUM_FIELDS.update(
         "phase": _BOUNDARIES,
         "primary_failure_reason": _NATIVE_REASONS,
         "cleanup_failure_reason": _NATIVE_REASONS,
-        "cleanup_stage": frozenset({"process_terminate", "cleanup"}),
+        "cleanup_stage": _ENUM_FIELDS["cleanup_stage"] | {"cleanup"},
     }
 )
+_NUMERIC_FIELDS = _NUMERIC_FIELDS | frozenset(
+    {"native_status", "native_code", "requested_channels"}
+)
+_COMPONENTS = _COMPONENTS | frozenset(
+    {
+        "github_star_prompt",
+        "control.host",
+        "recognition_probe",
+        "secret_store",
+        "overlay_application",
+    }
+)
+_BOUNDARIES = _BOUNDARIES | frozenset(
+    {
+        "state_delivery",
+        "diagnostic_delivery",
+        "inspection",
+        "error_presented",
+        "launch_prompt",
+        "translation_success",
+        "prompt_persist",
+        "prompt_rollback",
+        "endpoint_close",
+        "host_start",
+        "host_close",
+        "readiness_cleanup",
+        "capture_observer",
+        "capture_background",
+        "routing_observer",
+        "observe",
+        "recognition_probe",
+        "process_lifecycle",
+        "diagnostic_sink",
+        "preflight_managed_auth_claim",
+        "avatar_query",
+        "host_info",
+        "discovery_monitor",
+        "unadvertise_receiver",
+        "receiver_stop",
+        "service_stop",
+        "control_dispatch",
+        "transport_write",
+        "replacement_start",
+        "recovery_state",
+    }
+)
+_ENUM_FIELDS.update(
+    {
+        "asset_failure_code": frozenset(
+            {
+                "unknown",
+                "install_failed",
+                "download_failed",
+                "download_timeout",
+                "proxy_failed",
+                "connection_failed",
+                "source_unavailable",
+                "disk_full",
+                "checksum_failed",
+                "file_size_mismatch",
+                "mirror_unavailable",
+                "mirror_redirect_external",
+                "range_invalid",
+                "network_configuration_failed",
+                "worker_spawn_failed",
+                "worker_protocol_failed",
+                "worker_reported_failure",
+                "worker_exited",
+                "worker_import_failed",
+                "status_callback_failed",
+                "unsupported_source",
+                "missing_file",
+                "import_failed",
+                "task_busy",
+                "model_in_use",
+                "model_owner_unavailable",
+                "unknown_model",
+                "cancelled",
+                "inspect_failed",
+            }
+        ),
+        "capture_attempt": frozenset(
+            {
+                "device_resolution",
+                "primary",
+                "primary_mono_retry",
+                "name_fallback",
+                "name_fallback_mono_retry",
+                "system_default",
+                "system_default_mono_retry",
+            }
+        ),
+        "native_reason": frozenset(
+            {
+                "invalid_argument",
+                "not_implemented",
+                "model_file_not_found",
+                "model_load",
+                "out_of_memory",
+                "backend",
+                "unsupported",
+                "bad_struct_size",
+                "input_too_long",
+                "aborted",
+                "output_truncated",
+                "output_repetition",
+                "unsupported_role",
+                "input_too_short",
+                "version_mismatch",
+                "nul",
+                "busy",
+                "other",
+            }
+        ),
+        "native_classification": frozenset(
+            {
+                "decode_failure",
+                "audio_invalid",
+                "cancelled",
+                "worker_busy",
+                "protocol_invalid",
+                "mode_rejected",
+                "request_rejected",
+                "worker_failure",
+            }
+        ),
+    }
+)
+_OVERLAY_NATIVE_STAGES = frozenset(
+    {
+        "unknown",
+        "renderer_init",
+        "hardware_device",
+        "draw",
+        "openvr_init",
+        "adapter_selection",
+        "submit",
+        "calibration",
+        "render_frame",
+        "reanchor",
+        "submit_frame",
+        "show_overlay",
+        "hide_overlay",
+        "reconcile_visibility",
+        "cleanup_hide",
+        "cleanup_release",
+        "acknowledge_quit",
+        "event_process_quit",
+    }
+)
+_ENUM_FIELDS.update({"native_stage": _OVERLAY_NATIVE_STAGES})
+_NUMERIC_FIELDS = _NUMERIC_FIELDS | frozenset({"runtime_build"})
+_BOOLEAN_FIELDS = _BOOLEAN_FIELDS | frozenset({"build_match", "commit_match"})
+_COMPONENTS = _COMPONENTS | frozenset({"audio_test", "stt.provider_runtime"})
+_BOUNDARIES = _BOUNDARIES | frozenset(
+    {
+        "audio.test",
+        "device_metadata",
+        "device_resolution",
+        "smart_turn_prepare",
+        "smart_turn_predict",
+        "smart_turn_completion",
+        "segmentation",
+        "runtime_version",
+        "runtime_files",
+        "runtime_startup",
+        "runtime",
+        "prefix",
+        "prefix_restore",
+        "prefix_save",
+        "slot_cleanup",
+        "state_changed",
+    }
+)
+_ENUM_FIELDS["native_stage"] = _ENUM_FIELDS["native_stage"] | {"gpu_query_create", "gpu_query_poll"}
+_ENUM_FIELDS["native_classification"] = _ENUM_FIELDS["native_classification"] | {
+    "worker_operation_panicked",
+    "worker_operation_cancelled",
+    "worker_unload_panicked",
+    "worker_unload_cancelled",
+    "worker_reader_failed",
+    "worker_writer_failed",
+    "worker_unload_failed",
+    "worker_connection_closed",
+}
+_ENUM_FIELDS["reason"] = frozenset(
+    {
+        "transport",
+        "metadata_unavailable",
+        "credential_unavailable",
+        "observation_unavailable",
+        "owned_work_failed",
+        "settings_unavailable",
+        "credential_not_current",
+        "metadata_invalid",
+    }
+)
+_ENUM_FIELDS["credential_source"] = frozenset({"none", "secret_store", "managed"})
+_ENUM_FIELDS["deepgram_code"] = frozenset({"DATA-0000", "NET-0000", "NET-0001", "NET-0002"})
+_ENUM_FIELDS["owner_name"] = _ENUM_FIELDS["owner_name"] | {
+    "self_audio",
+    "provider_runtime",
+    "runtime_logging",
+}
+_ENUM_FIELDS["callback_name"] = _ENUM_FIELDS["callback_name"] | {
+    "drain_cancel",
+    "close_provider",
+    "final_summary",
+}
+_BOUNDARIES = _BOUNDARIES | {"accounts.status"}
+_ID_FIELDS = _ID_FIELDS | {"provider_request_id"}
 _NULLABLE_FIELDS = (
     _NUMERIC_FIELDS
     | _BOOLEAN_FIELDS
@@ -811,15 +1159,20 @@ def emit_failure(
     exception: BaseException | None = None,
 ) -> None:
     """Emit owned typed meaning; the installed application ingress normalizes it."""
-    logger.log(
-        (
-            logging.INFO
-            if severity == "info"
-            else logging.WARNING if severity == "warning" else logging.ERROR
-        ),
-        "[Failure] structured_failure",
-        extra={DIAGNOSTIC_RECORD_ATTRIBUTE: (diagnostics, severity, disposition, stage, exception)},
-    )
+    try:
+        logger.log(
+            (
+                logging.INFO
+                if severity == "info"
+                else logging.WARNING if severity == "warning" else logging.ERROR
+            ),
+            "[Failure] structured_failure",
+            extra={
+                DIAGNOSTIC_RECORD_ATTRIBUTE: (diagnostics, severity, disposition, stage, exception)
+            },
+        )
+    except Exception:
+        return
 
 
 def safe_exception_fields(exception: BaseException) -> dict[str, str | int | bool]:
@@ -848,6 +1201,93 @@ def safe_exception_fields(exception: BaseException) -> dict[str, str | int | boo
     if current is not None and len(seen) == 5:
         fields["cause_chain_truncated"] = True
     return fields
+
+
+def exception_diagnostics(
+    exception: BaseException,
+    *,
+    component: str,
+    operation: str,
+    code: str,
+    category: DiagnosticCategory = "lifecycle",
+    fields: Mapping[str, object] | None = None,
+) -> ErrorDiagnostics:
+    seen: set[int] = set()
+    remaining = [DIAGNOSTIC_CAUSE_MAX_COUNT]
+
+    def build(current: BaseException, depth: int) -> ErrorDiagnostics:
+        seen.add(id(current))
+        attached = getattr(current, "failure_diagnostics", None)
+        if not isinstance(attached, ErrorDiagnostics):
+            attached = getattr(current, "diagnostics", None)
+        causes = [attached] if isinstance(attached, ErrorDiagnostics) else []
+        truncated = False
+        children = (
+            current.exceptions
+            if isinstance(current, BaseExceptionGroup)
+            else (
+                (
+                    current.__cause__
+                    or (None if current.__suppress_context__ else current.__context__)
+                ),
+            )
+        )
+        for child in children:
+            if child is None:
+                continue
+            if depth >= DIAGNOSTIC_CAUSE_MAX_DEPTH or remaining[0] == 0:
+                truncated = True
+                break
+            if id(child) in seen:
+                truncated = True
+                continue
+            remaining[0] -= 1
+            causes.append(build(child, depth + 1))
+        transport_kind = classify_transport_error(current)
+        effective_category = category
+        if (
+            category == "lifecycle"
+            and transport_kind is not None
+            and (
+                transport_kind in {"timeout", "tls", "proxy"}
+                or isinstance(current, (httpx.HTTPError, ConnectionError))
+            )
+        ):
+            effective_category = "timeout" if transport_kind == "timeout" else "network"
+        status_code = next(
+            (
+                item.response.status_code
+                for item in transport_exception_chain(current)
+                if isinstance(item, httpx.HTTPStatusError)
+                and type(item.response.status_code) is int
+                and 100 <= item.response.status_code <= 599
+            ),
+            None,
+        )
+        return ErrorDiagnostics(
+            component=component,
+            operation=operation,
+            code=code,
+            category=effective_category,
+            visibility="basic",
+            content_policy="metadata_only",
+            status_code=status_code,
+            retry_after_ms=None,
+            fields={
+                **safe_exception_fields(current),
+                **{
+                    key: value
+                    for key, value in safe_transport_fields(current).items()
+                    if value != "unknown"
+                },
+                **(fields if depth == 0 and fields is not None else {}),
+            },
+            **(current_diagnostic_operation() if depth == 0 else {}),
+            causes=tuple(causes),
+            causes_truncated=truncated,
+        )
+
+    return sanitize_diagnostics(build(exception, 0))
 
 
 @contextmanager
@@ -916,6 +1356,8 @@ def sanitize_diagnostic_fields(
             )
         elif key in {"level_ppm", "speech_probability_ppm"}:
             accepted = type(value) is int and 0 <= value <= 1_000_000
+        elif key in {"native_status", "native_code"}:
+            accepted = type(value) is int and -(2**31) <= value < 2**31
         elif key in _NUMERIC_FIELDS:
             accepted = type(value) is int and (
                 -(2**31) <= value < 2**32
@@ -932,6 +1374,8 @@ def sanitize_diagnostic_fields(
             )
         elif key == "managed_operation_id":
             accepted = is_valid_operation_id(value)
+        elif key == "cf_ray":
+            accepted = is_cf_ray(value)
         elif key in _ENUM_FIELDS:
             accepted = type(value) is str and value in _ENUM_FIELDS[key]
         elif key == "recognition_cause" and type(value) is str:
@@ -955,6 +1399,13 @@ def sanitize_diagnostic_fields(
             and stt_startup_failure_code(value) == value
         ):
             accepted = True
+        if key == "model_id" and type(value) is str and not accepted:
+            from puripuly_heart.core.local_translation.assets import (
+                GEMMA_26B_MODEL_ID,
+                GEMMA_MODEL_ID,
+            )
+
+            accepted = value in {GEMMA_MODEL_ID, GEMMA_26B_MODEL_ID}
         if key in _KNOWN_ID_SENTINELS and type(value) is str and value in _KNOWN_ID_SENTINELS[key]:
             accepted = True
         if accepted:
@@ -973,6 +1424,33 @@ def normalize_diagnostic(
     stage: str | None = None,
     exception: BaseException | None = None,
     file_evidence: str = "unknown",
+) -> dict:
+    return _normalize_diagnostic(
+        diagnostics,
+        instance_id=instance_id,
+        severity=severity,
+        disposition=disposition,
+        stage=stage,
+        exception=exception,
+        file_evidence=file_evidence,
+        depth=0,
+        ancestors=frozenset(),
+        remaining=[DIAGNOSTIC_CAUSE_MAX_COUNT],
+    )
+
+
+def _normalize_diagnostic(
+    diagnostics: ErrorDiagnostics,
+    *,
+    instance_id: str | None,
+    severity: str,
+    disposition: str,
+    stage: str | None = None,
+    exception: BaseException | None = None,
+    file_evidence: str = "unknown",
+    depth: int,
+    ancestors: frozenset[int],
+    remaining: list[int],
 ) -> dict:
     context = _operation_context.get()
     source_bound = (
@@ -1000,6 +1478,40 @@ def normalize_diagnostic(
         diagnostics.rejected_fields
         if type(diagnostics.rejected_fields) is int and 0 <= diagnostics.rejected_fields < 2**31
         else 1
+    )
+    causes = []
+    causes_truncated = diagnostics.causes_truncated is True
+    rejected += int(type(diagnostics.causes_truncated) is not bool)
+    ancestors = ancestors | {id(diagnostics)}
+    for index, cause in enumerate(diagnostics.causes):
+        if (
+            depth >= DIAGNOSTIC_CAUSE_MAX_DEPTH
+            or remaining[0] == 0
+            or index >= DIAGNOSTIC_CAUSE_MAX_COUNT
+        ):
+            causes_truncated = True
+            break
+        if not isinstance(cause, ErrorDiagnostics):
+            rejected += 1
+            continue
+        if id(cause) in ancestors:
+            causes_truncated = True
+            continue
+        remaining[0] -= 1
+        cause_record = _normalize_diagnostic(
+            cause,
+            instance_id=None,
+            severity="error",
+            disposition="failed",
+            depth=depth + 1,
+            ancestors=ancestors,
+            remaining=remaining,
+        )
+        causes.append(_diagnostic_value(cause_record))
+    detail_truncated = (
+        bool(diagnostics.detail_truncated)
+        or causes_truncated
+        or any(cause["detail_truncated"] for cause in causes)
     )
     diagnostic_id = _identity(diagnostics.diagnostic_id)
     if diagnostic_id is None:
@@ -1079,6 +1591,13 @@ def normalize_diagnostic(
             if type(diagnostics.category) is str and diagnostics.category in DIAGNOSTIC_CATEGORIES
             else "unknown"
         ),
+        "visibility": (
+            diagnostics.visibility
+            if type(diagnostics.visibility) is str
+            and diagnostics.visibility in DIAGNOSTIC_VISIBILITIES
+            else "basic"
+        ),
+        "content_policy": "metadata_only",
         "cause_id": identities["cause_id"],
         "operation_id": identities["operation_id"]
         or (inherit[1] if inherit and diagnostics.operation_id is None else None),
@@ -1094,31 +1613,174 @@ def normalize_diagnostic(
         "status_code": status_code,
         "retry_after_ms": retry_after_ms,
         "fields": fields,
+        "causes": causes,
+        "causes_truncated": causes_truncated,
         "file_evidence": (
-            file_evidence if file_evidence in {"unknown", "unavailable"} else "unknown"
+            file_evidence
+            if type(file_evidence) is str and file_evidence in {"unknown", "unavailable"}
+            else "unknown"
         ),
         "detail": {
             "state": (
                 "truncated"
-                if diagnostics.detail_truncated
+                if detail_truncated
                 else (
                     "rejected"
                     if rejected
                     else (
                         "available"
                         if any(value is not None for value in fields.values())
-                        or diagnostics.status_code is not None
+                        or causes
+                        or status_code is not None
                         else "unavailable"
                     )
                 )
             ),
             "rejected_fields": rejected,
-            "truncated": bool(diagnostics.detail_truncated),
+            "truncated": detail_truncated,
         },
     }
-    if len(json.dumps(record, separators=(",", ":")).encode()) + 64 > DIAGNOSTIC_RECORD_MAX_BYTES:
-        record["fields"] = {}
-        record["detail"] = {"state": "truncated", "rejected_fields": rejected, "truncated": True}
+    _bound_diagnostic_record(record)
+    return record
+
+
+def _diagnostic_value(record: Mapping[str, object]) -> dict:
+    detail = record["detail"]
+    values = {item.name: record.get(item.name) for item in dataclass_fields(ErrorDiagnostics)}
+    values.update(
+        content_policy="metadata_only",
+        rejected_fields=detail["rejected_fields"],
+        detail_truncated=detail["truncated"],
+    )
+    return values
+
+
+def _bound_diagnostic_record(record: dict) -> None:
+    def truncate(node: dict) -> None:
+        if "detail" in node:
+            node["detail"]["state"] = "truncated"
+            node["detail"]["truncated"] = True
+        else:
+            node["detail_truncated"] = True
+
+    def prune_causes(node: dict) -> bool:
+        for cause in reversed(node["causes"]):
+            if cause["causes"] and prune_causes(cause):
+                truncate(node)
+                return True
+        if len(node["causes"]) > 1:
+            node["causes"].pop()
+            node["causes_truncated"] = True
+            truncate(node)
+            return True
+        return False
+
+    def prune_fields(node: dict) -> bool:
+        for cause in reversed(node["causes"]):
+            if prune_fields(cause):
+                truncate(node)
+                return True
+        if node["fields"]:
+            node["fields"].pop(next(reversed(node["fields"])))
+            truncate(node)
+            return True
+        return False
+
+    while (
+        len(json.dumps(record, separators=(",", ":")).encode()) + 64 > DIAGNOSTIC_RECORD_MAX_BYTES
+    ):
+        if prune_causes(record) or prune_fields(record):
+            continue
+        if record["causes"]:
+            record["causes"].pop()
+            record["causes_truncated"] = True
+            truncate(record)
+            continue
+        break
+
+
+def _diagnostics_from_mapping(
+    value: Mapping[str, object], *, depth: int = 0, remaining: list[int] | None = None
+) -> ErrorDiagnostics:
+    if remaining is None:
+        remaining = [DIAGNOSTIC_CAUSE_MAX_COUNT]
+    detail = value.get("detail")
+    detail = detail if isinstance(detail, Mapping) else {}
+    fields = value.get("fields", {})
+    rejected = value.get("rejected_fields", detail.get("rejected_fields", 0))
+    rejected = rejected if type(rejected) is int and 0 <= rejected < 2**31 else 1
+    if not isinstance(fields, Mapping):
+        fields = {}
+        rejected += 1
+    raw_causes = value.get("causes", ())
+    causes = []
+    truncated = value.get("causes_truncated") is True
+    if not isinstance(raw_causes, (tuple, list)):
+        rejected += 1
+    else:
+        for index, cause in enumerate(raw_causes):
+            if (
+                depth >= DIAGNOSTIC_CAUSE_MAX_DEPTH
+                or remaining[0] == 0
+                or index >= DIAGNOSTIC_CAUSE_MAX_COUNT
+            ):
+                truncated = True
+                break
+            if not isinstance(cause, Mapping):
+                rejected += 1
+                continue
+            remaining[0] -= 1
+            causes.append(_diagnostics_from_mapping(cause, depth=depth + 1, remaining=remaining))
+    values = {
+        item.name: value[item.name]
+        for item in dataclass_fields(ErrorDiagnostics)
+        if item.name in value
+    }
+    values.update(
+        component=value.get("component", "unclassified"),
+        operation=value.get("operation"),
+        code=value.get("code"),
+        category=value.get("category", "unknown"),
+        visibility=value.get("visibility", "basic"),
+        content_policy="metadata_only",
+        status_code=value.get("status_code"),
+        retry_after_ms=value.get("retry_after_ms"),
+        fields=fields,
+        diagnostic_id=value.get("diagnostic_id"),
+        occurred_at=value.get("occurred_at"),
+        rejected_fields=rejected,
+        detail_truncated=value.get("detail_truncated", detail.get("truncated")) is True,
+        causes=tuple(causes),
+        causes_truncated=truncated,
+    )
+    return ErrorDiagnostics(**values)
+
+
+def serialize_diagnostics(diagnostics: ErrorDiagnostics) -> dict:
+    return _diagnostic_value(
+        normalize_diagnostic(diagnostics, instance_id=None, severity="error", disposition="unknown")
+    )
+
+
+def deserialize_diagnostics(value: Mapping[str, object]) -> ErrorDiagnostics:
+    return sanitize_diagnostics(_diagnostics_from_mapping(value))
+
+
+def project_diagnostic_record(value: Mapping[str, object]) -> dict:
+    instance_id = value.get("instance_id")
+    if type(instance_id) is not str or re.fullmatch(r"[A-Za-z0-9_-]{1,64}", instance_id) is None:
+        instance_id = None
+    record = normalize_diagnostic(
+        _diagnostics_from_mapping(value),
+        instance_id=instance_id,
+        severity=value.get("severity", "error"),
+        disposition=value.get("disposition", "unknown"),
+        stage=value.get("stage"),
+        file_evidence=value.get("file_evidence", "unknown"),
+    )
+    sequence = value.get("diagnostic_sequence")
+    if type(sequence) is int and 0 <= sequence < 2**64:
+        record["diagnostic_sequence"] = sequence
     return record
 
 
@@ -1130,31 +1792,18 @@ def sanitize_diagnostics(diagnostics: ErrorDiagnostics) -> ErrorDiagnostics:
         severity="error",
         disposition="unknown",
     )
-    return replace(
-        diagnostics,
-        component=record["component"],
-        operation=record["operation"],
-        code=record["code"],
-        category=record["category"],
-        content_policy="metadata_only",
-        diagnostic_id=record["diagnostic_id"],
-        occurred_at=record["occurred_at"],
-        cause_id=record["cause_id"],
-        operation_id=record["operation_id"],
-        request_id=record["request_id"],
-        channel=record["channel"],
-        turn_id=record["turn_id"],
-        generation=record["generation"],
-        status_code=record["status_code"],
-        retry_after_ms=record["retry_after_ms"],
-        fields=record["fields"],
-        rejected_fields=record["detail"]["rejected_fields"],
-        detail_truncated=record["detail"]["truncated"],
-    )
+    return _diagnostics_from_mapping(_diagnostic_value(record))
 
 
 class DiagnosticQueryArgumentsError(ValueError):
     """Deliberate diagnostic query argument rejection, never an execution defect."""
+
+
+@dataclass(frozen=True, slots=True)
+class _RetainedDiagnostic:
+    sequence: int
+    operation_id: str | None
+    payload: str
 
 
 class DiagnosticHistory:
@@ -1171,7 +1820,7 @@ class DiagnosticHistory:
         self.instance_id: str | None = None
         self.max_records = max_records
         self.max_bytes = max_bytes
-        self.records: OrderedDict[str, tuple[dict, int]] = OrderedDict()
+        self._records: OrderedDict[str, _RetainedDiagnostic] = OrderedDict()
         self.sequence = 0
         self.retained_bytes = 0
         self.evicted = 0
@@ -1195,23 +1844,27 @@ class DiagnosticHistory:
     def retain(self, diagnostics: ErrorDiagnostics, **kwargs) -> tuple[dict, bool]:
         record = normalize_diagnostic(diagnostics, instance_id=self.instance_id, **kwargs)
         with self._lock:
-            existing = self.records.get(record["diagnostic_id"])
+            existing = self._records.get(record["diagnostic_id"])
             if existing is not None:
                 self.duplicates += 1
-                return json.loads(json.dumps(existing[0])), False
+                return json.loads(existing.payload), False
             self.sequence += 1
             record["diagnostic_sequence"] = self.sequence
-            size = len(json.dumps(record, separators=(",", ":")).encode())
-            while self.records and (
-                len(self.records) >= self.max_records or self.retained_bytes + size > self.max_bytes
+            payload = json.dumps(record, separators=(",", ":"), ensure_ascii=True)
+            size = len(payload)
+            while self._records and (
+                len(self._records) >= self.max_records
+                or self.retained_bytes + size > self.max_bytes
             ):
-                _, (_, removed_size) = self.records.popitem(last=False)
-                self.retained_bytes -= removed_size
+                _, removed = self._records.popitem(last=False)
+                self.retained_bytes -= len(removed.payload)
                 self.evicted += 1
-            self.records[record["diagnostic_id"]] = (record, size)
+            self._records[record["diagnostic_id"]] = _RetainedDiagnostic(
+                self.sequence, record["operation_id"], payload
+            )
             self.retained_bytes += size
             self.rejected_fields += record["detail"]["rejected_fields"]
-            return json.loads(json.dumps(record)), True
+        return json.loads(payload), True
 
     def query(self, arguments: dict) -> dict:
         allowed = {"operation_id", "diagnostic_id", "instance_id", "after", "limit"}
@@ -1238,26 +1891,31 @@ class DiagnosticHistory:
                 raise DiagnosticQueryArgumentsError("invalid diagnostic identity")
         with self._lock:
             oldest = (
-                next(iter(self.records.values()))[0]["diagnostic_sequence"]
-                if self.records
-                else self.sequence + 1
+                next(iter(self._records.values())).sequence if self._records else self.sequence + 1
             )
             foreign = arguments.get("instance_id", self.instance_id) != self.instance_id
             invalid = after > self.sequence
-            matched = (
-                []
-                if foreign or invalid
-                else [
-                    record
-                    for record, _ in self.records.values()
-                    if record["diagnostic_sequence"] > after
-                    and all(
-                        record.get(key) == arguments[key]
-                        for key in ("operation_id", "diagnostic_id")
-                        if key in arguments
+            diagnostic_id = arguments.get("diagnostic_id")
+            operation_id = arguments.get("operation_id")
+            if foreign or invalid or after == self.sequence:
+                matched = []
+            else:
+                if diagnostic_id is None:
+                    candidates = self._records.values()
+                else:
+                    candidate = self._records.get(diagnostic_id)
+                    candidates = (candidate,) if candidate is not None else ()
+                matched = list(
+                    islice(
+                        (
+                            record
+                            for record in candidates
+                            if record.sequence > after
+                            and (operation_id is None or record.operation_id == operation_id)
+                        ),
+                        limit + 1,
                     )
-                ]
-            )
+                )
             selected = matched[:limit]
             result = {
                 "schema_version": DIAGNOSTIC_SCHEMA_VERSION,
@@ -1287,10 +1945,10 @@ class DiagnosticHistory:
                         )
                     )
                 ),
-                "records": selected,
+                "records": [],
                 "oldest_sequence": oldest,
                 "latest_sequence": self.sequence,
-                "next_after": selected[-1]["diagnostic_sequence"] if selected else after,
+                "next_after": selected[-1].sequence if selected else after,
                 "gap": foreign or invalid or after < oldest - 1,
                 "evicted_records": self.evicted,
                 "truncated": len(matched) > limit,
@@ -1303,7 +1961,9 @@ class DiagnosticHistory:
                     "restart_resets_history": True,
                 },
             }
-            return json.loads(json.dumps(result))
+        if selected:
+            result["records"] = json.loads(f"[{','.join(record.payload for record in selected)}]")
+        return result
 
     def health(self) -> dict:
         with self._lock:
@@ -1312,7 +1972,7 @@ class DiagnosticHistory:
                 "instance_id": self.instance_id,
                 "history": {
                     "availability": "retained_current_run" if self.instance_id else "unbound",
-                    "retained_records": len(self.records),
+                    "retained_records": len(self._records),
                     "retained_bytes": self.retained_bytes,
                     "evicted_records": self.evicted,
                     "rejected_fields": self.rejected_fields,

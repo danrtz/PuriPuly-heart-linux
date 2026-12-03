@@ -4,11 +4,15 @@ import asyncio
 import logging
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 from puripuly_heart.app.ports.ui_application import UiApplicationPort
+from puripuly_heart.app.ports.ui_presentation import SettingsRenderResult
 from puripuly_heart.app.services.application_shutdown import application_shutdown_callback
 from puripuly_heart.composition.application_runtime import compose_application_runtime
+from puripuly_heart.core.diagnostics import emit_failure, exception_diagnostics
 from puripuly_heart.core.lifecycle import SHUTDOWN_PHASE_CLOSE_LOGGING_DIAGNOSTICS
+from puripuly_heart.core.messages import ErrorDiagnostics
 from puripuly_heart.core.runtime_logging import (
     RuntimeLoggingSinks,
     install_headless_console_privacy_filter,
@@ -28,13 +32,23 @@ class _HeadlessDashboard:
         self.issue: str | None = None
 
     def publish_transcript(
-        self, text: str, *, language_code: str | None = None, debug_prefix: str | None = None
+        self,
+        text: str,
+        *,
+        language_code: str | None = None,
+        debug_prefix: str | None = None,
+        utterance_id: UUID | None = None,
     ) -> bool:
         self.transcript = text
         return True
 
     def publish_translation(
-        self, text: str, *, language_code: str | None = None, debug_prefix: str | None = None
+        self,
+        text: str,
+        *,
+        language_code: str | None = None,
+        debug_prefix: str | None = None,
+        utterance_id: UUID | None = None,
     ) -> bool:
         self.translation = text
         return True
@@ -81,6 +95,7 @@ class HeadlessApplicationPresentation:
         self.tasks: set[asyncio.Task] = set()
         self.dashboard = _HeadlessDashboard()
         self.projections: dict[str, object] = {}
+        self.failure_diagnostics: ErrorDiagnostics | None = None
 
     def _remember(self, key: str, value: object) -> None:
         self.projections[key] = value
@@ -112,7 +127,7 @@ class HeadlessApplicationPresentation:
             return
         logger.warning("Application message: %s", message_key)
 
-    def attach_runtime_log_sink(self, runtime_logging: object) -> None:
+    def bind_conversation_history(self, runtime_logging: object) -> None:
         self._remember("runtime_logging", runtime_logging)
 
     def schedule_task(self, coroutine_factory: object, *args: object) -> bool:
@@ -124,12 +139,21 @@ class HeadlessApplicationPresentation:
         return True
 
     def _on_task_done(self, task: asyncio.Task) -> None:
+        if task not in self.tasks:
+            return
         self.tasks.discard(task)
         if not task.cancelled():
             try:
                 task.result()
-            except Exception:
-                logger.exception("Headless application scheduled task failed")
+            except Exception as exc:
+                diagnostics = exception_diagnostics(
+                    exc,
+                    component="headless.presentation",
+                    operation="page_task",
+                    code="ui_task_failed",
+                )
+                self.failure_diagnostics = diagnostics
+                emit_failure(logger, diagnostics)
 
     def create_ui_event_bridge(
         self, *, event_queue: object, runtime_logging: object
@@ -143,7 +167,6 @@ class HeadlessApplicationPresentation:
             dashboard_destination=self.dashboard,
             history_destination=_HeadlessHistory(),
             get_language_codes=app.get_event_language_codes,
-            get_peer_language_codes=lambda: app.get_event_language_codes("peer"),
             is_translation_enabled=lambda: app.state().translation_enabled,
             get_stt_state=lambda: app.state().stt_state,
             clear_managed_auth_pending=app.clear_managed_auth_pending_state,
@@ -235,16 +258,16 @@ class HeadlessApplicationPresentation:
         overlay: object,
         config_path: Path,
         preserve_custom_vocab_draft: bool = False,
-    ) -> bool:
+    ) -> SettingsRenderResult:
         self._remember("settings", (provider, general, prompt, overlay))
-        return True
+        return SettingsRenderResult(True)
 
     def refresh_settings_after_openrouter_pkce_success(
         self, *, provider: object, prompt: object, config_path: Path
-    ) -> bool:
+    ) -> SettingsRenderResult:
         self._remember("provider", provider)
         self._remember("prompt", prompt)
-        return True
+        return SettingsRenderResult(True)
 
     def set_settings_overlay_calibration(self, calibration: object) -> None:
         self._remember("calibration", calibration)
@@ -314,6 +337,8 @@ class HeadlessApplicationPresentation:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+            for task in tasks:
+                self._on_task_done(task)
 
     async def close_github_star_prompt_runtime(self) -> None:
         app = self.application

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import flet as ft
 import pytest
 
@@ -12,16 +14,15 @@ from puripuly_heart.ui.settings.contract import (
     SettingsGeneralIntents,
     SettingsOverlayIntents,
     SettingsOverlaySurfaceSlots,
+    SettingsPhotoSurfaceSlots,
     SettingsPromptIntents,
-    SettingsPromptSurfaceSlots,
     SettingsProviderIntents,
     SettingsSurfaceIntents,
 )
 from puripuly_heart.ui.settings.renderer import (
-    SETTINGS_ROW_SPACING,
     compose_settings_api_surface,
     compose_settings_overlay_surface,
-    compose_settings_prompt_surface,
+    compose_settings_photo_surface,
 )
 from puripuly_heart.ui.views import settings as settings_view_module
 
@@ -36,7 +37,7 @@ class _SlotProvider:
                 "translation_provider",
                 "translation_connection",
                 "cloud_free_tier",
-                "soniox_speaker_diarization",
+                "speaker_diarization",
                 "gpu_device",
                 "gpu_llm",
                 "model_assets",
@@ -62,8 +63,8 @@ class _SlotProvider:
     def cloud_free_tier_control(self) -> ft.Control:
         return self.controls["cloud_free_tier"]
 
-    def soniox_speaker_diarization_control(self) -> ft.Control:
-        return self.controls["soniox_speaker_diarization"]
+    def speaker_diarization_control(self) -> ft.Control:
+        return self.controls["speaker_diarization"]
 
     def gpu_device_control(self) -> ft.Control:
         return self.controls["gpu_device"]
@@ -95,10 +96,9 @@ def _compose() -> tuple[object, _SlotProvider]:
     return surface, provider
 
 
-def test_settings_api_rows_use_the_shared_page_spacing_token() -> None:
-    assert SETTINGS_ROW_SPACING == FOUNDATION_DESIGN_TOKENS.spacing.page
+def test_settings_api_surface_preserves_the_accepted_rows() -> None:
+    surface, provider = _compose()
 
-    surface, _ = _compose()
     for row in (
         surface.provider_controls,
         surface.translation_connection_controls,
@@ -106,10 +106,6 @@ def test_settings_api_rows_use_the_shared_page_spacing_token() -> None:
     ):
         assert row.spacing == FOUNDATION_DESIGN_TOKENS.spacing.page
         assert row.expand is True
-
-
-def test_settings_api_surface_preserves_the_accepted_row_order() -> None:
-    surface, provider = _compose()
 
     assert surface.rows == (
         surface.provider_row,
@@ -119,6 +115,33 @@ def test_settings_api_surface_preserves_the_accepted_row_order() -> None:
         provider.controls["custom_stt_connection"],
         provider.controls["managed_key"],
         provider.controls["api_keys"],
+    )
+
+    assert surface.provider_row.visible is True
+    assert surface.translation_connection_row.visible is True
+    assert surface.gpu_device_row.visible is False
+
+
+def test_settings_api_surface_places_speech_hints_above_api_keys_and_system_prompt_last() -> None:
+    provider = _SlotProvider()
+    vocabulary = ft.Text("vocabulary")
+    peer_expected_language = ft.Text("peer_expected_language")
+    system_prompt = ft.Text("system_prompt")
+    surface = compose_settings_api_surface(
+        replace(
+            SettingsApiSurfaceSlots.from_slot_provider(provider),
+            custom_vocabulary=vocabulary,
+            peer_expected_language=peer_expected_language,
+            system_prompt=system_prompt,
+        )
+    )
+
+    assert surface.rows[-5:] == (
+        provider.controls["managed_key"],
+        vocabulary,
+        peer_expected_language,
+        provider.controls["api_keys"],
+        system_prompt,
     )
 
 
@@ -132,7 +155,7 @@ def test_settings_api_surface_places_every_slot_in_the_accepted_position() -> No
     ]
     assert surface.translation_connection_controls.controls == [
         provider.controls["cloud_free_tier"],
-        provider.controls["soniox_speaker_diarization"],
+        provider.controls["speaker_diarization"],
         provider.controls["translation_connection"],
     ]
     assert surface.gpu_device_controls.controls == [
@@ -140,14 +163,6 @@ def test_settings_api_surface_places_every_slot_in_the_accepted_position() -> No
         provider.controls["gpu_llm"],
         provider.controls["model_assets"],
     ]
-
-
-def test_settings_api_surface_preserves_accepted_initial_row_visibility() -> None:
-    surface, _ = _compose()
-
-    assert surface.provider_row.visible is True
-    assert surface.translation_connection_row.visible is True
-    assert surface.gpu_device_row.visible is False
 
 
 def test_bind_settings_intents_carries_every_previously_ad_hoc_g14_callback(
@@ -197,7 +212,7 @@ def test_bind_settings_intents_carries_every_previously_ad_hoc_g14_callback(
         desktop_overlay_size_change=make("desktop_overlay_size_change"),
         desktop_overlay_recovery_action=make("desktop_overlay_recovery_action"),
         desktop_overlay_position_reset=make("desktop_overlay_position_reset"),
-        view_logs=make("view_logs"),
+        open_agent=make("open_agent"),
         calibration_begin=make("calibration_begin"),
         calibration_change=make("calibration_change"),
         calibration_apply=make("calibration_apply"),
@@ -238,7 +253,7 @@ def test_bind_settings_intents_carries_every_previously_ad_hoc_g14_callback(
     assert view.on_desktop_overlay_size_change is overlay.desktop_overlay_size_change
     assert view.on_desktop_overlay_recovery_action is overlay.desktop_overlay_recovery_action
     assert view.on_desktop_overlay_position_reset is overlay.desktop_overlay_position_reset
-    assert view.on_view_logs is overlay.view_logs
+    assert view.on_open_agent is overlay.open_agent
     assert view.on_overlay_calibration_begin is overlay.calibration_begin
     assert view.on_overlay_calibration_change is overlay.calibration_change
     assert view.on_overlay_calibration_apply is overlay.calibration_apply
@@ -284,7 +299,7 @@ def test_bind_settings_intents_keeps_optional_presentation_sinks_untouched(
             desktop_overlay_size_change=lambda *_a, **_k: None,
             desktop_overlay_recovery_action=lambda *_a, **_k: None,
             desktop_overlay_position_reset=lambda *_a, **_k: None,
-            view_logs=lambda *_a, **_k: None,
+            open_agent=lambda *_a, **_k: None,
         ),
     )
 
@@ -298,18 +313,26 @@ def _overlay_slots() -> SettingsOverlaySurfaceSlots:
     )
 
 
-def test_prompt_surface_preserves_the_accepted_card_order() -> None:
-    vocabulary = ft.Text("vocabulary")
-    peer_expected_language = ft.Text("peer_expected_language")
-    persona = ft.Text("persona")
-    surface = compose_settings_prompt_surface(
-        SettingsPromptSurfaceSlots(
-            custom_vocabulary=vocabulary,
-            peer_expected_language=peer_expected_language,
-            persona=persona,
-        )
+def test_photo_surface_puts_model_and_connection_beside_the_switch_then_route_cards() -> None:
+    placeholders: list[ft.Control] = []
+    slots = SettingsPhotoSurfaceSlots(
+        **{name: ft.Text(name) for name in SettingsPhotoSurfaceSlots.__dataclass_fields__}
     )
-    assert surface.rows == (vocabulary, peer_expected_language, persona)
+    surface = compose_settings_photo_surface(
+        slots,
+        placeholder_factory=lambda: _track(placeholders),
+    )
+
+    assert len(surface.rows) == 6
+    assert surface.rows[0].content.controls == [slots.enabled, slots.model, slots.route]
+    assert surface.rows[1].content.controls == [slots.delete_translated, *placeholders]
+    assert len(placeholders) == 2
+    assert surface.rows[2:] == (
+        slots.remaining,
+        slots.chatgpt_account,
+        slots.openai_key,
+        slots.gemini_key,
+    )
 
 
 def test_overlay_surface_preserves_target_specific_and_recovery_visibility() -> None:

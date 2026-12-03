@@ -17,10 +17,12 @@ exhaustion or auth failure is skipped instead of silently creating paid usage.
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import logging
 import re
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import AsyncIterator
@@ -28,10 +30,10 @@ from typing import AsyncIterator
 from puripuly_heart.config.provider_values import STTProviderName
 from puripuly_heart.core.audio.format import AudioCaptureSpan
 from puripuly_heart.core.clock import Clock, SystemClock
-from puripuly_heart.core.diagnostics import emit_failure
-from puripuly_heart.core.error_messages import stt_failure_report
+from puripuly_heart.core.diagnostics import emit_failure, sanitize_diagnostics
+from puripuly_heart.core.error_messages import provider_http_status, stt_failure_report
 from puripuly_heart.core.messages import ErrorDiagnostics
-from puripuly_heart.core.runtime_logging import emit_basic_log
+from puripuly_heart.core.runtime.logging import emit_basic_log
 from puripuly_heart.core.speech_boundary import SpeechBoundaryReason
 from puripuly_heart.core.stt.backend import (
     LEGACY_STT_SESSION_PROJECTION,
@@ -39,6 +41,7 @@ from puripuly_heart.core.stt.backend import (
     STTBackendSession,
     STTBackendTranscriptEvent,
     STTIndependentRecognitionSession,
+    STTProviderEpochEnded,
     STTProviderInputTerminal,
     STTProviderTurnEvent,
     STTProviderTurnIdentity,
@@ -48,13 +51,18 @@ from puripuly_heart.core.stt.backend import (
     STTRecognitionUnitTerminal,
     STTScopedTurnSession,
     STTSessionProjection,
+    STTWriteInterruptibleSession,
 )
-from puripuly_heart.core.stt.diagnostics import recognition_failure_diagnostics
+from puripuly_heart.core.stt.diagnostics import (
+    gemini_daily_quota_error,
+    recognition_failure_diagnostics,
+)
 from puripuly_heart.domain.recognition import (
     RecognitionStreamIdentity,
     RecognitionUnitIdentity,
 )
 
+_RollingTerminal = STTProviderTurnTerminal | STTProviderInputTerminal | STTProviderEpochEnded
 logger = logging.getLogger(__name__)
 
 _ERROR_KIND_AUTH = "auth"
@@ -74,6 +82,21 @@ _ROLLING_PRIORITY_ORDER: tuple[STTProviderName, ...] = (
     STTProviderName.GEMINI_TRANSCRIBE,
     STTProviderName.DEEPGRAM,
 )
+
+
+class RollingAmbiguousPaymentError(RuntimeError):
+    def __init__(self, diagnostics: ErrorDiagnostics) -> None:
+        super().__init__("Rolling ASR readiness rejected with an unattributed payment status")
+        self.failure_diagnostics = diagnostics
+
+
+def _ambiguous_payment(name: STTProviderName, diagnostics: ErrorDiagnostics | None) -> bool:
+    return (
+        name in {STTProviderName.DEEPGRAM, STTProviderName.GEMINI_TRANSCRIBE}
+        and diagnostics is not None
+        and diagnostics.status_code == 402
+        and diagnostics.category not in {"auth", "quota"}
+    )
 
 
 class RollingProviderState(str, Enum):
@@ -99,40 +122,70 @@ class RollingProviderStatus:
     last_failure_diagnostics: ErrorDiagnostics | None = None
 
 
-def _error_text(exc: BaseException) -> str:
-    return f"{type(exc).__name__}: {exc}".lower()
-
-
-def _compact_error_text(exc: BaseException) -> str:
-    return re.sub(r"[^a-z0-9]+", "", _error_text(exc))
+def _legacy_auth(text: str) -> bool:
+    return bool(re.match(r"(?:http\s+)?(?:401|403)\b", text)) or text.startswith(
+        ("unauthorized", "forbidden", "permission_denied", "auth_error", "scribe_auth_error")
+    )
 
 
 def classify_gemini_error(exc: BaseException) -> str:
-    compact = _compact_error_text(exc)
-    if "401" in compact or "403" in compact or "apikeynotvalid" in compact:
+    status = provider_http_status(exc)
+    if status in {401, 403} or getattr(exc, "status", None) in (
+        "PERMISSION_DENIED",
+        "UNAUTHENTICATED",
+    ):
         return _ERROR_KIND_AUTH
-    if "unauthorized" in compact or "forbidden" in compact or "permissiondenied" in compact:
+    if gemini_daily_quota_error(exc):
+        return _ERROR_KIND_QUOTA_DAY
+    if status is not None or hasattr(exc, "details"):
+        message = getattr(exc, "message", None)
+        if (
+            status == 400
+            and isinstance(message, str)
+            and message.lower().startswith("api key not valid")
+        ):
+            return _ERROR_KIND_AUTH
+        return _ERROR_KIND_TRANSIENT
+    text = str(exc).strip().lower()
+    if _legacy_auth(text) or text.startswith("api key not valid"):
         return _ERROR_KIND_AUTH
-    if "perday" in compact or "rpd" in compact or "dailyquota" in compact:
+    if "quota" in text and ("per day" in text or "daily quota" in text or "(rpd)" in text):
         return _ERROR_KIND_QUOTA_DAY
     return _ERROR_KIND_TRANSIENT
 
 
 def classify_scribe_error(exc: BaseException) -> str:
-    compact = _compact_error_text(exc)
-    if "autherror" in compact or "401" in compact or "403" in compact:
+    status = provider_http_status(exc)
+    if status is not None:
+        return _ERROR_KIND_AUTH if status in {401, 403} else _ERROR_KIND_TRANSIENT
+    text = str(exc).strip().lower()
+    if _legacy_auth(text):
         return _ERROR_KIND_AUTH
-    if "quotaexceeded" in compact:
+    if text.startswith(("quota_exceeded", "scribe_quota_exceeded")):
         return _ERROR_KIND_QUOTA
     return _ERROR_KIND_TRANSIENT
 
 
 def classify_deepgram_error(exc: BaseException) -> str:
-    compact = _compact_error_text(exc)
-    text = _error_text(exc)
-    if "401" in compact or "403" in compact or "unauthorized" in compact:
+    diagnostics = getattr(exc, "failure_diagnostics", None)
+    if isinstance(diagnostics, ErrorDiagnostics) and diagnostics.category in {"auth", "quota"}:
+        return diagnostics.category
+    if getattr(exc, "diagnostic_category", None) in ("auth", "quota"):
+        return exc.diagnostic_category
+    status = provider_http_status(exc)
+    if status is not None:
+        return _ERROR_KIND_AUTH if status in {401, 403} else _ERROR_KIND_TRANSIENT
+    text = str(exc).strip().lower()
+    if _legacy_auth(text):
         return _ERROR_KIND_AUTH
-    if "payment" in text or "credit" in text or "balance" in text or "insufficientfunds" in compact:
+    if text.startswith(
+        (
+            "insufficient funds",
+            "insufficient credits",
+            "payment required: no balance",
+            "payment required: balance empty",
+        )
+    ):
         return _ERROR_KIND_QUOTA
     return _ERROR_KIND_TRANSIENT
 
@@ -150,11 +203,17 @@ class RollingMemberBinding:
     build: Callable[[str], STTBackend]
     backend: STTBackend | None = None
     configured: bool = False
+    _retired_backends: list[STTBackend] = field(init=False, default_factory=list, repr=False)
+    _backend_used: bool = field(init=False, default=False, repr=False)
 
     def apply_key(self, api_key: str) -> None:
         key = (api_key or "").strip()
+        backend = self.build(key) if key else None
+        if self.backend is not None and self._backend_used:
+            self._retired_backends.append(self.backend)
         self.configured = bool(key)
-        self.backend = self.build(key) if self.configured else None
+        self.backend = backend
+        self._backend_used = False
 
     def is_configured(self) -> bool:
         return self.configured
@@ -162,7 +221,27 @@ class RollingMemberBinding:
     def build_backend(self) -> STTBackend:
         if self.backend is None:
             raise RuntimeError(f"rolling provider {self.name.value} was not prepared")
+        self._backend_used = True
         return self.backend
+
+    async def prepare_backend(self) -> None:
+        for backend in tuple(self._retired_backends):
+            await _close_backend(backend)
+            self._retired_backends.remove(backend)
+
+    async def close(self) -> None:
+        await self.prepare_backend()
+        if self.backend is not None:
+            await _close_backend(self.backend)
+        self._backend_used = False
+
+
+async def _close_backend(backend: STTBackend) -> None:
+    close = getattr(backend, "close", None)
+    if callable(close):
+        result = close()
+        if inspect.isawaitable(result):
+            await result
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +252,8 @@ class RollingProviderDefinition:
     session_deadline_s: float | None = None
     classify_error: Callable[[BaseException], str] | None = None
     rebind: Callable[[str], None] | None = None
+    prepare_backend: Callable[[], Awaitable[None]] | None = None
+    close_backend: Callable[[], Awaitable[None]] | None = None
 
     def classifier(self) -> Callable[[BaseException], str]:
         if self.classify_error is not None:
@@ -199,6 +280,7 @@ class RollingSTTBackend(STTBackend):
         init=False, default_factory=dict, repr=False
     )
     _fallback_cause: ErrorDiagnostics | None = field(init=False, default=None, repr=False)
+    _member_backends: list[STTBackend] = field(init=False, default_factory=list, repr=False)
 
     def __post_init__(self) -> None:
         if not self.providers:
@@ -275,9 +357,48 @@ class RollingSTTBackend(STTBackend):
         if definition.rebind is None:
             return False
         definition.rebind(api_key)
+        self.providers = tuple(
+            replace(member) if member is definition else member for member in self.providers
+        )
         self._states[name] = None
         self._last_failures.pop(name, None)
         return True
+
+    async def _prepare_member(
+        self, definition: RollingProviderDefinition
+    ) -> RollingProviderDefinition:
+        if definition.prepare_backend is not None:
+            await definition.prepare_backend()
+            return self._definition(definition.name)
+        return definition
+
+    def _build_member_backend(self, definition: RollingProviderDefinition) -> STTBackend:
+        backend = definition.build_backend()
+        if definition.close_backend is None and all(
+            backend is not owned for owned in self._member_backends
+        ):
+            self._member_backends.append(backend)
+        return backend
+
+    async def close(self) -> None:
+        failures: list[Exception] = []
+        for definition in self.providers:
+            if definition.close_backend is not None:
+                try:
+                    await definition.close_backend()
+                except Exception as exc:
+                    failures.append(exc)
+        for backend in tuple(self._member_backends):
+            try:
+                await _close_backend(backend)
+            except Exception as exc:
+                failures.append(exc)
+            else:
+                self._member_backends.remove(backend)
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise ExceptionGroup("Rolling member cleanup incomplete", failures)
 
     async def open_probe_session(
         self, *, projection: STTSessionProjection
@@ -287,7 +408,14 @@ class RollingSTTBackend(STTBackend):
                 None,
                 RollingProviderState.AVAILABLE,
             }:
-                session = await definition.build_backend().open_session(projection=projection)
+                prepared = await self._prepare_member(definition)
+                if not prepared.is_configured() or self._states.get(prepared.name) not in {
+                    None,
+                    RollingProviderState.AVAILABLE,
+                }:
+                    break
+                backend = self._build_member_backend(prepared)
+                session = await backend.open_session(projection=projection)
                 return session, definition.name.value
         raise RuntimeError("recognition_probe_backend_unavailable")
 
@@ -297,15 +425,30 @@ class RollingSTTBackend(STTBackend):
         projection: STTSessionProjection = LEGACY_STT_SESSION_PROJECTION,
     ) -> STTBackendSession:
         last_error: BaseException | None = None
-        for definition in self.providers:
+        superseded: tuple[STTProviderName, ...] = ()
+        ambiguous: tuple[RollingProviderDefinition, ...] = ()
+        for member in self.providers:
+            definition = self._definition(member.name)
             if not self._is_eligible(definition):
                 continue
             try:
-                backend = definition.build_backend()
+                definition = await self._prepare_member(definition)
+                if not self._is_eligible(definition):
+                    continue
+                backend = self._build_member_backend(definition)
                 session = await backend.open_session(projection=projection)
             except Exception as exc:
+                if definition is not self._definition(definition.name):
+                    superseded += (definition.name,)
+                    continue
                 kind = definition.classifier()(exc)
-                self._handle_open_error(definition, exc, kind, projection.provider_epoch_id)
+                diagnostics = self._handle_open_error(
+                    definition, exc, kind, projection.provider_epoch_id
+                )
+                if kind == _ERROR_KIND_TRANSIENT and _ambiguous_payment(
+                    definition.name, diagnostics
+                ):
+                    ambiguous += (definition,)
                 last_error = exc
                 continue
             return _RollingSession(
@@ -315,7 +458,15 @@ class RollingSTTBackend(STTBackend):
                 on_terminal_observed=self._observe_terminal,
                 _channel=self.channel,
             )
+        if any(
+            definition is self._definition(definition.name) and self._is_eligible(definition)
+            for definition in ambiguous
+        ):
+            raise RollingAmbiguousPaymentError(self._aggregate_failure())
+        if any(self._is_eligible(self._definition(name)) for name in superseded):
+            last_error = ConnectionError("Rolling member credentials changed during readiness")
         if last_error is not None:
+            last_error.failure_diagnostics = self._aggregate_failure()
             raise last_error
         if any(definition.is_configured() for definition in self.providers):
             emit_basic_log(
@@ -323,13 +474,27 @@ class RollingSTTBackend(STTBackend):
                 "[Recognition] All configured speech recognition services are unavailable.",
                 level=logging.WARNING,
             )
-            raise RuntimeError(
+            failure = RuntimeError(
                 "All rolling ASR providers are excluded (quota/auth); "
                 "see statuses() for per-provider state"
             )
+            failure.failure_diagnostics = self._aggregate_failure()
+            raise failure
         raise RuntimeError(
             "No rolling ASR provider is configured; configure an ElevenLabs, Gemini, "
             "or Deepgram API key"
+        )
+
+    def _aggregate_failure(self) -> ErrorDiagnostics:
+        diagnostics = recognition_failure_diagnostics(
+            None,
+            provider="rolling_free",
+            channel=self.channel,
+            operation="readiness",
+            reason="provider_not_ready",
+        )
+        return sanitize_diagnostics(
+            replace(diagnostics, causes=tuple(self._last_failures.values()))
         )
 
     def _handle_open_error(
@@ -338,7 +503,7 @@ class RollingSTTBackend(STTBackend):
         exc: Exception,
         kind: str,
         provider_epoch_id: str | None = None,
-    ) -> None:
+    ) -> ErrorDiagnostics:
         diagnostics = stt_failure_report(
             exc, provider=definition.name.value, channel=self.channel, operation="readiness"
         ).diagnostics
@@ -358,10 +523,9 @@ class RollingSTTBackend(STTBackend):
         )
         if kind == _ERROR_KIND_AUTH:
             self._mark(definition.name, RollingProviderState.AUTH_FAILED)
-            return
-        if kind in _PERSISTENT_EXHAUSTION_STATES:
+        elif kind in _PERSISTENT_EXHAUSTION_STATES:
             self._mark(definition.name, RollingProviderState.FREE_QUOTA_EXHAUSTED)
-            return
+        return diagnostics
 
     def _handle_session_error(
         self,
@@ -369,6 +533,8 @@ class RollingSTTBackend(STTBackend):
         exc: BaseException,
         diagnostics: ErrorDiagnostics | None = None,
     ) -> None:
+        if definition is not self._definition(definition.name):
+            return
         kind = definition.classifier()(exc)
         diagnostics = (
             diagnostics
@@ -395,12 +561,41 @@ class RollingSTTBackend(STTBackend):
     def _observe_terminal(
         self,
         definition: RollingProviderDefinition,
-        event: STTProviderTurnTerminal | STTProviderInputTerminal,
+        event: _RollingTerminal,
         channel: str | None,
-    ) -> None:
-        if event.outcome in {"failed", "degraded"} and event.failure_diagnostics is not None:
-            self._last_failures[definition.name] = event.failure_diagnostics
-        elif event.outcome in {"final", "empty"} and self._fallback_cause is not None:
+    ) -> _RollingTerminal:
+        current = definition is self._definition(definition.name)
+        if isinstance(event, STTProviderEpochEnded):
+            failed = not event.orderly
+        else:
+            failed = event.outcome in {"failed", "degraded"}
+        if failed:
+            diagnostics = event.failure_diagnostics
+            excluded = False
+            if current and diagnostics is not None:
+                self._last_failures[definition.name] = diagnostics
+                if diagnostics.category == "auth":
+                    self._mark(definition.name, RollingProviderState.AUTH_FAILED)
+                    excluded = True
+                elif diagnostics.category == "quota":
+                    self._mark(definition.name, RollingProviderState.FREE_QUOTA_EXHAUSTED)
+                    excluded = True
+            ambiguous_payment = _ambiguous_payment(definition.name, diagnostics)
+            if (
+                isinstance(event, STTProviderTurnTerminal | STTProviderEpochEnded)
+                and (excluded or ambiguous_payment or not current)
+                and any(self._is_eligible(member) for member in self.providers)
+            ):
+                if current and self._fallback_cause is None:
+                    self._fallback_cause = diagnostics
+                if not event.failure_retryable:
+                    return replace(event, failure_retryable=True)
+        elif (
+            current
+            and self._fallback_cause is not None
+            and not isinstance(event, STTProviderEpochEnded)
+            and event.outcome in {"final", "empty"}
+        ):
             recovered = recognition_failure_diagnostics(
                 None,
                 provider=definition.name.value,
@@ -412,13 +607,17 @@ class RollingSTTBackend(STTBackend):
             emit_failure(
                 logger,
                 replace(
-                    recovered, code="stt.recovered", cause_id=self._fallback_cause.diagnostic_id
+                    recovered,
+                    code="stt.recovered",
+                    cause_id=self._fallback_cause.diagnostic_id,
+                    causes=tuple(self._last_failures.values()),
                 ),
                 severity="info",
                 disposition="recovered",
                 stage="recovery",
             )
             self._fallback_cause = None
+        return event
 
 
 @dataclass(slots=True)
@@ -429,8 +628,7 @@ class _RollingSession(STTBackendSession):
     inner: STTBackendSession
     on_session_error: Callable[[RollingProviderDefinition, BaseException, ErrorDiagnostics], None]
     on_terminal_observed: Callable[
-        [RollingProviderDefinition, STTProviderTurnTerminal | STTProviderInputTerminal, str | None],
-        None,
+        [RollingProviderDefinition, _RollingTerminal, str | None], _RollingTerminal
     ]
     _channel: str | None = None
     _outer_stream: RecognitionStreamIdentity | None = field(default=None, init=False)
@@ -480,6 +678,10 @@ class _RollingSession(STTBackendSession):
         return self.definition.name
 
     @property
+    def recognizer_id(self) -> str:
+        return self.definition.name.value
+
+    @property
     def accepts_stream_input(self) -> bool:
         return (
             isinstance(self.inner, STTIndependentRecognitionSession)
@@ -522,6 +724,7 @@ class _RollingSession(STTBackendSession):
                 capture_epoch=identity.segment.capture_epoch,
                 provider_epoch_id=identity.provider_epoch_id,
                 settings_scope=identity.settings_scope,
+                recognizer_id=identity.recognizer_id,
             )
             if self._outer_stream is None:
                 self._outer_stream = stream
@@ -630,7 +833,11 @@ class _RollingSession(STTBackendSession):
                                 identity=event.identity,
                             ),
                         )
-                    self.on_terminal_observed(self.definition, event, self._channel)
+                if isinstance(
+                    event,
+                    STTProviderTurnTerminal | STTProviderInputTerminal | STTProviderEpochEnded,
+                ):
+                    event = self.on_terminal_observed(self.definition, event, self._channel)
                 if isinstance(event, (STTRecognitionUnit, STTRecognitionUnitTerminal)):
                     unit = event if isinstance(event, STTRecognitionUnit) else event.unit
                     identity = self._remap_recognition_identity(unit.identity)
@@ -687,6 +894,10 @@ class _RollingSession(STTBackendSession):
             reason=reason,
         )
 
+    def interrupt_pending_writes(self) -> None:
+        if isinstance(self.inner, STTWriteInterruptibleSession):
+            self.inner.interrupt_pending_writes()
+
     async def stop(self) -> None:
         await self.inner.stop()
 
@@ -701,6 +912,3 @@ class _RollingSession(STTBackendSession):
             if not isinstance(exc, asyncio.CancelledError):
                 self._record_session_error(exc)
             raise
-
-
-import asyncio  # placed at bottom to keep the main logic compact

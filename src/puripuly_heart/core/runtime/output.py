@@ -19,6 +19,7 @@ from puripuly_heart.core.diagnostic_validation import (
 from puripuly_heart.core.diagnostics import (
     current_diagnostic_operation,
     emit_failure,
+    exception_diagnostics,
     safe_exception_fields,
 )
 from puripuly_heart.core.messages import ErrorDiagnostics
@@ -48,6 +49,9 @@ from puripuly_heart.core.overlay.sink import (
     OverlaySink,
     PeerCaptionAdmissionPort,
     PeerCaptionLayoutPort,
+    PeerCaptionLineage,
+    PeerCaptionLineagePort,
+    PeerCaptionPresentationPort,
     SelfActiveUpdate,
     TranslationFinal,
     TranslationStreamUpdate,
@@ -70,7 +74,9 @@ logger = logging.getLogger(__name__)
 
 
 class ChatboxQueue(Protocol):
-    def bind_delivery_observer(self, observer: Callable[[OSCMessage, str], None]) -> None: ...
+    def bind_delivery_observer(
+        self, observer: Callable[[OSCMessage, str, ErrorDiagnostics | None], None]
+    ) -> None: ...
     def enqueue_self_turn(self, message: OSCMessage, *, final: bool) -> OSCMessage | None: ...
     def promote_self_turn(self, utterance_id: UUID, revision: int) -> None: ...
     def enqueue(self, message: OSCMessage) -> OSCMessage | None: ...
@@ -78,7 +84,7 @@ class ChatboxQueue(Protocol):
     def send_typing(self, is_typing: bool) -> None: ...
     def set_typing_reason(self, reason: str, active: bool) -> None: ...
     def clear_typing_reasons(self) -> None: ...
-    def process_due(self) -> None: ...
+    async def run_flush_loop(self) -> None: ...
 
 
 class UIEventBridgePort(Protocol):
@@ -120,19 +126,19 @@ class OutputPublicationResult:
     message: OSCMessage | None = None
 
 
+_PeerOverlayPublication = tuple[OverlayEventUnion, tuple[OutputRoute, str], str, DestinationBatch]
+
+
 @dataclass(slots=True)
 class _PeerOverlayBatch:
     publication_generation: int
     source_order: int
     parent_id: UUID
-    events: list[
-        tuple[
-            OverlayEventUnion,
-            tuple[OutputRoute, str],
-            str,
-            DestinationBatch,
-        ]
-    ] = field(default_factory=list)
+    admission_epoch: int
+    events: deque[_PeerOverlayPublication] = field(default_factory=deque)
+    delivery: _PeerOverlayPublication | None = None
+    delivery_task: asyncio.Task[Any] | None = None
+    delivery_superseded: bool = False
 
 
 @dataclass(slots=True)
@@ -155,7 +161,6 @@ class OutputRuntime:
     clock: Clock = field(default_factory=SystemClock)
     overlay_sink: OverlaySink | None = None
     overlay_event_adapter: OverlayEventAdapter | None = None
-    flush_interval_s: float = 0.1
     diagnostics_capacity: int = 4096
     routing_observer: Callable[[OutputRoutingDecision], object] | None = field(
         default=None,
@@ -182,16 +187,16 @@ class OutputRuntime:
     _replacement_cancelled_delivery_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     _peer_generation: int | None = None
     _retired_peer_generation: int = -1
+    _peer_caption_admission_epoch: int = 0
     _latest_peer_source_order: int = -1
     _peer_identity_by_utterance: dict[UUID, tuple[int, int]] = field(default_factory=dict)
     _peer_identity_order: deque[UUID] = field(default_factory=deque)
     _peer_caption_admission_started_at: dict[UUID, float] = field(default_factory=dict)
+    _peer_display_orders: dict[UUID, int] = field(default_factory=dict)
+    _peer_display_order: int = 0
     _peer_overlay_batches: deque[_PeerOverlayBatch] = field(default_factory=deque)
     _peer_active_batch: _PeerOverlayBatch | None = None
     _peer_overlay_worker: asyncio.Task[None] | None = None
-    _peer_delivery_task: asyncio.Task[Any] | None = None
-    _peer_delivery_event: OverlayEventUnion | None = None
-    _peer_delivery_superseded: bool = False
     _peer_writer_cancel_reason: str | None = None
     _ui_delivery: UiDeliveryLifecyclePort | None = None
     _peer_overlay_delivery_observer: Callable[[OutputRoutingDecision], None] | None = None
@@ -202,6 +207,8 @@ class OutputRuntime:
     _observer_failure_count: int = field(init=False, default=0)
     _last_observer_failure_type: str | None = field(init=False, default=None)
     _observer_failure_diagnostics: ErrorDiagnostics | None = field(init=False, default=None)
+    last_typing_failure_diagnostics: ErrorDiagnostics | None = field(default=None, init=False)
+    cleanup_failure_diagnostics: ErrorDiagnostics | None = field(default=None, init=False)
     _self_streams: OrderedDict[UUID, _SelfStreamDelivery] = field(default_factory=OrderedDict)
     _self_stream_completed: OrderedDict[UUID, None] = field(default_factory=OrderedDict)
     _self_stream_flush_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
@@ -373,20 +380,39 @@ class OutputRuntime:
         async with self._batch_admission.lock:
             self._supersede_peer_previews(unit_ids)
 
+    async def freeze_peer_caption_preview(self, utterance_id: UUID) -> None:
+        sink = self.overlay_sink
+        if isinstance(sink, PeerCaptionAdmissionPort):
+            sink.refresh_peer_caption_currentness()
+        await self.supersede_peer_caption_previews((utterance_id,))
+
+    @staticmethod
+    def _peer_preview_is_current(event: OverlayEventUnion) -> bool:
+        return (
+            not isinstance(event, TranslationStreamUpdate)
+            or event.peer_preview_is_current is None
+            or event.peer_preview_is_current()
+        )
+
     def _supersede_peer_previews(
         self,
         unit_ids: tuple[UUID, ...],
         replacement: TranslationStreamUpdate | None = None,
     ) -> None:
-        batches = tuple(self._peer_overlay_batches)
-        if self._peer_active_batch is not None:
-            batches = (self._peer_active_batch, *batches)
+        batches = (
+            *((self._peer_active_batch,) if self._peer_active_batch is not None else ()),
+            *self._peer_overlay_batches,
+        )
         for batch in batches:
-            for event, key, scope, destination in batch.events:
+            records = (*((batch.delivery,) if batch.delivery is not None else ()), *batch.events)
+            for event, key, scope, destination in records:
                 if (
                     key not in self._publications_in_flight
                     or not isinstance(event, TranslationStreamUpdate)
-                    or isinstance(event, TranslationFinal)
+                    or (
+                        isinstance(event, TranslationFinal)
+                        and (replacement is None or event.utterance_id != replacement.utterance_id)
+                    )
                     or event.peer_caption_revision < 1
                     or event.utterance_id not in unit_ids
                     or (
@@ -396,26 +422,24 @@ class OutputRuntime:
                     )
                 ):
                     continue
-                if self._peer_delivery_event is event:
-                    self._peer_delivery_superseded = True
-                    task = self._peer_delivery_task
+                if batch.delivery is not None and batch.delivery[0] is event:
+                    batch.delivery_superseded = True
+                    task = batch.delivery_task
                     if task is not None:
                         task.cancel()
                 else:
                     self._reject_peer_event(
                         event, key, scope, destination, reason="peer_caption_superseded"
                     )
+            batch.events = deque(
+                record for record in batch.events if record[1] in self._publications_in_flight
+            )
 
-    async def _await_peer_delivery(self, coroutine: Coroutine[Any, Any, Any]) -> Any:
-        event = self._peer_delivery_event
-        if (
-            not isinstance(event, TranslationStreamUpdate)
-            or isinstance(event, TranslationFinal)
-            or event.peer_caption_revision < 1
-        ):
-            return await coroutine
+    async def _await_peer_delivery(
+        self, batch: _PeerOverlayBatch, coroutine: Coroutine[Any, Any, Any]
+    ) -> Any:
         task = self._create_task(coroutine, task_name="peer-overlay-delivery")
-        self._peer_delivery_task = task
+        batch.delivery_task = task
         self._tasks_being_collected.add(task)
         try:
             return await task
@@ -424,7 +448,7 @@ class OutputRuntime:
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             self._tasks_being_collected.discard(task)
-            self._peer_delivery_task = None
+            batch.delivery_task = None
 
     async def _emit_peer_unpaced(
         self, sink: OverlaySink, event: OverlayEventUnion
@@ -439,9 +463,33 @@ class OutputRuntime:
                 self._peer_caption_admission_started_at.pop(unit_id, None)
 
     async def reset_peer_caption_admission(self) -> None:
+        self._peer_caption_admission_epoch += 1
+        epoch = self._peer_caption_admission_epoch
+        self._peer_caption_admission_started_at.clear()
+        sink = self.overlay_sink
+        if isinstance(sink, PeerCaptionAdmissionPort):
+            sink.refresh_peer_caption_currentness()
         async with self._batch_admission.lock:
-            self._supersede_peer_previews(tuple(self._peer_identity_by_utterance))
-            self._peer_caption_admission_started_at.clear()
+            batches = (
+                *((self._peer_active_batch,) if self._peer_active_batch is not None else ()),
+                *self._peer_overlay_batches,
+            )
+            for batch in batches:
+                if batch.admission_epoch >= epoch:
+                    continue
+                for event, key, scope, destination in batch.events:
+                    if key in self._publications_in_flight:
+                        self._reject_peer_event(
+                            event, key, scope, destination, reason="cancelled_local"
+                        )
+                batch.events.clear()
+                if batch.delivery is not None and batch.delivery[1] in self._publications_in_flight:
+                    batch.delivery_superseded = True
+                    if batch.delivery_task is not None:
+                        batch.delivery_task.cancel()
+            self._peer_overlay_batches = deque(
+                batch for batch in self._peer_overlay_batches if batch.admission_epoch >= epoch
+            )
 
     async def wait_for_peer_output_idle(self) -> None:
         while True:
@@ -522,6 +570,9 @@ class OutputRuntime:
 
     def retire_peer_generation(self, generation: int) -> None:
         self._retired_peer_generation = max(self._retired_peer_generation, generation)
+        sink = self.overlay_sink
+        if isinstance(sink, PeerCaptionAdmissionPort):
+            sink.retire_peer_generation(generation)
         if self._peer_generation != generation:
             return
         self._peer_caption_admission_started_at.clear()
@@ -546,6 +597,54 @@ class OutputRuntime:
             and source_order is not None
             and publication_generation == self._peer_generation
         )
+
+    def peer_caption_translation_is_shown(
+        self,
+        utterance_id: UUID,
+        publication_generation: int,
+        revision: int,
+        target_language: str,
+        text: str,
+    ) -> bool:
+        sink = self.overlay_sink
+        return (
+            publication_generation == self._peer_generation
+            and isinstance(sink, PeerCaptionPresentationPort)
+            and sink.peer_caption_translation_is_shown(
+                utterance_id, publication_generation, revision, target_language, text
+            )
+        )
+
+    def open_peer_caption_lineage(self) -> PeerCaptionLineage | None:
+        sink = self.overlay_sink
+        return (
+            sink.open_peer_caption_lineage() if isinstance(sink, PeerCaptionLineagePort) else None
+        )
+
+    def peer_caption_lineage_is_live(self, lineage: PeerCaptionLineage) -> bool:
+        sink = self.overlay_sink
+        return isinstance(sink, PeerCaptionLineagePort) and sink.peer_caption_lineage_is_live(
+            lineage
+        )
+
+    def peer_caption_lineage_members_are_live(
+        self, lineage: PeerCaptionLineage, members: tuple[UUID, ...]
+    ) -> bool:
+        sink = self.overlay_sink
+        return isinstance(
+            sink, PeerCaptionLineagePort
+        ) and sink.peer_caption_lineage_members_are_live(lineage, members)
+
+    def register_peer_caption_identity(
+        self, utterance_id: UUID, publication_generation: int, source_order: int
+    ) -> bool:
+        if not self.peer_publication_is_authorized(publication_generation, source_order):
+            return False
+        existing = self._peer_identity_by_utterance.get(utterance_id)
+        if existing is not None and existing != (publication_generation, source_order):
+            return False
+        self._remember_peer_identity(utterance_id, publication_generation, source_order)
+        return True
 
     def lifecycle_owner_snapshot(self) -> dict[str, object]:
         return {
@@ -595,7 +694,7 @@ class OutputRuntime:
             self._chatbox_flush_task is None or self._chatbox_flush_task.done()
         ):
             self._chatbox_flush_task = self._create_task(
-                self._run_chatbox_flush_loop(),
+                self.chatbox.run_flush_loop(),
                 task_name="chatbox-flush",
             )
 
@@ -671,12 +770,27 @@ class OutputRuntime:
         await self._close_ui_event_bridge_adapter(failures)
         self._drain_completed_task_failures(failures)
         if failures:
-            _raise_output_runtime_failures(failures)
+            failure = (
+                failures[0]
+                if len(failures) == 1
+                else ExceptionGroup("OutputRuntime close failed", failures)
+            )
+            self.cleanup_failure_diagnostics = exception_diagnostics(
+                failure,
+                component="output_runtime",
+                operation="close",
+                code="output_cleanup_failed",
+                fields={"close_complete": False},
+            )
+            failure.failure_diagnostics = self.cleanup_failure_diagnostics
+            raise failure
         self._state = "closed"
 
     async def publish_self_turn(
         self, snapshot: SelfTurnPresentation, configuration: TranslationRuntimeConfig
     ) -> None:
+        if self._state != "open":
+            return
         if snapshot.utterance_id in self._self_stream_completed:
             return
         state = self._self_streams.get(snapshot.utterance_id)
@@ -684,6 +798,9 @@ class OutputRuntime:
             state = _SelfStreamDelivery(snapshot, configuration)
             self._self_streams[snapshot.utterance_id] = state
             async with self._batch_admission.lock:
+                if self._state != "open":
+                    self._self_streams.pop(snapshot.utterance_id, None)
+                    return
                 self._batch_admission.admit_parent(
                     parent_id=str(snapshot.utterance_id),
                     channel="self",
@@ -730,9 +847,36 @@ class OutputRuntime:
                 )
         await self._flush_self_streams()
 
-    def _observe_self_stream_delivery(self, message: OSCMessage, status: str) -> None:
+    def _observe_self_stream_delivery(
+        self, message: OSCMessage, status: str, diagnostics: ErrorDiagnostics | None
+    ) -> None:
         state = self._self_streams.get(message.utterance_id)
-        if state is None or message.presentation_revision != state.offered_revision:
+        if (
+            status == "page_send_failed"
+            or state is None
+            or message.presentation_revision != state.offered_revision
+        ):
+            if diagnostics is not None:
+                self._observe_result(
+                    status=OUTPUT_ROUTING_DECISION_SKIPPED,
+                    route=OUTPUT_ROUTE_SELF_CHATBOX,
+                    publication_id=str(message.utterance_id),
+                    publication_kind=PUBLICATION_KIND_SELF_UTTERANCE,
+                    reason=status,
+                    metadata={
+                        "channel": "self",
+                        "stage": (
+                            "chatbox_page_delivery"
+                            if status == "page_send_failed"
+                            else "self_stream_delivery"
+                        ),
+                        "physical_ack": False,
+                        "presentation_revision": message.presentation_revision,
+                        "turn_generation": message.turn_generation,
+                        "turn_order": message.turn_order,
+                    },
+                    diagnostics=diagnostics,
+                )
             return
         state.receipt = status
         if status == "first_page_sent":
@@ -755,6 +899,7 @@ class OutputRuntime:
                 "turn_generation": message.turn_generation,
                 "turn_order": message.turn_order,
             },
+            diagnostics=diagnostics,
         )
         if self._self_stream_delivery_observer is not None:
             self._self_stream_delivery_observer(result.decision)
@@ -1033,6 +1178,7 @@ class OutputRuntime:
                     **safe_exception_fields(exc),
                     **publication_metadata,
                 },
+                exception=exc,
             )
         self._remember_delivered_publication(publication_key)
         if evicted is not None:
@@ -1083,26 +1229,18 @@ class OutputRuntime:
         except Exception as exc:
             self._emit_typing_failure("typing_clear", exc)
 
-    @staticmethod
-    def _emit_typing_failure(operation: str, exception: Exception) -> None:
-        origin = current_diagnostic_operation()
-        diagnostics = ErrorDiagnostics(
-            component="output_runtime",
-            operation=operation,
-            code="destination_publish_failed",
-            category="lifecycle",
-            visibility="basic",
-            content_policy="metadata_only",
-            status_code=None,
-            retry_after_ms=None,
-            fields={
-                "destination": OUTPUT_ROUTE_SELF_CHATBOX,
-                **safe_exception_fields(exception),
-            },
+    def _emit_typing_failure(self, operation: str, exception: Exception) -> None:
+        diagnostics = replace(
+            exception_diagnostics(
+                exception,
+                component="output_runtime",
+                operation=operation,
+                code="destination_publish_failed",
+                fields={"destination": OUTPUT_ROUTE_SELF_CHATBOX},
+            ),
             channel="self",
-            operation_id=origin["operation_id"],
-            request_id=origin["request_id"],
         )
+        self.last_typing_failure_diagnostics = diagnostics
         emit_failure(logger, diagnostics, disposition="degraded", stage="typing_state")
 
     def publish_system_disclosure_chatbox(
@@ -1159,6 +1297,7 @@ class OutputRuntime:
                     "error_type": safe_exception_fields(exc)["exception_class"],
                     **safe_exception_fields(exc),
                 },
+                exception=exc,
             )
         self._remember_delivered_publication(publication_key)
         return self._observe_result(
@@ -1227,6 +1366,7 @@ class OutputRuntime:
                     "error_type": safe_exception_fields(exc)["exception_class"],
                     **safe_exception_fields(exc),
                 },
+                exception=exc,
             )
         if diagnostics is not None:
             origin = current_diagnostic_operation()
@@ -1458,6 +1598,7 @@ class OutputRuntime:
                     "stage": "application_accepted",
                     "outcome": "not_applied",
                 },
+                exception=exc,
             )
         finally:
             self._active_delivery_tasks.discard(current_task)
@@ -1542,10 +1683,28 @@ class OutputRuntime:
             generation, order = identity
             if generation != self._peer_generation:
                 return self._overlay_failure_result(event, "publication_generation_retired")
+            if not self._peer_preview_is_current(event):
+                return self._overlay_failure_result(event, "peer_preview_expired")
+            if (
+                isinstance(event, TranslationStreamUpdate)
+                and event.peer_lineage_revision is not None
+            ):
+                update = event.peer_lineage_revision
+                if (
+                    update.is_current is not None and not update.is_current()
+                ) or not self.peer_caption_lineage_members_are_live(
+                    update.lineage, update.required_members
+                ):
+                    return self._overlay_failure_result(event, "peer_caption_lineage_retired")
             if order < self._latest_peer_source_order and not (
                 isinstance(event, TranslationStreamUpdate)
                 and event.peer_caption_revision > 0
                 and parent_id in self._peer_identity_by_utterance
+                or (
+                    event.parent_utterance_id is not None
+                    and event.turn_generation is not None
+                    and isinstance(self.overlay_sink, PeerCaptionAdmissionPort)
+                )
             ):
                 return self._overlay_failure_result(event, "stale_source_order")
             if (
@@ -1589,10 +1748,23 @@ class OutputRuntime:
                 )
             if destination_batch is None:
                 raise RuntimeError("overlay batch admission did not produce an owner")
-            if isinstance(event, TranslationStreamUpdate) and event.peer_caption_revision > 0:
+            if (
+                isinstance(event, TranslationStreamUpdate)
+                and event.peer_caption_revision > 0
+                and (
+                    event.peer_lineage_revision is None
+                    or not event.peer_lineage_revision.attribution_only
+                )
+            ):
                 self._supersede_peer_previews((parent_id, *event.peer_superseded_unit_ids), event)
             self._remember_peer_identity(parent_id, generation, order)
             self._latest_peer_source_order = max(self._latest_peer_source_order, order)
+            if parent_id not in self._peer_display_orders and (
+                getattr(event, "text", "").strip() or getattr(event, "source_text", "").strip()
+            ):
+                self._peer_display_order += 1
+                self._peer_display_orders[parent_id] = self._peer_display_order
+                self._peer_caption_admission_started_at[parent_id] = self.clock.now()
             batch = self._find_peer_batch(generation, order, parent_id)
             if batch is None:
                 if len(self._peer_overlay_batches) >= OUTPUT_BATCH_MAX_UNSENT:
@@ -1600,15 +1772,16 @@ class OutputRuntime:
                         self._peer_overlay_batches.popleft(),
                         reason="output_overload",
                     )
-                batch = _PeerOverlayBatch(generation, order, parent_id)
+                batch = _PeerOverlayBatch(
+                    generation, order, parent_id, self._peer_caption_admission_epoch
+                )
                 self._peer_overlay_batches.append(batch)
             batch.events.append((event, publication_key, publication_scope, destination_batch))
             self._publications_in_flight.add(publication_key)
             worker = self._peer_overlay_worker
             if worker is None or worker.done():
-                self._peer_overlay_worker = asyncio.create_task(
-                    self._run_peer_overlay_writer(),
-                    name="OutputRuntime:peer-overlay-writer",
+                self._peer_overlay_worker = self._create_task(
+                    self._run_peer_overlay_writer(), task_name="peer-overlay-writer"
                 )
         return self._observe_result(
             status=OUTPUT_ROUTING_DECISION_PUBLISHED,
@@ -1633,179 +1806,61 @@ class OutputRuntime:
             while self._peer_overlay_batches:
                 batch = self._peer_overlay_batches.popleft()
                 self._peer_active_batch = batch
-                index = 0
-                while index < len(batch.events):
-                    event, publication_key, publication_scope, destination_batch = batch.events[
-                        index
-                    ]
-                    index += 1
-                    if publication_key not in self._publications_in_flight:
-                        continue
-                    self._peer_delivery_event = event
-                    self._peer_delivery_superseded = False
-                    if batch.publication_generation != self._peer_generation:
-                        self._reject_peer_event(
-                            event,
-                            publication_key,
-                            publication_scope,
-                            destination_batch,
-                            reason="publication_generation_retired",
-                        )
-                        continue
-                    if not destination_batch.active:
-                        try:
-                            await self._await_peer_delivery(destination_batch.ready.wait())
-                        except asyncio.CancelledError:
-                            if self._peer_delivery_superseded and not (
-                                asyncio.current_task().cancelling()
-                            ):
-                                self._reject_peer_event(
-                                    event,
-                                    publication_key,
-                                    publication_scope,
-                                    destination_batch,
-                                    reason="peer_caption_superseded",
-                                )
-                                continue
-                            cancel_reason = self._peer_writer_cancel_reason or (
-                                "publication_generation_retired"
-                                if batch.publication_generation != self._peer_generation
-                                else "output_runtime_closing"
-                            )
-                            self._reject_peer_event(
-                                event,
-                                publication_key,
-                                publication_scope,
-                                destination_batch,
-                                reason=cancel_reason,
-                            )
-                            for (
-                                pending_event,
-                                pending_key,
-                                pending_scope,
-                                pending_batch,
-                            ) in batch.events[index:]:
-                                self._reject_peer_event(
-                                    pending_event,
-                                    pending_key,
-                                    pending_scope,
-                                    pending_batch,
-                                    reason=cancel_reason,
-                                )
-                            raise
-                        if destination_batch.disposition is not None:
-                            self._reject_peer_event(
-                                event,
-                                publication_key,
-                                publication_scope,
-                                destination_batch,
-                                reason=destination_batch.disposition,
-                            )
-                            continue
-                    if self._peer_delivery_superseded:
-                        self._reject_peer_event(
-                            event,
-                            publication_key,
-                            publication_scope,
-                            destination_batch,
-                            reason="peer_caption_superseded",
-                        )
-                        continue
-                    sink = self.overlay_sink
-                    if sink is None:
-                        self._reject_peer_event(
-                            event,
-                            publication_key,
-                            publication_scope,
-                            destination_batch,
-                            reason="destination_unconfigured",
-                        )
-                        continue
-                    receipt: OverlayApplicationReceipt | None = None
-                    pacing_started_at: float | None = None
-                    pacing_wait_reason: str | None = None
+                try:
+                    await self._deliver_peer_batch(batch)
+                finally:
+                    self._reject_peer_batch(
+                        batch,
+                        reason=self._peer_writer_cancel_reason or "publication_generation_retired",
+                    )
+                    self._peer_active_batch = None
+        finally:
+            if self._peer_overlay_worker is asyncio.current_task():
+                self._peer_overlay_worker = None
 
-                    def observe_pacing_wait(wait_reason: str) -> None:
-                        nonlocal pacing_started_at, pacing_wait_reason
-                        if pacing_started_at is not None or wait_reason not in {
-                            "replacement_gate",
-                            "protected_rows",
-                        }:
-                            return
-                        pacing_started_at = self.clock.now()
-                        pacing_wait_reason = wait_reason
-                        self._observe_decision(
-                            status=OUTPUT_ROUTING_DECISION_PUBLISHED,
-                            route=OUTPUT_ROUTE_SUBTITLE_OVERLAY,
-                            publication_id=event.event_id,
-                            publication_kind=PUBLICATION_KIND_PEER_SUBTITLE,
-                            reason="logical_pacing_wait",
-                            metadata={
-                                "channel": "peer",
-                                "publication_generation": batch.publication_generation,
-                                "source_order": batch.source_order,
-                                "physical_ack": False,
-                                "stage": "logical_pacing",
-                                "outcome": "waiting",
-                                "pending_batches": len(self._peer_overlay_batches),
-                                "wait_reason": wait_reason,
-                            },
-                        )
-
-                    def pacing_outcome() -> dict[str, str | int | float | bool | None]:
-                        metadata: dict[str, str | int | float | bool | None] = {
-                            "pending_batches": len(self._peer_overlay_batches)
-                        }
-                        if pacing_started_at is not None:
-                            metadata["handoff_wait_ms"] = int(
-                                max(0.0, self.clock.now() - pacing_started_at) * 1000
-                            )
-                        if pacing_wait_reason is not None:
-                            metadata["wait_reason"] = pacing_wait_reason
-                        return metadata
-
+    async def _deliver_peer_batch(self, batch: _PeerOverlayBatch) -> None:
+        try:
+            while batch.events:
+                batch.delivery = batch.events.popleft()
+                event, publication_key, publication_scope, destination_batch = batch.delivery
+                if publication_key not in self._publications_in_flight:
+                    continue
+                batch.delivery_superseded = False
+                if batch.publication_generation != self._peer_generation:
+                    self._reject_peer_event(
+                        event,
+                        publication_key,
+                        publication_scope,
+                        destination_batch,
+                        reason="publication_generation_retired",
+                    )
+                    continue
+                if batch.admission_epoch != self._peer_caption_admission_epoch:
+                    self._reject_peer_event(
+                        event,
+                        publication_key,
+                        publication_scope,
+                        destination_batch,
+                        reason="cancelled_local",
+                    )
+                    continue
+                if not destination_batch.active and not isinstance(
+                    self.overlay_sink, PeerCaptionAdmissionPort
+                ):
                     try:
-                        if isinstance(sink, PeerCaptionAdmissionPort):
-                            started = None
-                            if (
-                                isinstance(event, TranslationStreamUpdate)
-                                and event.peer_caption_revision > 0
-                                and event.utterance_id is not None
-                            ):
-                                started = self._peer_caption_admission_started_at.setdefault(
-                                    event.utterance_id, self.clock.now()
-                                )
-                            receipt = await self._await_peer_delivery(
-                                sink.emit_peer_when_admissible(
-                                    event,
-                                    on_wait=observe_pacing_wait,
-                                    admission_started_at=started,
-                                )
-                            )
-                        else:
-                            receipt = await self._await_peer_delivery(
-                                self._emit_peer_unpaced(sink, event)
-                            )
-                    except TimeoutError:
-                        self._reject_peer_event(
-                            event,
-                            publication_key,
-                            publication_scope,
-                            destination_batch,
-                            reason="destination_write_timeout",
-                            pacing_metadata=pacing_outcome(),
-                        )
+                        await self._await_peer_delivery(batch, destination_batch.ready.wait())
                     except asyncio.CancelledError:
-                        if self._peer_delivery_superseded and not (
-                            asyncio.current_task().cancelling()
-                        ):
+                        if batch.delivery_superseded and not (asyncio.current_task().cancelling()):
                             self._reject_peer_event(
                                 event,
                                 publication_key,
                                 publication_scope,
                                 destination_batch,
-                                reason="peer_caption_superseded",
-                                pacing_metadata=pacing_outcome(),
+                                reason=(
+                                    "cancelled_local"
+                                    if batch.admission_epoch != self._peer_caption_admission_epoch
+                                    else "peer_caption_superseded"
+                                ),
                             )
                             continue
                         cancel_reason = self._peer_writer_cancel_reason or (
@@ -1813,10 +1868,165 @@ class OutputRuntime:
                             if batch.publication_generation != self._peer_generation
                             else "output_runtime_closing"
                         )
-                        receipt_lookup = getattr(sink, "application_receipt", None)
-                        if callable(receipt_lookup):
-                            receipt = receipt_lookup(event.event_id)
-                        if receipt is not None and receipt.outcome == "applied":
+                        self._reject_peer_event(
+                            event,
+                            publication_key,
+                            publication_scope,
+                            destination_batch,
+                            reason=cancel_reason,
+                        )
+                        for (
+                            pending_event,
+                            pending_key,
+                            pending_scope,
+                            pending_batch,
+                        ) in batch.events:
+                            self._reject_peer_event(
+                                pending_event,
+                                pending_key,
+                                pending_scope,
+                                pending_batch,
+                                reason=cancel_reason,
+                            )
+                        raise
+                if destination_batch.disposition not in {None, "applied"}:
+                    self._reject_peer_event(
+                        event,
+                        publication_key,
+                        publication_scope,
+                        destination_batch,
+                        reason=destination_batch.disposition,
+                    )
+                    continue
+                if batch.delivery_superseded:
+                    self._reject_peer_event(
+                        event,
+                        publication_key,
+                        publication_scope,
+                        destination_batch,
+                        reason=(
+                            "cancelled_local"
+                            if batch.admission_epoch != self._peer_caption_admission_epoch
+                            else "peer_caption_superseded"
+                        ),
+                    )
+                    continue
+                if not self._peer_preview_is_current(event):
+                    self._reject_peer_event(
+                        event,
+                        publication_key,
+                        publication_scope,
+                        destination_batch,
+                        reason="peer_preview_expired",
+                    )
+                    continue
+                sink = self.overlay_sink
+                if sink is None:
+                    self._reject_peer_event(
+                        event,
+                        publication_key,
+                        publication_scope,
+                        destination_batch,
+                        reason="destination_unconfigured",
+                    )
+                    continue
+                presentation_event = event
+                if isinstance(sink, PeerCaptionAdmissionPort):
+                    display_order = self._peer_display_orders.get(event.utterance_id)
+                    if display_order is not None:
+                        presentation_event = replace(
+                            event,
+                            turn_kind="peer",
+                            turn_generation=(
+                                event.turn_generation
+                                if event.turn_generation is not None
+                                else batch.publication_generation
+                            ),
+                            turn_order=display_order,
+                        )
+                receipt: OverlayApplicationReceipt | None = None
+                pacing_started_at: float | None = None
+                pacing_wait_reason: str | None = None
+
+                def observe_pacing_wait(wait_reason: str) -> None:
+                    nonlocal pacing_started_at, pacing_wait_reason
+                    if pacing_started_at is not None or wait_reason not in {
+                        "replacement_gate",
+                        "protected_rows",
+                    }:
+                        return
+                    pacing_started_at = self.clock.now()
+                    pacing_wait_reason = wait_reason
+                    self._observe_decision(
+                        status=OUTPUT_ROUTING_DECISION_PUBLISHED,
+                        route=OUTPUT_ROUTE_SUBTITLE_OVERLAY,
+                        publication_id=event.event_id,
+                        publication_kind=PUBLICATION_KIND_PEER_SUBTITLE,
+                        reason="logical_pacing_wait",
+                        metadata={
+                            "channel": "peer",
+                            "publication_generation": batch.publication_generation,
+                            "source_order": batch.source_order,
+                            "physical_ack": False,
+                            "stage": "logical_pacing",
+                            "outcome": "waiting",
+                            "pending_batches": len(self._peer_overlay_batches),
+                            "wait_reason": wait_reason,
+                        },
+                    )
+
+                def pacing_outcome() -> dict[str, str | int | float | bool | None]:
+                    metadata: dict[str, str | int | float | bool | None] = {
+                        "pending_batches": len(self._peer_overlay_batches)
+                    }
+                    if pacing_started_at is not None:
+                        metadata["handoff_wait_ms"] = int(
+                            max(0.0, self.clock.now() - pacing_started_at) * 1000
+                        )
+                    if pacing_wait_reason is not None:
+                        metadata["wait_reason"] = pacing_wait_reason
+                    return metadata
+
+                try:
+                    if isinstance(sink, PeerCaptionAdmissionPort):
+                        receipt = await self._await_peer_delivery(
+                            batch,
+                            sink.register_peer_caption(
+                                presentation_event,
+                                publication_generation=batch.publication_generation,
+                                is_current=lambda sink=sink, generation=batch.publication_generation, destination=destination_batch, epoch=batch.admission_epoch: (
+                                    self._state == "open"
+                                    and self._peer_writer_cancel_reason is None
+                                    and self.overlay_sink is sink
+                                    and self._peer_generation == generation
+                                    and self._peer_caption_admission_epoch == epoch
+                                    and destination.disposition in {None, "applied"}
+                                ),
+                                on_wait=observe_pacing_wait,
+                                admission_started_at=self._peer_caption_admission_started_at.get(
+                                    event.utterance_id
+                                ),
+                            ),
+                        )
+                    else:
+                        receipt = await self._await_peer_delivery(
+                            batch, self._emit_peer_unpaced(sink, event)
+                        )
+                except TimeoutError:
+                    self._reject_peer_event(
+                        event,
+                        publication_key,
+                        publication_scope,
+                        destination_batch,
+                        reason="destination_write_timeout",
+                        pacing_metadata=pacing_outcome(),
+                    )
+                except asyncio.CancelledError:
+                    receipt_lookup = getattr(sink, "application_receipt", None)
+                    if callable(receipt_lookup):
+                        receipt = receipt_lookup(event.event_id)
+                    if batch.delivery_superseded and not (asyncio.current_task().cancelling()):
+                        if receipt is not None and receipt.outcome in {"applied", "registered"}:
                             self._complete_peer_event(
                                 event,
                                 publication_key,
@@ -1832,66 +2042,92 @@ class OutputRuntime:
                                 publication_key,
                                 publication_scope,
                                 destination_batch,
-                                reason=cancel_reason,
+                                reason=(
+                                    "cancelled_local"
+                                    if batch.admission_epoch != self._peer_caption_admission_epoch
+                                    else "peer_caption_superseded"
+                                ),
                                 pacing_metadata=pacing_outcome(),
                             )
-                        for (
-                            pending_event,
-                            pending_key,
-                            pending_scope,
-                            pending_batch,
-                        ) in batch.events[index:]:
-                            self._reject_peer_event(
-                                pending_event,
-                                pending_key,
-                                pending_scope,
-                                pending_batch,
-                                reason=cancel_reason,
-                            )
-                        raise
-                    except Exception as exc:
+                        continue
+                    cancel_reason = self._peer_writer_cancel_reason or (
+                        "publication_generation_retired"
+                        if batch.publication_generation != self._peer_generation
+                        else "output_runtime_closing"
+                    )
+                    if receipt is not None and receipt.outcome in {"applied", "registered"}:
+                        self._complete_peer_event(
+                            event,
+                            publication_key,
+                            publication_scope,
+                            destination_batch,
+                            batch,
+                            receipt,
+                            pacing_metadata=pacing_outcome(),
+                        )
+                    else:
                         self._reject_peer_event(
                             event,
                             publication_key,
                             publication_scope,
                             destination_batch,
-                            reason="destination_publish_failed",
-                            error_type=safe_exception_fields(exc)["exception_class"],
-                            pacing_metadata={**pacing_outcome(), **safe_exception_fields(exc)},
+                            reason=cancel_reason,
+                            pacing_metadata=pacing_outcome(),
+                        )
+                    for (
+                        pending_event,
+                        pending_key,
+                        pending_scope,
+                        pending_batch,
+                    ) in batch.events:
+                        self._reject_peer_event(
+                            pending_event,
+                            pending_key,
+                            pending_scope,
+                            pending_batch,
+                            reason=cancel_reason,
+                        )
+                    raise
+                except Exception as exc:
+                    self._reject_peer_event(
+                        event,
+                        publication_key,
+                        publication_scope,
+                        destination_batch,
+                        reason="destination_publish_failed",
+                        error_type=safe_exception_fields(exc)["exception_class"],
+                        pacing_metadata={**pacing_outcome(), **safe_exception_fields(exc)},
+                        exception=exc,
+                    )
+                else:
+                    resolved_receipt = receipt or OverlayApplicationReceipt(
+                        stage="application_accepted",
+                        outcome="applied",
+                        publication_id=event.event_id,
+                        scene_revision=None,
+                    )
+                    if resolved_receipt.outcome in {"applied", "registered"}:
+                        self._complete_peer_event(
+                            event,
+                            publication_key,
+                            publication_scope,
+                            destination_batch,
+                            batch,
+                            resolved_receipt,
+                            pacing_metadata=pacing_outcome(),
                         )
                     else:
-                        resolved_receipt = receipt or OverlayApplicationReceipt(
-                            stage="application_accepted",
-                            outcome="applied",
-                            publication_id=event.event_id,
-                            scene_revision=None,
+                        self._reject_peer_event(
+                            event,
+                            publication_key,
+                            publication_scope,
+                            destination_batch,
+                            reason=resolved_receipt.cause or resolved_receipt.outcome,
+                            scene_revision=resolved_receipt.scene_revision,
+                            pacing_metadata=pacing_outcome(),
                         )
-                        if resolved_receipt.outcome == "applied":
-                            self._complete_peer_event(
-                                event,
-                                publication_key,
-                                publication_scope,
-                                destination_batch,
-                                batch,
-                                resolved_receipt,
-                                pacing_metadata=pacing_outcome(),
-                            )
-                        else:
-                            self._reject_peer_event(
-                                event,
-                                publication_key,
-                                publication_scope,
-                                destination_batch,
-                                reason=resolved_receipt.cause or resolved_receipt.outcome,
-                                scene_revision=resolved_receipt.scene_revision,
-                                pacing_metadata=pacing_outcome(),
-                            )
-                self._peer_active_batch = None
         finally:
-            self._peer_delivery_event = None
-            self._peer_active_batch = None
-            if self._peer_overlay_worker is asyncio.current_task():
-                self._peer_overlay_worker = None
+            batch.delivery = None
 
     def _complete_peer_event(
         self,
@@ -1921,7 +2157,7 @@ class OutputRuntime:
             route=OUTPUT_ROUTE_SUBTITLE_OVERLAY,
             publication_id=event.event_id,
             publication_kind=PUBLICATION_KIND_PEER_SUBTITLE,
-            reason="application_applied",
+            reason=f"application_{receipt.outcome}",
             metadata={
                 "channel": "peer",
                 "utterance_id": str(event.utterance_id),
@@ -1963,6 +2199,7 @@ class OutputRuntime:
             evicted = self._peer_identity_order.popleft()
             self._peer_identity_by_utterance.pop(evicted, None)
             self._peer_caption_admission_started_at.pop(evicted, None)
+            self._peer_display_orders.pop(evicted, None)
 
     def _find_peer_batch(
         self,
@@ -1970,29 +2207,27 @@ class OutputRuntime:
         order: int,
         parent_id: UUID,
     ) -> _PeerOverlayBatch | None:
-        active = self._peer_active_batch
-        if active is not None and (
-            active.publication_generation,
-            active.source_order,
-            active.parent_id,
-        ) == (generation, order, parent_id):
-            return active
         return next(
             (
                 batch
-                for batch in self._peer_overlay_batches
+                for batch in (
+                    *((self._peer_active_batch,) if self._peer_active_batch is not None else ()),
+                    *self._peer_overlay_batches,
+                )
                 if (
                     batch.publication_generation,
                     batch.source_order,
                     batch.parent_id,
                 )
                 == (generation, order, parent_id)
+                and batch.admission_epoch == self._peer_caption_admission_epoch
             ),
             None,
         )
 
     def _reject_peer_batch(self, batch: _PeerOverlayBatch, *, reason: str) -> None:
-        for event, publication_key, publication_scope, destination_batch in batch.events:
+        records = (*((batch.delivery,) if batch.delivery is not None else ()), *batch.events)
+        for event, publication_key, publication_scope, destination_batch in records:
             if publication_key not in self._publications_in_flight:
                 continue
             self._reject_peer_event(
@@ -2014,6 +2249,7 @@ class OutputRuntime:
         error_type: str | None = None,
         scene_revision: int | None = None,
         pacing_metadata: Mapping[str, str | int | float | bool | None] | None = None,
+        exception: BaseException | None = None,
     ) -> None:
         self._publications_in_flight.discard(publication_key)
         if reason != "peer_caption_superseded":
@@ -2045,6 +2281,7 @@ class OutputRuntime:
             publication_kind=PUBLICATION_KIND_PEER_SUBTITLE,
             reason=reason,
             metadata=metadata,
+            exception=exception,
         )
         observer = self._peer_overlay_delivery_observer
         if observer is not None:
@@ -2225,14 +2462,6 @@ class OutputRuntime:
             metadata={"channel": channel, "state": self._state},
         )
 
-    async def _run_chatbox_flush_loop(self) -> None:
-        try:
-            while True:
-                self.chatbox.process_due()
-                await asyncio.sleep(self.flush_interval_s)
-        except asyncio.CancelledError:
-            raise
-
     def _create_task(
         self,
         coroutine: Coroutine[Any, Any, Any],
@@ -2276,17 +2505,12 @@ class OutputRuntime:
         self._peer_writer_cancel_reason = (
             "destination_replaced" if replacement else "output_runtime_closing"
         )
+        if isinstance(self.overlay_sink, PeerCaptionAdmissionPort):
+            self.overlay_sink.refresh_peer_caption_currentness()
         self._peer_caption_admission_started_at.clear()
-        active_peer_batch = self._peer_active_batch
         if peer_worker is not None and not peer_worker.done():
             peer_worker.cancel()
             await asyncio.gather(peer_worker, return_exceptions=True)
-        if active_peer_batch is not None:
-            self._reject_peer_batch(
-                active_peer_batch,
-                reason=self._peer_writer_cancel_reason or "output_runtime_closing",
-            )
-        self._peer_writer_cancel_reason = None
         self._peer_overlay_worker = None
         peer_reason = "destination_replaced" if replacement else "output_runtime_closing"
         for batch in tuple(self._peer_overlay_batches):
@@ -2308,20 +2532,17 @@ class OutputRuntime:
         self._active_delivery_tasks.difference_update(tasks)
         self._replacement_cancelled_delivery_tasks.difference_update(tasks)
         self._publications_in_flight.clear()
+        self._peer_writer_cancel_reason = None
 
     @staticmethod
     def _emit_cleanup_failure(stage: str, exception: Exception) -> None:
         emit_failure(
             logger,
-            ErrorDiagnostics(
+            exception_diagnostics(
+                exception,
                 component="output_runtime",
                 operation="close",
                 code="output_cleanup_failed",
-                category="lifecycle",
-                visibility="basic",
-                content_policy="metadata_only",
-                status_code=None,
-                retry_after_ms=None,
                 fields={"close_complete": False},
             ),
             stage=stage,
@@ -2456,6 +2677,7 @@ class OutputRuntime:
         ui_queue_submitted: bool,
         operation_id: str | None = None,
         request_id: str | None = None,
+        exception: BaseException | None = None,
     ) -> OutputPublicationResult:
         return self._observe_result(
             status=status,
@@ -2483,6 +2705,7 @@ class OutputRuntime:
                 "ui_queue_submitted": ui_queue_submitted,
                 "physical_ack": False,
             },
+            exception=exception,
         )
 
     def _observe_result(
@@ -2496,6 +2719,7 @@ class OutputRuntime:
         metadata: dict[str, str | int | float | bool | None],
         message: OSCMessage | None = None,
         diagnostics: ErrorDiagnostics | None = None,
+        exception: BaseException | None = None,
     ) -> OutputPublicationResult:
         return OutputPublicationResult(
             decision=self._observe_decision(
@@ -2506,6 +2730,7 @@ class OutputRuntime:
                 reason=reason,
                 metadata=metadata,
                 diagnostics=diagnostics,
+                exception=exception,
             ),
             message=message,
         )
@@ -2600,7 +2825,16 @@ class OutputRuntime:
         reason: str | None,
         metadata: dict[str, str | int | float | bool | None],
         diagnostics: ErrorDiagnostics | None = None,
+        exception: BaseException | None = None,
     ) -> OutputRoutingDecision:
+        if diagnostics is None and exception is not None:
+            diagnostics = exception_diagnostics(
+                exception,
+                component="output_runtime",
+                operation="publish",
+                code=reason or "destination_publish_failed",
+                category="timeout" if isinstance(exception, TimeoutError) else "lifecycle",
+            )
         if diagnostics is None and reason in {
             "destination_publish_failed",
             "destination_write_timeout",
@@ -2612,19 +2846,6 @@ class OutputRuntime:
                 "publication_id": metadata.get("utterance_id", publication_id),
                 "publication_kind": publication_kind,
             }
-            for key in (
-                "exception_class",
-                "cause_class_1",
-                "cause_class_2",
-                "cause_class_3",
-                "cause_class_4",
-                "errno",
-                "winerror",
-            ):
-                if key in metadata:
-                    fields[key] = metadata[key]
-            if "exception_class" not in fields and "error_type" in metadata:
-                fields["exception_class"] = metadata["error_type"]
             diagnostics = ErrorDiagnostics(
                 component="output_runtime",
                 operation="publish",
@@ -2644,6 +2865,33 @@ class OutputRuntime:
                 turn_id=metadata.get("parent_utterance_id", metadata.get("utterance_id")),
             )
         if diagnostics is not None:
+            origin = current_diagnostic_operation()
+            diagnostics = replace(
+                diagnostics,
+                fields={
+                    **diagnostics.fields,
+                    "destination": route,
+                    "publication_id": metadata.get("utterance_id", publication_id),
+                    "publication_kind": publication_kind,
+                },
+                channel=diagnostics.channel
+                or (
+                    metadata.get("channel") if metadata.get("channel") in {"self", "peer"} else None
+                ),
+                generation=(
+                    diagnostics.generation
+                    if diagnostics.generation is not None
+                    else metadata.get("publication_generation", metadata.get("turn_generation"))
+                ),
+                operation_id=diagnostics.operation_id
+                or metadata.get("operation_id")
+                or origin["operation_id"],
+                request_id=diagnostics.request_id
+                or metadata.get("request_id")
+                or origin["request_id"],
+                turn_id=diagnostics.turn_id
+                or metadata.get("parent_utterance_id", metadata.get("utterance_id")),
+            )
             emit_failure(logger, diagnostics, disposition="degraded", stage="destination_delivery")
         decision = OutputRoutingDecision(
             decision=status,
@@ -2664,21 +2912,20 @@ class OutputRuntime:
                 self._observer_failure_count += 1
                 self._last_observer_failure_type = safe_exception_fields(exc)["exception_class"]
                 if self._observer_failure_count == 1:
-                    self._observer_failure_diagnostics = ErrorDiagnostics(
-                        component="output_runtime",
-                        operation="observe",
-                        code="output_observer_failed",
-                        category="lifecycle",
-                        visibility="diagnostic_only",
-                        content_policy="metadata_only",
-                        status_code=None,
-                        retry_after_ms=None,
-                        fields={
-                            "destination": route,
-                            "publication_id": metadata.get("utterance_id", publication_id),
-                            "count": self._observer_failure_count,
-                        },
+                    self._observer_failure_diagnostics = replace(
+                        exception_diagnostics(
+                            exc,
+                            component="output_runtime",
+                            operation="observe",
+                            code="output_observer_failed",
+                            fields={
+                                "destination": route,
+                                "publication_id": metadata.get("utterance_id", publication_id),
+                                "count": self._observer_failure_count,
+                            },
+                        ),
                         cause_id=diagnostics.diagnostic_id if diagnostics else None,
+                        visibility="diagnostic_only",
                     )
                     emit_failure(
                         logger,
@@ -2689,14 +2936,6 @@ class OutputRuntime:
                         exception=exc,
                     )
         return decision
-
-
-def _raise_output_runtime_failures(failures: list[Exception]) -> None:
-    if not failures:
-        return
-    if len(failures) == 1:
-        raise failures[0]
-    raise ExceptionGroup("OutputRuntime close failed", failures)
 
 
 def _redact_chatbox_disclosure_text(text: str) -> str:

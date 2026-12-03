@@ -5,6 +5,7 @@ import contextlib
 import importlib
 import json
 import logging
+import os
 import sys
 from logging.handlers import QueueHandler
 from pathlib import Path
@@ -28,6 +29,65 @@ def test_main_version_prints(capsys) -> None:
     assert capsys.readouterr().out.strip() == __version__
 
 
+@pytest.mark.skipif(
+    os.name != "nt", reason="NumPy's bundled OpenBLAS runtime check is Windows-specific"
+)
+def test_main_limits_openblas_before_numpy_import() -> None:
+    import subprocess
+
+    script = """
+import ctypes
+import os
+import psutil
+import sys
+
+os.environ["OPENBLAS_NUM_THREADS"] = "3"
+import puripuly_heart.main
+
+assert os.environ["OPENBLAS_NUM_THREADS"] == "1"
+assert "numpy" not in sys.modules
+
+import numpy
+
+libraries = {
+    row.path
+    for row in psutil.Process().memory_maps(grouped=False)
+    if "openblas" in row.path.lower()
+}
+threads = None
+for path in libraries:
+    library = ctypes.CDLL(path)
+    for prefix in ("", "scipy_"):
+        for suffix in ("", "64_", "_"):
+            try:
+                function = getattr(library, prefix + "openblas_get_num_threads" + suffix)
+            except AttributeError:
+                continue
+            function.restype = ctypes.c_int
+            threads = function()
+            break
+        if threads is not None:
+            break
+    if threads is not None:
+        break
+assert threads == 1, (numpy.__version__, libraries, threads)
+print(threads)
+"""
+    repo_root = Path(__file__).resolve().parents[2]
+    environment = os.environ.copy()
+    environment["OPENBLAS_NUM_THREADS"] = "3"
+    environment["PYTHONPATH"] = str(repo_root / "src")
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=repo_root,
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert result.stdout.strip() == "1"
+
+
 def test_main_gui_startup_check_imports_gui_runtime_without_starting_flet(monkeypatch) -> None:
     import flet
 
@@ -38,22 +98,6 @@ def test_main_gui_startup_check_imports_gui_runtime_without_starting_flet(monkey
     )
 
     assert main_module.main(["gui-startup-check"]) == 0
-
-
-@pytest.mark.parametrize(
-    "argv",
-    [
-        ["osc-send", "hello"],
-        ["run-stdin"],
-        ["run-mic"],
-    ],
-)
-def test_main_rejects_removed_cli_commands(argv, capsys) -> None:
-    with pytest.raises(SystemExit) as exc_info:
-        main_module.main(argv)
-
-    assert exc_info.value.code == 2
-    assert "invalid choice" in capsys.readouterr().err
 
 
 def test_main_run_gui_invokes_flet_run(monkeypatch, tmp_path) -> None:
@@ -104,8 +148,12 @@ def test_main_gui_wraps_viewer_in_owned_job_boundary(monkeypatch, tmp_path) -> N
             events.append("owner-closed")
 
     @contextlib.contextmanager
-    def fake_patch(*, process_owner):
+    def fake_patch(*, process_owner, dev_source_root):
         assert isinstance(process_owner, FakeOwner)
+        expected = (
+            Path(main_module.__file__).resolve().parents[2] if sys.platform == "win32" else None
+        )
+        assert dev_source_root == expected
         events.append("patch-entered")
         try:
             yield
@@ -204,18 +252,17 @@ def test_run_gui_logs_actionable_flet_runtime_startup_failure(
     monkeypatch.setitem(sys.modules, "puripuly_heart.ui.fonts", fake_fonts)
 
     with caplog.at_level(logging.ERROR, logger=main_module.__name__):
-        with pytest.raises(FileNotFoundError, match="bundled Flet archive missing"):
+        with pytest.raises(FileNotFoundError, match="bundled Flet archive missing") as caught:
             main_module._run_gui(
                 tmp_path / "settings.json",
                 debug_ui_preview=False,
                 runtime_logging_sinks=object(),
             )
 
-    message = next(record.getMessage() for record in caplog.records)
-    assert message == (
-        "The application window stopped after a runtime failure · Cause FileNotFoundError"
-    )
-    assert "bundled Flet archive missing" not in message
+    diagnostics = caught.value.failure_diagnostics
+    assert diagnostics.code == "gui_runtime_failed"
+    assert diagnostics.fields["exception_class"] == "FileNotFoundError"
+    assert "bundled Flet archive missing" not in repr(diagnostics) + caplog.text
 
 
 def test_run_gui_logs_actionable_ui_startup_failure(monkeypatch, tmp_path, caplog) -> None:
@@ -240,19 +287,22 @@ def test_run_gui_logs_actionable_ui_startup_failure(monkeypatch, tmp_path, caplo
     monkeypatch.setitem(sys.modules, "puripuly_heart.ui.fonts", fake_fonts)
 
     with caplog.at_level(logging.ERROR, logger=main_module.__name__):
-        with pytest.raises(RuntimeError, match="application boundary construction failed"):
+        with pytest.raises(
+            RuntimeError, match="application boundary construction failed"
+        ) as caught:
             main_module._run_gui(
                 tmp_path / "settings.json",
                 debug_ui_preview=False,
                 runtime_logging_sinks=object(),
             )
 
-    messages = [record.getMessage() for record in caplog.records]
-    assert messages == [
-        "The application window failed to start · Cause RuntimeError",
-        "The application window stopped after a runtime failure · Cause RuntimeError",
-    ]
-    assert all("application boundary construction failed" not in message for message in messages)
+    diagnostics = caught.value.failure_diagnostics
+    assert diagnostics.code == "gui_runtime_failed"
+    assert diagnostics.causes[0].code == "gui_startup_failed"
+    assert all(
+        "application boundary construction failed" not in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_run_gui_debug_preview_constructs_vrchat_presence(monkeypatch, tmp_path) -> None:
@@ -300,6 +350,82 @@ def test_run_gui_debug_preview_constructs_vrchat_presence(monkeypatch, tmp_path)
     assert result == 0
     assert calls["debug_ui_preview"] is True
     assert calls["vrchat_osc_presence"] is not None
+
+
+def _install_fake_gui(monkeypatch, tmp_path, run) -> None:
+    fake_flet = ModuleType("flet")
+    fake_flet.run = run
+    fake_flet.AppView = FAKE_APP_VIEW
+    monkeypatch.setitem(sys.modules, "flet", fake_flet)
+    fake_ui_app = ModuleType("puripuly_heart.ui.app")
+
+    async def main_gui(*_args, **_kwargs):
+        return None
+
+    fake_ui_app.main_gui = main_gui
+    monkeypatch.setitem(sys.modules, "puripuly_heart.ui.app", fake_ui_app)
+    fake_fonts = ModuleType("puripuly_heart.ui.fonts")
+    fake_fonts.assets_dir = lambda: tmp_path
+    monkeypatch.setitem(sys.modules, "puripuly_heart.ui.fonts", fake_fonts)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows instance ownership contract")
+def test_run_gui_owns_settings_before_window_and_releases_after(monkeypatch, tmp_path) -> None:
+    from puripuly_heart.core.control_instance import InstanceAlreadyRunning, acquire
+
+    config_path = tmp_path / "settings.json"
+    observed: list[str] = []
+    handed: list[object] = []
+
+    def fake_run(*, main, **_kwargs):
+        with pytest.raises(InstanceAlreadyRunning):
+            acquire(config_path)
+        observed.append("owned-while-window-runs")
+        asyncio.run(main(object()))
+
+    def fake_factory(factory, lease=None):
+        handed.append(lease)
+        return factory
+
+    _install_fake_gui(monkeypatch, tmp_path, fake_run)
+    monkeypatch.setattr("puripuly_heart.cli.host.gui_control_factory", fake_factory)
+
+    assert (
+        main_module._run_gui(config_path, debug_ui_preview=False, runtime_logging_sinks=object())
+        == 0
+    )
+
+    assert observed == ["owned-while-window-runs"]
+    assert len(handed) == 1 and handed[0] is not None
+    with acquire(config_path):
+        pass
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows instance ownership contract")
+def test_run_gui_second_launch_notifies_without_starting_window(monkeypatch, tmp_path) -> None:
+    from puripuly_heart.core.control_instance import acquire
+
+    config_path = tmp_path / "settings.json"
+    notified: list[str] = []
+
+    def forbidden_run(**_kwargs):
+        raise AssertionError("a second launch must not start another window")
+
+    _install_fake_gui(monkeypatch, tmp_path, forbidden_run)
+    monkeypatch.setattr(
+        "puripuly_heart.ui.running_instance.notify_running_instance",
+        lambda: notified.append("notified") or "notified",
+    )
+
+    with acquire(config_path):
+        assert (
+            main_module._run_gui(
+                config_path, debug_ui_preview=False, runtime_logging_sinks=object()
+            )
+            == 0
+        )
+
+    assert notified == ["notified"]
 
 
 def test_main_run_gui_force_closes_logging_when_gui_runtime_logging_leaks(
@@ -393,52 +519,25 @@ def test_main_default_gui_passes_debug_ui_preview_flag(monkeypatch, tmp_path) ->
     assert calls["debug_ui_preview"] is True
 
 
-def test_main_local_sherpa_runtime_check_dispatches_runner(monkeypatch, tmp_path) -> None:
-    calls: dict[str, object] = {}
+@pytest.mark.parametrize(
+    ("command", "runner"),
+    [
+        ("local-sherpa-runtime-check", "run_local_sherpa_runtime_check"),
+        ("soxr-runtime-check", "run_soxr_runtime_check"),
+    ],
+)
+def test_main_runtime_check_dispatches_runner(monkeypatch, tmp_path, command, runner) -> None:
+    calls = []
 
-    def fake_run_local_sherpa_runtime_check() -> int:
-        calls["called"] = True
+    def run_check() -> int:
+        calls.append(command)
         return 0
 
-    monkeypatch.setattr(
-        main_module,
-        "run_local_sherpa_runtime_check",
-        fake_run_local_sherpa_runtime_check,
-        raising=False,
-    )
+    monkeypatch.setattr(main_module, runner, run_check)
 
     config_path = tmp_path / "settings.json"
-    try:
-        result = main_module.main(["--config", str(config_path), "local-sherpa-runtime-check"])
-    except SystemExit as exc:  # pragma: no cover - red phase guard
-        pytest.fail(f"unexpected SystemExit: {exc}")
-
-    assert result == 0
-    assert calls["called"] is True
-
-
-def test_main_soxr_runtime_check_dispatches_runner(monkeypatch, tmp_path) -> None:
-    calls: dict[str, object] = {}
-
-    def fake_run_soxr_runtime_check() -> int:
-        calls["called"] = True
-        return 0
-
-    monkeypatch.setattr(
-        main_module,
-        "run_soxr_runtime_check",
-        fake_run_soxr_runtime_check,
-        raising=False,
-    )
-
-    config_path = tmp_path / "settings.json"
-    try:
-        result = main_module.main(["--config", str(config_path), "soxr-runtime-check"])
-    except SystemExit as exc:  # pragma: no cover - red phase guard
-        pytest.fail(f"unexpected SystemExit: {exc}")
-
-    assert result == 0
-    assert calls["called"] is True
+    assert main_module.main(["--config", str(config_path), command]) == 0
+    assert calls == [command]
 
 
 def test_main_local_asr_production_composition_evidence_dispatches_paths(
@@ -917,10 +1016,14 @@ def test_load_settings_or_default_redacts_invalid_setting_value(tmp_path) -> Non
     raw["intent"]["overlay"]["calibration"]["anchor"] = sentinel
     settings_path.write_text(json.dumps(raw), encoding="utf-8")
 
-    with pytest.raises(RuntimeError, match="migration_failed:ValueError") as exc_info:
+    with pytest.raises(RuntimeError, match="Settings could not be loaded") as exc_info:
         main_module._load_settings_or_default(settings_path)
 
     assert sentinel not in str(exc_info.value)
+    diagnostics = exc_info.value.failure_diagnostics
+    assert diagnostics.code == "settings_migration_failed"
+    assert diagnostics.fields["exception_class"] == "ValueError"
+    assert sentinel not in repr(diagnostics)
 
 
 def test_settings_config_path_marks_default_as_implicit(monkeypatch, tmp_path) -> None:

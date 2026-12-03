@@ -18,7 +18,8 @@ from puripuly_heart.core.orchestrator.configuration import (
     TranslationRuntimeConfigSnapshot,
     TranslationRuntimeConfigSnapshotPort,
 )
-from puripuly_heart.core.speaker_identity import native_soniox_attribution
+from puripuly_heart.core.overlay.sink import PeerCaptionRevision
+from puripuly_heart.core.speaker_identity import native_peer_attribution
 from puripuly_heart.core.translation_policy import (
     TranslationContextPolicy,
     TranslationRuntimePolicy,
@@ -187,7 +188,7 @@ def _source_speaker_runs(
 ) -> tuple[FinalSpeakerRun, ...]:
     runs = transcript.final_speaker_runs
     if "".join(run.text for run in runs) != transcript.text:
-        attribution = native_soniox_attribution(transcript.text, runs)
+        attribution = native_peer_attribution(transcript.text, runs)
         return (
             FinalSpeakerRun(
                 transcript.text[start:end],
@@ -207,11 +208,11 @@ def _source_speaker_runs(
     return tuple(selected)
 
 
-def _native_soniox_source_groups(transcript: Transcript) -> tuple[_FinalTranscriptSegment, ...]:
+def _native_peer_source_groups(transcript: Transcript) -> tuple[_FinalTranscriptSegment, ...]:
     groups: list[_FinalTranscriptSegment] = []
     previous_attribution = None
     for segment in _final_transcript_segments(transcript, split_speakers=True):
-        attribution = native_soniox_attribution(
+        attribution = native_peer_attribution(
             segment.text,
             _source_speaker_runs(transcript, segment.source_text_start, segment.source_text_end),
         )
@@ -382,6 +383,7 @@ class TranslationTurnChild:
     )
     preparation_failure: Exception | None = field(default=None, repr=False, compare=False)
     canonical_attempt: bool = False
+    source_revision: int = 0
 
     @property
     def channel(self) -> ChannelId:
@@ -417,6 +419,9 @@ class TranslationOutputSubmission:
     peer_request_kind: Literal["final", "preview", "repair", "continuation"] = "final"
     peer_caption_revision: int = 0
     peer_superseded_unit_ids: tuple[UUID, ...] = ()
+    peer_lineage_revision: PeerCaptionRevision | None = field(default=None, compare=False)
+    peer_history_after: UUID | None = None
+    peer_history_removals: tuple[UUID, ...] = ()
     failure_diagnostics: ErrorDiagnostics | None = None
 
     def __post_init__(self) -> None:
@@ -547,6 +552,7 @@ class TranslationTurnLifecycleOwner:
         Callable[[SelfTurnPresentation, TranslationTurnRequest], Awaitable[None]] | None
     ) = None
     prepare_draft_child: Callable[[TranslationTurnChild], TranslationTurnChild] | None = None
+    on_draft_translation_ready: Callable[[TranslationTurnChild, Translation], None] | None = None
     _speculative_parent_id: UUID | None = field(default=None, init=False)
     policy: TranslationRuntimePolicy = field(default_factory=TranslationRuntimePolicy)
     _parents: dict[UUID, _TranslationTurnParent] = field(default_factory=dict)
@@ -581,6 +587,7 @@ class TranslationTurnLifecycleOwner:
     _blocked_channels: set[ChannelId] = field(default_factory=set)
     _accepting: bool = True
     _closed: bool = False
+    retirement_failure_diagnostics: ErrorDiagnostics | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         if self.peer_waiting_capacity < 1 or self.self_speech_waiting_capacity < 1:
@@ -701,12 +708,6 @@ class TranslationTurnLifecycleOwner:
                 request,
                 transcript=replace(request.transcript, created_at=previous.transcript.created_at),
             )
-        children = tuple(
-            replace(child, draft=True, provider_generation=provider_generation)
-            for child in self._build_children(
-                request, turn_generation=parent.turn_generation, turn_order=parent.turn_order
-            )
-        )
         reusable = bool(
             previous is not None
             and parent.children
@@ -722,8 +723,21 @@ class TranslationTurnLifecycleOwner:
             and previous.target_languages == request.target_languages
         )
         changed = previous is None or previous.transcript.text != request.transcript.text
+        source_revision = parent.source_revision
         if not parent.children or changed or not reusable:
-            parent.source_revision += 1
+            source_revision += 1
+        children = tuple(
+            replace(
+                child,
+                draft=True,
+                provider_generation=provider_generation,
+                source_revision=source_revision,
+            )
+            for child in self._build_children(
+                request, turn_generation=parent.turn_generation, turn_order=parent.turn_order
+            )
+        )
+        parent.source_revision = source_revision
         if not reusable:
             for task in parent.operations.values():
                 if not task.done():
@@ -783,6 +797,8 @@ class TranslationTurnLifecycleOwner:
         async with lock:
             if self.on_parent_admitted is not None:
                 await self.on_parent_admitted(parent.children)
+            for child in parent.children:
+                self._record_draft_translation(child, parent.results.get(child.target_index))
         if not self._self_speech_slots.locked():
             await self._self_speech_slots.acquire()
             parent.canonical_slot = True
@@ -883,9 +899,24 @@ class TranslationTurnLifecycleOwner:
         parent.result_revisions[child.target_index] = parent.source_revision
         if child.canonical_attempt:
             parent.final_attempts.add(child.target_index)
+        if parent.source_closed:
+            self._record_draft_translation(current, result)
         await self._publish_draft(parent)
         parent.results_changed.set()
         return result
+
+    def _record_draft_translation(
+        self, child: TranslationTurnChild, result: TranslationTurnProcessResult | None
+    ) -> None:
+        if (
+            self.on_draft_translation_ready is not None
+            and result is not None
+            and result.outcome == "translated"
+            and result.output is not None
+            and result.output.translation is not None
+            and not self.is_child_cancellation_requested(child)
+        ):
+            self.on_draft_translation_ready(child, result.output.translation)
 
     async def _publish_draft(self, parent: _TranslationTurnParent) -> None:
         request = parent.draft_request
@@ -1051,6 +1082,7 @@ class TranslationTurnLifecycleOwner:
                     parent.results[child.target_index] = result
                     parent.result_revisions[child.target_index] = parent.source_revision
                     parent.final_attempts.add(child.target_index)
+                    self._record_draft_translation(child, result)
                     await self._publish_draft(parent)
                 if result.output is not None:
                     result = replace(
@@ -1530,6 +1562,10 @@ class TranslationTurnLifecycleOwner:
             source_text_hash=translation.source_text_hash,
             source_text_len=translation.source_text_len,
             logical_turn_key=f"{translation.channel}:{parent_utterance_id}",
+            recovered_failures=translation.recovered_failures,
+            secondary_diagnostics=translation.secondary_diagnostics,
+            recovered_failures_truncated=translation.recovered_failures_truncated,
+            secondary_diagnostics_truncated=translation.secondary_diagnostics_truncated,
         )
 
     def _observe_predecessor_wait(
@@ -1852,6 +1888,8 @@ class TranslationTurnLifecycleOwner:
         )
         if parent is not None and not secondary:
             parent.failure_diagnostics = parent.failure_diagnostics or diagnostics
+        if secondary:
+            self.retirement_failure_diagnostics = diagnostics
         emit_failure(
             logger,
             diagnostics,
@@ -1889,6 +1927,8 @@ class TranslationTurnLifecycleOwner:
         )
         if not secondary:
             parent.failure_diagnostics = parent.failure_diagnostics or diagnostics
+        if secondary:
+            self.retirement_failure_diagnostics = diagnostics
         emit_failure(
             logger,
             diagnostics,
@@ -2014,8 +2054,14 @@ class TranslationTurnLifecycleOwner:
                                 request_id=child.request_id,
                             )
                         )
-                    except Exception:
-                        logger.exception("translation retirement output submission failed")
+                    except Exception as exc:
+                        self._record_child_failure(
+                            child,
+                            exc,
+                            "translation.output_submission_failed",
+                            stage="output_submit",
+                            secondary=True,
+                        )
                     else:
                         self._output_submitted_child_ids.add(child.utterance_id)
         except asyncio.CancelledError:

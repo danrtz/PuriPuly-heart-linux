@@ -84,11 +84,13 @@ from puripuly_heart.core.http_extensions import (
     http_extension_secret_key_prefix,
 )
 from puripuly_heart.core.local_translation.devices import list_llama_vulkan_devices
+from puripuly_heart.core.openrouter.openrouter_handoff import is_effectively_exhausted
 from puripuly_heart.core.orchestrator.self_translation_channel import TextSubmissionAdmission
 from puripuly_heart.core.telemetry import (
     AppActiveDayTelemetryResult,
     AppActiveDayTelemetryService,
     AppActiveDayTelemetryState,
+    TelemetryPersistenceResult,
 )
 
 
@@ -264,6 +266,15 @@ class UiManagedRuntimeAdapter:
         )
         metadata = usage.usage_metadata
         remaining = usage.remaining_percent if scope_matches else None
+        observation = usage.current_result(usage_state)
+        trial = state.trial if state.settings_available else "unknown"
+        if (
+            trial == "active"
+            and scope_matches
+            and metadata is not None
+            and is_effectively_exhausted(metadata)
+        ):
+            trial = "exhausted"
         return {
             "provider": (
                 ("qq" if state.managed_china else "discord")
@@ -282,6 +293,7 @@ class UiManagedRuntimeAdapter:
                 else None
             ),
             "in_progress": auth.dashboard_action() == "in_progress",
+            "trial": trial,
             "budget": {
                 "unit": "percent",
                 "remaining_percent": remaining,
@@ -292,6 +304,32 @@ class UiManagedRuntimeAdapter:
                 ),
                 "freshness": "unknown",
             },
+            "diagnostics": observation.diagnostics if observation is not None else None,
+            "secondary_diagnostics": (
+                observation.secondary_diagnostics if observation is not None else ()
+            ),
+            "secondary_omitted_count": (
+                observation.secondary_omitted_count if observation is not None else 0
+            ),
+        }
+
+    async def refresh_managed_account_usage(self) -> dict:
+        usage = self.managed.usage
+        result = await usage.refresh(auto_show_founder_letter=False)
+        if result is None or not result.key_available:
+            return {"status": "action_required", "reason": "credential_unavailable"}
+        if result.metadata is not None:
+            exhausted = is_effectively_exhausted(result.metadata)
+            return {
+                "status": "failed" if exhausted else "applied",
+                "managed_access": "unusable" if exhausted else "usable",
+                "managed_remaining_percent": usage.remaining_percent_for(result.metadata),
+            }
+        status_code = result.diagnostics.status_code if result.diagnostics is not None else None
+        return {
+            "status": "failed",
+            "managed_access": "unusable" if status_code in (401, 403) else "unknown",
+            "diagnostics": result.diagnostics,
         }
 
     async def start_qq_managed_auth_from_dialog(self, **kwargs: object) -> object:
@@ -358,29 +396,25 @@ class UiSettingsRuntimeAdapter:
         if settings is None:
             return False
         provider, general, prompt, overlay = settings_view_surface_snapshots(settings)
-        return bool(
-            self.projection.render_surfaces(
-                provider=provider,
-                general=general,
-                prompt=prompt,
-                overlay=overlay,
-                compatibility_settings=settings,
-                preserve_custom_vocab_draft=preserve_custom_vocab_draft,
-            )
-        )
+        return self.projection.render_surfaces(
+            provider=provider,
+            general=general,
+            prompt=prompt,
+            overlay=overlay,
+            compatibility_settings=settings,
+            preserve_custom_vocab_draft=preserve_custom_vocab_draft,
+        ).loaded
 
     def refresh_settings_after_openrouter_pkce_success(self) -> bool:
         settings = self.settings.canonical
         if settings is None:
             return False
         provider, _general, prompt, _overlay = settings_view_surface_snapshots(settings)
-        return bool(
-            self.projection.refresh_after_openrouter_pkce_success(
-                provider=provider,
-                prompt=prompt,
-                compatibility_settings=settings,
-            )
-        )
+        return self.projection.refresh_after_openrouter_pkce_success(
+            provider=provider,
+            prompt=prompt,
+            compatibility_settings=settings,
+        ).loaded
 
     def merge_settings_tab_apply_with_current_languages(
         self,
@@ -686,12 +720,11 @@ class UiProviderRuntimeAdapter:
             active_secret = None
             if translation.connection == "official_byok":
                 active_secret = {
-                    "gemini": "google_api_key",
                     "openai": "openai_api_key",
                     "deepseek": "deepseek_api_key",
                 }.get(provider_llm_for_translation(translation.model, translation.connection))
             elif (
-                translation.connection == "openrouter"
+                translation.connection in {"openrouter", "openrouter_korea"}
                 and translation.openrouter_selected_source == "byok"
             ):
                 active_secret = "openrouter_api_key"
@@ -795,10 +828,10 @@ class UiEngagementRuntimeAdapter:
             broker_base_url=(canonical.intent.translation.openrouter_broker_base_url),
         )
 
-        async def persist(updated: AppActiveDayTelemetryState) -> bool:
+        async def persist(updated: AppActiveDayTelemetryState) -> TelemetryPersistenceResult:
             current = self.settings.canonical
             if current is None:
-                return False
+                return TelemetryPersistenceResult(False)
             next_settings = replace(
                 current,
                 state=replace(
@@ -810,7 +843,13 @@ class UiEngagementRuntimeAdapter:
                 ),
             )
             await self.settings_application.apply(next_settings)
-            return self.settings_application.results.committed()
+            result = self.settings_application.results.current
+            return TelemetryPersistenceResult(
+                self.settings_application.results.committed(),
+                result.diagnostics if result is not None else None,
+                result.secondary_diagnostics if result is not None else (),
+                result.secondary_omitted_count if result is not None else 0,
+            )
 
         return await self.telemetry.record_app_active_day(
             state,
@@ -843,6 +882,7 @@ class UiDiagnosticsRuntimeAdapter:
     cycle_capture_fault: Callable[[], str]
     cycle_stt_fault: Callable[[], str]
     clear_audio_faults: Callable[[], None]
+    toggle_photo_limited: Callable[[], bool]
 
     def cycle_debug_capture_fault_profile(self) -> str:
         return self.cycle_capture_fault()
@@ -852,3 +892,6 @@ class UiDiagnosticsRuntimeAdapter:
 
     def clear_debug_audio_fault_profiles(self) -> None:
         self.clear_audio_faults()
+
+    def toggle_debug_photo_limited(self) -> bool:
+        return self.toggle_photo_limited()

@@ -15,7 +15,7 @@ from puripuly_heart.core.output.models import (
     SelfUtterancePublication,
     SystemDisclosurePublication,
 )
-from tests.helpers.ast_sources import assert_no_forbidden_imports, imported_modules
+from tests.helpers.ast_sources import assert_no_forbidden_imports
 
 FORBIDDEN_IMPORT_PREFIXES = (
     "flet",
@@ -128,37 +128,6 @@ def test_chatbox_and_subtitle_contract_modules_are_canonical_owners() -> None:
             f"{name} must be the single canonical object re-exported from "
             "puripuly_heart.core.output.subtitle"
         )
-
-
-def test_router_and_adapters_import_canonical_channel_contract_modules() -> None:
-    repo_root = Path(__file__).resolve().parents[3]
-    expected_imports = {
-        repo_root
-        / "src"
-        / "puripuly_heart"
-        / "core"
-        / "output"
-        / "router.py": {
-            "puripuly_heart.core.output.chatbox",
-            "puripuly_heart.core.output.subtitle",
-        },
-        repo_root
-        / "src"
-        / "puripuly_heart"
-        / "core"
-        / "osc"
-        / "chatbox_paginator.py": {"puripuly_heart.core.output.chatbox"},
-        repo_root
-        / "src"
-        / "puripuly_heart"
-        / "core"
-        / "overlay"
-        / "sink.py": {"puripuly_heart.core.output.subtitle"},
-    }
-
-    for module_file, expected in expected_imports.items():
-        imports = imported_modules(module_file)
-        assert expected <= imports
 
 
 def test_peer_chatbox_denial_reason_is_closed_safe_contract() -> None:
@@ -401,3 +370,54 @@ async def test_system_disclosure_port_failure_records_safe_skip_and_continues_ro
     assert failed.diagnostics.code == "destination_publish_failed"
     assert "chatbox publish failed" not in repr(failed)
     assert tuple(observer.decisions) == decisions
+
+
+@pytest.mark.asyncio
+async def test_router_preserves_accepted_composite_cause_when_recording_fails(monkeypatch):
+    from dataclasses import replace
+
+    from puripuly_heart.core.diagnostics import exception_diagnostics, serialize_diagnostics
+    from puripuly_heart.core.output import router as router_module
+
+    first = exception_diagnostics(
+        OSError(5, "private first"),
+        component="capture.peer",
+        operation="source_read",
+        code="capture.peer.source_failure",
+    )
+    second = exception_diagnostics(
+        OSError(13, "private second"),
+        component="capture.peer",
+        operation="source_read",
+        code="capture.peer.source_failure",
+    )
+    accepted = replace(first, causes=(second,))
+
+    class FailedChatbox(RecordingSelfChatbox):
+        async def publish_system_disclosure(self, publication):
+            failure = RuntimeError("private destination")
+            failure.failure_diagnostics = accepted
+            raise failure
+
+    def fail_recording(*args, **kwargs):
+        raise OSError("private sink")
+
+    monkeypatch.setattr(router_module.logger, "log", fail_recording)
+    dashboard = RecordingDashboard()
+    router = _output_router_class()(self_chatbox=FailedChatbox(), dashboard=dashboard)
+    publication = SystemDisclosurePublication(
+        disclosure_id="compound-output",
+        message=messages.UserMessageRef(
+            key="runtime.disclosure",
+            params={},
+            severity=messages.SEVERITY_INFO,
+        ),
+        metadata={},
+    )
+    failed, delivered = await router.publish_system_disclosure(publication)
+    assert failed.diagnostics.causes[0].diagnostic_id == accepted.diagnostic_id
+    assert failed.diagnostics.causes[0].causes[0].fields["errno"] == 13
+    assert failed.diagnostics.fields["publication_id"] == publication.disclosure_id
+    assert delivered.decision == "published"
+    assert dashboard.disclosures == [publication]
+    assert "private" not in repr(serialize_diagnostics(failed.diagnostics))

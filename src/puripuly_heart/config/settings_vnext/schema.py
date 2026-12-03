@@ -19,22 +19,26 @@ from puripuly_heart.config.audio_host_api import (
 from puripuly_heart.config.overlay_calibration import OverlayCalibration
 from puripuly_heart.config.prompts import normalize_system_prompt_override
 from puripuly_heart.config.provider_values import (
+    CUSTOM_STT_REALTIME_LEGACY,
+    CUSTOM_STT_REALTIME_PROFILES,
+    ELEVENLABS_SCRIBE_STT_MODEL,
     normalize_cloud_free_tier_providers,
     normalize_stt_provider,
 )
 from puripuly_heart.config.resolved import normalize_legacy_vad_onset_threshold
+from puripuly_heart.config.service_endpoints import DEFAULT_OPENROUTER_BROKER_BASE_URL
 from puripuly_heart.core.translation_policy import (
     FIXED_TRANSLATION_POLICY,
     TranslationRuntimePolicy,
 )
 
-VNEXT_SETTINGS_SCHEMA_VERSION: Final = 54
+VNEXT_SETTINGS_SCHEMA_VERSION: Final = 60
 OSC_DEFAULT_HOST: Final = "127.0.0.1"
 OSC_DEFAULT_SEND_PORT: Final = 9000
 OSC_DEFAULT_RECEIVE_PORT: Final = 9001
 OSC_CONNECTION_MODES: Final = ("automatic", "manual", "off")
+PHOTO_ROUTES: Final = ("managed", "chatgpt", "openai", "gemini")
 
-DEFAULT_OPENROUTER_BROKER_BASE_URL: Final = "https://puripuly-heart-broker.kapitalismho.workers.dev"
 DEFAULT_CUSTOM_VOCAB_TERMS: Final[Mapping[str, tuple[str, ...]]] = {}
 MANAGED_AUTH_CLAIM_SOURCE_DISCORD: Final = "discord"
 MANAGED_AUTH_CLAIM_SOURCE_QQ: Final = "qq"
@@ -309,11 +313,6 @@ class QwenTranslationIntent:
 
 
 @dataclass(frozen=True, slots=True)
-class GeminiTranslationIntent:
-    llm_model: str = "gemini-3.8-flash"
-
-
-@dataclass(frozen=True, slots=True)
 class DeepSeekTranslationIntent:
     llm_model: str = "deepseek-flash"
 
@@ -334,7 +333,6 @@ class TranslationIntent:
     openrouter_selected_source: str = "managed"
     openrouter_selection_alias: str | None = "gemma4_26b_31b_managed"
     openrouter_provider_routing: str = "gemma4_26b_31b_latency"
-    gemini: GeminiTranslationIntent = field(default_factory=GeminiTranslationIntent)
     deepseek: DeepSeekTranslationIntent = field(default_factory=DeepSeekTranslationIntent)
     qwen: QwenTranslationIntent = field(default_factory=QwenTranslationIntent)
     gpu_device_id: str = "auto"
@@ -373,7 +371,12 @@ class GeminiTranscribeSTTIntent:
 
 @dataclass(frozen=True, slots=True)
 class ElevenLabsScribeSTTIntent:
-    model: str = "scribe_v2_realtime"
+    model: str = ELEVENLABS_SCRIBE_STT_MODEL
+    enable_speaker_diarization: bool = False
+
+    def __post_init__(self) -> None:
+        if self.model != ELEVENLABS_SCRIBE_STT_MODEL:
+            raise ValueError("Unsupported Scribe model")
 
 
 @dataclass(frozen=True, slots=True)
@@ -382,7 +385,7 @@ class SonioxSTTIntent:
     endpoint: str = "wss://stt-rt.soniox.com/transcribe-websocket"
     keepalive_interval_s: float = 10.0
     trailing_silence_ms: int = 100
-    enable_speaker_diarization: bool = True
+    enable_speaker_diarization: bool = False
 
     def __post_init__(self) -> None:
         if self.model == "stt-rt-v5":
@@ -396,6 +399,11 @@ class CustomSTTIntent:
     endpoint: str = ""
     model: str = ""
     extra: dict[str, object] = field(default_factory=dict)
+    realtime_profile: str = CUSTOM_STT_REALTIME_LEGACY
+
+    def __post_init__(self) -> None:
+        if self.realtime_profile not in CUSTOM_STT_REALTIME_PROFILES:
+            raise ValueError("Unsupported Custom Realtime profile")
 
 
 @dataclass(frozen=True, slots=True)
@@ -697,6 +705,7 @@ class OverlayIntent:
     show_translation: bool = True
     show_peer_original: bool = True
     japanese_furigana: bool = False
+    vr_compatibility_mode: bool = False
     calibration: OverlayCalibration = field(default_factory=OverlayCalibration)
     desktop_flet: DesktopFletOverlayIntent = field(default_factory=DesktopFletOverlayIntent)
 
@@ -805,6 +814,21 @@ class PerformanceIntent:
 
 
 @dataclass(frozen=True, slots=True)
+class PhotoIntent:
+    enabled: bool = True
+    route: str = "managed"
+    delete_translated: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ValueError("photo enabled must be a boolean")
+        if self.route not in PHOTO_ROUTES:
+            raise ValueError("photo route must be managed, chatgpt, openai or gemini")
+        if not isinstance(self.delete_translated, bool):
+            raise ValueError("photo delete_translated must be a boolean")
+
+
+@dataclass(frozen=True, slots=True)
 class UserIntentSettings:
     performance: PerformanceIntent = field(default_factory=PerformanceIntent)
     translation: TranslationIntent = field(default_factory=TranslationIntent)
@@ -822,6 +846,7 @@ class UserIntentSettings:
     integrated_context: IntegratedContextIntent = field(default_factory=IntegratedContextIntent)
     telemetry: TelemetryIntent = field(default_factory=TelemetryIntent)
     prompts: PromptIntent = field(default_factory=PromptIntent)
+    photo: PhotoIntent = field(default_factory=PhotoIntent)
 
 
 @dataclass(frozen=True, slots=True)
@@ -901,10 +926,9 @@ class ProviderVerificationEntry:
 @dataclass(frozen=True, slots=True)
 class ProviderVerificationState:
     deepgram: ProviderVerificationEntry = field(default_factory=ProviderVerificationEntry)
-    gemini_transcribe: ProviderVerificationEntry = field(default_factory=ProviderVerificationEntry)
+    gemini: ProviderVerificationEntry = field(default_factory=ProviderVerificationEntry)
     elevenlabs_scribe: ProviderVerificationEntry = field(default_factory=ProviderVerificationEntry)
     soniox: ProviderVerificationEntry = field(default_factory=ProviderVerificationEntry)
-    google: ProviderVerificationEntry = field(default_factory=ProviderVerificationEntry)
     openrouter: ProviderVerificationEntry = field(default_factory=ProviderVerificationEntry)
     openai: ProviderVerificationEntry = field(default_factory=ProviderVerificationEntry)
     deepseek: ProviderVerificationEntry = field(default_factory=ProviderVerificationEntry)
@@ -1141,7 +1165,6 @@ __all__ = [
     "DesktopFletOverlayPositionIntent",
     "DesktopFletOverlayVisualIntent",
     "GithubStarPromptState",
-    "GeminiTranslationIntent",
     "IntegratedContextIntent",
     "IntegratedContextState",
     "is_safe_compatibility_extension_key",
@@ -1160,6 +1183,7 @@ __all__ = [
     "PeerTranslationState",
     "PersistedOperationalState",
     "ProcessCaptureTargetIntent",
+    "PhotoIntent",
     "PromptIntent",
     "ProviderVerificationEntry",
     "ProviderVerificationState",
@@ -1175,6 +1199,7 @@ __all__ = [
     "UserIntentSettings",
     "VNEXT_SETTINGS_SCHEMA_VERSION",
     "OSC_CONNECTION_MODES",
+    "PHOTO_ROUTES",
     "OSC_DEFAULT_HOST",
     "OSC_DEFAULT_RECEIVE_PORT",
     "OSC_DEFAULT_SEND_PORT",

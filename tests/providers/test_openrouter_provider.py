@@ -306,7 +306,7 @@ async def test_httpx_openrouter_client_builds_reasoning_disabled_request_with_la
     assert body["user"] == "managed-user-123"
     assert body["provider"] == {
         "sort": {"by": "latency"},
-        "only": ["cloudflare", "dekallm/bf16", "nextbit/bf16", "makora"],
+        "only": ["makora", "deepinfra/fp8"],
         "allow_fallbacks": True,
     }
     assert body["messages"][0] == {"role": "system", "content": "SYSTEM"}
@@ -435,40 +435,11 @@ def test_openrouter_cache_schema_requires_luna_only_routing_and_preserves_custom
 
 
 @pytest.mark.asyncio
-async def test_httpx_openrouter_client_google_gemini_latency_denies_data_collection(
-    monkeypatch,
-) -> None:
-    fake_client = FakeAsyncClient()
-    monkeypatch.setattr("httpx.AsyncClient", lambda **_kwargs: fake_client)
-
-    client = HttpxOpenRouterClient(
-        api_key="test-key",
-        model="google/gemini-3.8-flash",
-        base_url="https://example",
-        provider_routing=OpenRouterProviderRouting.GOOGLE_GEMINI_LATENCY,
-    )
-    await client.translate(
-        text="hello",
-        system_prompt="SYSTEM",
-        source_language="ko-KR",
-        target_language="en",
-    )
-
-    body = fake_client.last_request["json"]
-    assert body["provider"] == {
-        "sort": "latency",
-        "only": ["google-vertex", "google-ai-studio"],
-        "allow_fallbacks": True,
-        "data_collection": "deny",
-    }
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "provider_routing",
     [
-        OpenRouterProviderRouting.DEEPSEEK_ONLY,
-        OpenRouterProviderRouting.DEEPSEEK_V4_FLASH_LATENCY,
+        OpenRouterProviderRouting.DEFAULT,
+        OpenRouterProviderRouting.DEEPSEEK_V4_FLASH_41_STRICT,
     ],
 )
 async def test_httpx_openrouter_client_deepseek_41_routing_is_strict(
@@ -494,7 +465,7 @@ async def test_httpx_openrouter_client_deepseek_41_routing_is_strict(
 
     body = fake_client.last_request["json"]
     assert body["provider"] == {
-        "only": ["inference-net", "deepseek"],
+        "only": ["inference-net", "morph"],
         "allow_fallbacks": False,
     }
 
@@ -521,110 +492,23 @@ async def test_httpx_openrouter_client_deepseek_41_model_overrides_stale_route(
 
     body = fake_client.last_request["json"]
     assert body["provider"] == {
-        "only": ["inference-net", "deepseek"],
+        "only": ["inference-net", "morph"],
         "allow_fallbacks": False,
     }
 
 
 @pytest.mark.asyncio
-async def test_httpx_openrouter_client_deepseek_40_uses_requested_provider_pool(
-    monkeypatch,
-) -> None:
-    fake_client = FakeAsyncClient()
-    monkeypatch.setattr("httpx.AsyncClient", lambda **_kwargs: fake_client)
-    client = HttpxOpenRouterClient(
-        api_key="test-key",
-        model="deepseek/deepseek-v4-flash-0731",
-        base_url="https://example",
-        provider_routing=OpenRouterProviderRouting.GEMMA4_26B_31B_LATENCY,
-    )
-    await client.translate(
-        text="hello",
-        system_prompt="SYSTEM",
-        source_language="ko-KR",
-        target_language="zh-CN",
-    )
-
-    assert fake_client.last_request["json"]["provider"] == {
-        "only": [
-            "makora",
-            "together",
-            "wafer/fast",
-            "baidu/fp8",
-        ],
-        "sort": {"by": "latency", "partition": "none"},
-        "allow_fallbacks": True,
-    }
-
-
-@pytest.mark.asyncio
-async def test_httpx_openrouter_client_deepseek_40_china_pins_baidu(
-    monkeypatch,
-) -> None:
-    fake_client = FakeAsyncClient()
-    monkeypatch.setattr("httpx.AsyncClient", lambda **_kwargs: fake_client)
-    client = HttpxOpenRouterClient(
-        api_key="test-key",
-        model="deepseek/deepseek-v4-flash-0731",
-        base_url="https://example",
-        provider_routing=OpenRouterProviderRouting.DEEPSEEK_V4_FLASH_CHINA,
-    )
-    await client.translate(
-        text="hello",
-        system_prompt="SYSTEM",
-        source_language="ko-KR",
-        target_language="zh-CN",
-    )
-
-    assert fake_client.last_request["json"]["provider"] == {
-        "only": ["baidu/fp8"],
-        "allow_fallbacks": False,
-    }
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("model", "primary_connection", "expected_route", "expected_preferences"),
-    [
-        (
-            "deepseek_v4_flash",
-            "openrouter",
-            "deepseek_v4_flash_latency",
-            {
-                "only": [
-                    "makora",
-                    "together",
-                    "wafer/fast",
-                    "baidu/fp8",
-                ],
-                "sort": {"by": "latency", "partition": "none"},
-                "allow_fallbacks": True,
-            },
-        ),
-        (
-            "deepseek_v4_flash_41",
-            "managed_china",
-            "deepseek_v4_flash_41_strict",
-            {
-                "only": ["inference-net", "deepseek"],
-                "allow_fallbacks": False,
-            },
-        ),
-    ],
-)
+@pytest.mark.parametrize("primary_connection", ["managed", "managed_china", "openrouter"])
 async def test_resolved_deepseek_fallback_preserves_primary_provider_pool(
     monkeypatch,
-    model: str,
     primary_connection: str,
-    expected_route: str,
-    expected_preferences: dict[str, object],
 ) -> None:
     fake_client = FakeAsyncClient()
     monkeypatch.setattr("httpx.AsyncClient", lambda **_kwargs: fake_client)
     resolved = resolve_llm_config(
         RuntimeResolutionInput(
             translation=TranslationRuntimeIntent(
-                model=model,
+                model="deepseek_v4_flash_41",
                 connection=primary_connection,
             ),
             openrouter=OpenRouterRuntimeIntent(selected_source="byok"),
@@ -633,7 +517,8 @@ async def test_resolved_deepseek_fallback_preserves_primary_provider_pool(
 
     assert resolved.fallback is not None
     fallback = resolved.fallback.target
-    assert fallback.provider_routing == expected_route
+    assert fallback == resolved.primary
+    assert fallback.provider_routing == "deepseek_v4_flash_41_strict"
     client = HttpxOpenRouterClient(
         api_key="test-key",
         model=fallback.model,
@@ -646,7 +531,9 @@ async def test_resolved_deepseek_fallback_preserves_primary_provider_pool(
         source_language="ko-KR",
         target_language="zh-CN",
     )
-    assert fake_client.last_request["json"]["provider"] == expected_preferences
+    body = fake_client.last_request["json"]
+    assert body["model"] == "deepseek/deepseek-v4.1-flash-1017"
+    assert body["provider"]["allow_fallbacks"] is False
 
 
 @pytest.mark.asyncio
@@ -673,7 +560,7 @@ async def test_httpx_openrouter_client_gemma_pool_ignores_explicit_latency_routi
     body = fake_client.last_request["json"]
     assert body["provider"] == {
         "sort": {"by": "latency"},
-        "only": ["cloudflare", "dekallm/bf16", "nextbit/bf16", "makora"],
+        "only": ["makora", "deepinfra/fp8"],
         "allow_fallbacks": True,
     }
 
@@ -931,3 +818,20 @@ async def test_openrouter_retry_after_only_accepts_bounded_valid_values(
         assert report.diagnostics.retry_after_ms == expected
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_optional_metadata_failure_retains_typed_safe_cause(monkeypatch):
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(403, json={"error": "PRIVATE_SECRET"}, request=request)
+    )
+    monkeypatch.setattr(
+        "puripuly_heart.providers.llm.openrouter.network_clients.external_async_client",
+        lambda **_kwargs: httpx.AsyncClient(transport=transport, trust_env=False),
+    )
+    with pytest.raises(httpx.HTTPStatusError) as failure:
+        await OpenRouterLLMProvider.fetch_key_metadata("PRIVATE_SECRET")
+    diagnostics = failure.value.failure_diagnostics
+    assert diagnostics.status_code == 403
+    assert diagnostics.category == "auth"
+    assert "PRIVATE_SECRET" not in repr(diagnostics)

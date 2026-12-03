@@ -2,73 +2,75 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import AsyncExitStack
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from websockets.exceptions import SecurityError
 
 from puripuly_heart.core import network_clients
+from puripuly_heart.providers.stt import elevenlabs_scribe, gemini_transcribe, sdk_network
 from puripuly_heart.providers.stt.genai_network import configure_live_network
-from puripuly_heart.providers.stt.sdk_network import ExternalScribeRealtime, deepgram_listen_connect
+from puripuly_heart.providers.stt.sdk_network import deepgram_listen_connect
 from tests.core.test_external_network import certificates as certificates
 from tests.core.test_external_network import (
     isolated_network_environment as isolated_network_environment,
 )
 from tests.core.test_external_network import loopback_websocket_server, recording_proxy
+from tests.helpers.scoped_provider_sessions import _deepgram_result
 
 
 @pytest.mark.parametrize("https_proxy", [False, True])
-async def test_scribe_sdk_verified_proxy_audio_event_flow(certificates, monkeypatch, https_proxy):
-    from elevenlabs.realtime import AudioFormat, CommitStrategy, RealtimeEvents
-
+async def test_scribe_raw_verified_proxy_audio_event_flow(certificates, monkeypatch, https_proxy):
     root, _, contexts = certificates
     monkeypatch.setenv("SSL_CERT_FILE", str(root))
     requests = []
 
     async def handler(ws):
-        requests.append((ws.request.path, ws.request.headers, json.loads(await ws.recv())))
-        await ws.send(json.dumps({"message_type": "partial_transcript", "text": "recognized"}))
+        await ws.send(json.dumps({"message_type": "session_started", "session_id": "native-id"}))
+        raw_audio = await ws.recv()
+        raw_commit = await ws.recv()
+        assert isinstance(raw_audio, str)
+        assert isinstance(raw_commit, str)
+        audio = json.loads(raw_audio)
+        commit = json.loads(raw_commit)
+        requests.append((ws.request.path, ws.request.headers, audio, commit))
+        await ws.send(json.dumps({"message_type": "committed_transcript", "text": "recognized"}))
         await ws.wait_closed()
 
     async with recording_proxy(contexts["valid"] if https_proxy else None) as (proxy, recorded):
         monkeypatch.setenv("ALL_PROXY", proxy)
         async with loopback_websocket_server(handler, ssl=contexts["valid"]) as server:
-            scribe = ExternalScribeRealtime(
-                api_key="test-key", base_url=f"wss://localhost:{server.sockets[0].getsockname()[1]}"
+            monkeypatch.setattr(
+                elevenlabs_scribe,
+                "_SCRIBE_URL",
+                f"wss://localhost:{server.sockets[0].getsockname()[1]}/v1/speech-to-text/realtime",
             )
-            connection = await scribe.connect(
-                {
-                    "model_id": "scribe_v2_realtime",
-                    "audio_format": AudioFormat.PCM_16000,
-                    "sample_rate": 16000,
-                    "commit_strategy": CommitStrategy.MANUAL,
-                    "language_code": "en",
-                    "keyterms": ["PuriPuly"],
-                }
+            backend = elevenlabs_scribe.ElevenLabsScribeSTTBackend(
+                api_key="test-key", language_code="en", keyterms=("PuriPuly",)
             )
-            result = asyncio.get_running_loop().create_future()
-            connection.on(RealtimeEvents.PARTIAL_TRANSCRIPT, lambda event: result.set_result(event))
+            session = await backend.open_session()
             try:
-                await connection.send({"audio_base_64": "AAA="})
-                assert (await asyncio.wait_for(result, 5))["text"] == "recognized"
+                await session.send_audio(b"\x00\x00")
+                await session.on_speech_end()
+                event = await asyncio.wait_for(anext(session.events()), 5)
+                assert (event.text, event.is_final) == ("recognized", True)
             finally:
-                await connection.close()
-    path, headers, audio = requests[0]
+                await session.close()
+    path, headers, audio, commit = requests[0]
     query = parse_qs(urlsplit(path).query)
-    assert query["model_id"] == ["scribe_v2_realtime"]
+    assert query["model_id"] == ["scribe_v3_live"]
     assert query["language_code"] == ["en"]
     assert query["keyterms"] == ["PuriPuly"]
     assert headers["xi-api-key"] == "test-key"
     assert audio["message_type"] == "input_audio_chunk"
     assert audio["audio_base_64"] == "AAA="
+    assert commit["commit"] and not commit["audio_base_64"]
     assert len(recorded) == 1
 
 
 @pytest.mark.parametrize("https_proxy", [False, True])
 async def test_deepgram_sdk_verified_proxy_message_flow(certificates, monkeypatch, https_proxy):
-    from deepgram import AsyncDeepgramClient
-    from deepgram.environment import DeepgramClientEnvironment
-
     root, _, contexts = certificates
     monkeypatch.setenv("SSL_CERT_FILE", str(root))
     requests = []
@@ -105,36 +107,29 @@ async def test_deepgram_sdk_verified_proxy_message_flow(certificates, monkeypatc
     async with recording_proxy(contexts["valid"] if https_proxy else None) as (proxy, recorded):
         monkeypatch.setenv("ALL_PROXY", proxy)
         async with loopback_websocket_server(handler, ssl=contexts["valid"]) as server:
-            url = f"wss://localhost:{server.sockets[0].getsockname()[1]}"
+            url = f"wss://localhost:{server.sockets[0].getsockname()[1]}/v1/listen"
+            monkeypatch.setattr(sdk_network, "_DEEPGRAM_LISTEN_URL", url)
 
             async def operation():
-                async with network_clients.external_async_client() as http_client:
-                    client = AsyncDeepgramClient(
-                        api_key="test-key",
-                        httpx_client=http_client,
-                        environment=DeepgramClientEnvironment(
-                            base=url, production=url, agent=url, agent_rest=url
-                        ),
-                    )
-                    async with deepgram_listen_connect(
-                        client,
-                        model="nova-3",
-                        language="en",
-                        encoding="linear16",
-                        sample_rate=16000,
-                        channels=1,
-                        interim_results=False,
-                        punctuate=True,
-                        vad_events=False,
-                        endpointing=False,
-                        keyterm=["first", "second"],
-                    ) as connection:
-                        await connection.send_media(b"\0\0")
-                        result = (await connection.recv()).channel.alternatives[0].transcript
-                        await connection.send_finalize()
-                        await connection.send_keep_alive()
-                        await connection.send_close_stream()
-                        return result
+                async with deepgram_listen_connect(
+                    "test-key",
+                    model="nova-3",
+                    language="en",
+                    encoding="linear16",
+                    sample_rate=16000,
+                    channels=1,
+                    interim_results=False,
+                    punctuate=True,
+                    vad_events=False,
+                    endpointing=False,
+                    keyterm=["first", "second"],
+                ) as connection:
+                    await connection.send_media(b"\0\0")
+                    result = (await connection.recv()).channel.alternatives[0].transcript
+                    await connection.send_finalize()
+                    await connection.send_keep_alive()
+                    await connection.send_close_stream()
+                    return result
 
             assert await asyncio.wait_for(operation(), 10) == "recognized"
     path, headers, audio = requests[0]
@@ -154,16 +149,62 @@ async def test_deepgram_sdk_verified_proxy_message_flow(certificates, monkeypatc
     assert len(recorded) == 1
 
 
+async def test_deepgram_concurrent_connections_keep_proxy_and_stop_independent(
+    certificates, monkeypatch
+):
+    root, _, contexts = certificates
+    monkeypatch.setenv("SSL_CERT_FILE", str(root))
+    sessions = {}
+
+    async def handler(ws):
+        key = ws.request.headers["Authorization"]
+        sessions[key] = ws.request.headers["x-deepgram-session-id"]
+        async for pcm in ws:
+            await ws.send(_deepgram_result(pcm.decode()).model_dump_json())
+
+    async def recognize(connection, pcm):
+        await connection.send_media(pcm)
+        return (await connection.recv()).channel.alternatives[0].transcript
+
+    async with asyncio.timeout(5), AsyncExitStack() as stack:
+        proxy, recorded = await stack.enter_async_context(recording_proxy(contexts["valid"]))
+        server = await stack.enter_async_context(
+            loopback_websocket_server(handler, ssl=contexts["valid"])
+        )
+        port = server.sockets[0].getsockname()[1]
+        monkeypatch.setattr(
+            sdk_network, "_DEEPGRAM_LISTEN_URL", f"wss://localhost:{port}/v1/listen"
+        )
+        monkeypatch.setenv("ALL_PROXY", proxy)
+        monkeypatch.setenv("NO_PROXY", "localhost")
+        direct = await stack.enter_async_context(
+            deepgram_listen_connect("self-key", model="nova-3")
+        )
+        monkeypatch.delenv("NO_PROXY")
+        async with deepgram_listen_connect("peer-key", model="nova-3") as proxied:
+            assert await asyncio.gather(
+                recognize(direct, b"self"), recognize(proxied, b"peer")
+            ) == ["self", "peer"]
+        assert await recognize(direct, b"fresh self") == "fresh self"
+
+    assert len(recorded) == 1
+    assert sessions.keys() == {"Token self-key", "Token peer-key"}
+    assert sessions["Token self-key"] != sessions["Token peer-key"]
+
+
 @pytest.mark.parametrize("https_proxy", [False, True])
 async def test_genai_live_verified_proxy_setup_audio_flow(certificates, monkeypatch, https_proxy):
-    from google import genai
-    from google.genai import types
-
+    monkeypatch.setenv("GOOGLE_GENAI_API_VERSION", "v1")
+    monkeypatch.setenv("GOOGLE_GENAI_USE_ENTERPRISE", "true")
+    monkeypatch.setenv("GOOGLE_GENAI_HTTP_CLIENT", "httpx2")
     root, _, contexts = certificates
     monkeypatch.setenv("SSL_CERT_FILE", str(root))
     messages = []
+    requests = []
+    clients = []
 
     async def handler(ws):
+        requests.append(ws.request)
         messages.append(json.loads(await ws.recv()))
         await ws.send(json.dumps({"setupComplete": {}}))
         messages.append(json.loads(await ws.recv()))
@@ -171,7 +212,7 @@ async def test_genai_live_verified_proxy_setup_audio_flow(certificates, monkeypa
             json.dumps(
                 {
                     "serverContent": {
-                        "inputTranscription": {"text": "recognized"},
+                        "inputTranscription": {"text": "recognized", "finished": True},
                         "turnComplete": True,
                     }
                 }
@@ -183,29 +224,43 @@ async def test_genai_live_verified_proxy_setup_audio_flow(certificates, monkeypa
         monkeypatch.setenv("ALL_PROXY", proxy)
         async with loopback_websocket_server(handler, ssl=contexts["valid"]) as server:
             url = f"https://localhost:{server.sockets[0].getsockname()[1]}"
-            options = types.HttpOptions(**network_clients.genai_http_options(), base_url=url)
-            client = genai.Client(api_key="test-key", http_options=options)
-            configure_live_network(client, options)
-            try:
-                async with client.aio.live.connect(
-                    model="gemini-test", config={"response_modalities": ["TEXT"]}
-                ) as session:
-                    transcripts = []
-                    await session.send_realtime_input(
-                        audio=types.Blob(data=b"\0\0", mime_type="audio/pcm;rate=16000")
-                    )
-                    async for event in session.receive():
-                        if event.server_content and event.server_content.input_transcription:
-                            transcripts.append(event.server_content.input_transcription.text)
-                            break
-                    assert transcripts == ["recognized"]
-            finally:
-                await client.aio.aclose()
-                client.close()
-                await options.httpx_async_client.aclose()
-                options.httpx_client.close()
-    assert "setup" in messages[0]
+            prepare = gemini_transcribe._create_genai_client_sync
+
+            def create_client(api_key, options):
+                options.base_url = url
+                clients.extend((options.httpx_client, options.httpx_async_client))
+                return prepare(api_key, options)
+
+            monkeypatch.setattr(gemini_transcribe, "_create_genai_client_sync", create_client)
+            backend = gemini_transcribe.GeminiTranscribeSTTBackend(
+                api_key="test-key",
+                language_codes=["en-US"],
+                custom_vocabulary=["PuriPuly"],
+            )
+            async with asyncio.timeout(5):
+                session = await backend.open_session()
+                try:
+                    await session.send_audio(b"\0\0")
+                    events = session.events()
+                    event = await anext(events)
+                    assert (event.text, event.is_final) == ("recognized", True)
+                finally:
+                    await session.close()
+                with pytest.raises(StopAsyncIteration):
+                    await anext(events)
+    assert requests[0].path == (
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+    )
+    setup = messages[0]["setup"]
+    assert setup["model"] == "models/gemini-3.5-transcribe-live"
+    assert setup["inputAudioTranscription"] == {
+        "language_codes": ["en-US"],
+        "custom_vocabulary": ["PuriPuly"],
+        "mode": "VERBATIM",
+    }
+    assert "sessionResumption" not in setup
     assert messages[1]["realtime_input"]["audio"]["data"] == "AAA="
+    assert all(client.is_closed for client in clients)
     assert len(recorded) == 1
 
 
@@ -248,6 +303,7 @@ async def test_genai_live_cross_route_redirect_rejects_before_contact(
                 )
                 options = types.HttpOptions(
                     **network_clients.genai_http_options(),
+                    api_version="v1beta",
                     base_url=f"https://localhost:{source_port}",
                 )
                 client = genai.Client(api_key="private-test-key", http_options=options)
@@ -315,6 +371,7 @@ async def test_genai_live_same_route_relative_redirect_retains_sdk_flow(
         ) as server:
             options = types.HttpOptions(
                 **network_clients.genai_http_options(),
+                api_version="v1beta",
                 base_url=f"https://localhost:{server.sockets[0].getsockname()[1]}",
             )
             client = genai.Client(api_key="test-key", http_options=options)
@@ -343,86 +400,3 @@ async def test_genai_live_same_route_relative_redirect_retains_sdk_flow(
         assert requests[-1].headers["x-goog-api-key"] == "test-key"
         assert "setup" in messages[0]
         assert messages[1]["realtime_input"]["audio"]["data"] == "AAA="
-
-
-@pytest.mark.parametrize("owner_case", ["client", "verification"])
-async def test_genai_actual_operations_close_owned_keepalive_socket(
-    certificates, monkeypatch, owner_case
-):
-    from puripuly_heart.providers.llm.gemini import GeminiLLMProvider, GoogleGenaiGeminiClient
-
-    root, _, contexts = certificates
-    monkeypatch.setenv("SSL_CERT_FILE", str(root))
-    active = set()
-    closed = asyncio.Queue()
-    tasks = set()
-
-    async def serve_models(reader, writer):
-        active.add(writer)
-        try:
-            request = await reader.readuntil(b"\r\n\r\n")
-            assert b"/models" in request.split(b"\r\n", 1)[0]
-            if request.startswith(b"POST "):
-                headers = dict(
-                    line.split(b":", 1) for line in request.split(b"\r\n")[1:] if b":" in line
-                )
-                length = next(
-                    int(value) for key, value in headers.items() if key.lower() == b"content-length"
-                )
-                await reader.readexactly(length)
-                body = b'{"candidates":[{"content":{"role":"model","parts":[{"text":"translated"}]},"finishReason":"STOP"}]}'
-            else:
-                body = b'{"models":[{"name":"models/gemini-3.8-flash"}]}'
-            writer.write(
-                f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode()
-                + body
-            )
-            await writer.drain()
-            assert await reader.read() == b""
-        finally:
-            active.discard(writer)
-            writer.close()
-            await writer.wait_closed()
-            await closed.put(True)
-
-    def accept(reader, writer):
-        task = asyncio.create_task(serve_models(reader, writer))
-        tasks.add(task)
-        task.add_done_callback(tasks.discard)
-
-    server = await asyncio.start_server(accept, "127.0.0.1", 0, ssl=contexts["valid"])
-    original_options = network_clients.genai_http_options
-
-    def options():
-        configured = original_options()
-        configured["base_url"] = f"https://localhost:{server.sockets[0].getsockname()[1]}"
-        return configured
-
-    monkeypatch.setattr(network_clients, "genai_http_options", options)
-    try:
-        for _ in range(2):
-            if owner_case == "verification":
-                assert await GeminiLLMProvider.verify_api_key("test-key")
-            else:
-                owner = GoogleGenaiGeminiClient(api_key="test-key", model="gemini-test")
-                try:
-                    assert (
-                        await owner.translate(
-                            text="hello",
-                            system_prompt="translate",
-                            source_language="en",
-                            target_language="ko",
-                        )
-                        == "translated"
-                    )
-                    assert len(active) == 1
-                finally:
-                    await owner.close()
-            assert await asyncio.wait_for(closed.get(), timeout=2)
-            assert active == set()
-    finally:
-        server.close()
-        await server.wait_closed()
-        for writer in active:
-            writer.close()
-        await asyncio.gather(*tasks, return_exceptions=True)

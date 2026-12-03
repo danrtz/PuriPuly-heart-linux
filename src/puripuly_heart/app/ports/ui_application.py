@@ -23,6 +23,7 @@ from puripuly_heart.app.ports.settings_view import (
     ImmediateSettingsIntent,
     OpenRouterPkceTarget,
     OverlaySettingsSnapshot,
+    PhotoStatusSnapshot,
     PromptApplyIntent,
     ProviderApplyIntent,
     SettingsApplyOutcome,
@@ -43,13 +44,6 @@ from puripuly_heart.app.services.application_shutdown import (
 from puripuly_heart.config.alibaba_connection import AlibabaEndpointMode, AlibabaRegion
 from puripuly_heart.config.settings_vnext.schema import AppSettingsVNext
 from puripuly_heart.core.orchestrator.self_translation_channel import TextSubmissionAdmission
-
-
-@dataclass(frozen=True, slots=True)
-class TranslationEnablePreparation:
-    intent_revision: int
-    selection_generation: int | None
-    ready: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +97,8 @@ class UiApplicationPort(Protocol):
 
     def output_status(self) -> dict[str, dict[str, object]]: ...
 
+    async def photo_status(self, *, refresh: bool = True) -> PhotoStatusSnapshot: ...
+
     def scene_observation(self) -> dict[str, object]: ...
 
     async def wait_overlay_transition(self) -> dict[str, object]: ...
@@ -148,7 +144,6 @@ class UiApplicationPort(Protocol):
         enabled: bool,
         *,
         allow_authorization: bool = True,
-        preparation: TranslationEnablePreparation | None = None,
     ) -> object: ...
 
     async def set_stt_enabled(self, enabled: bool) -> object: ...
@@ -252,6 +247,8 @@ class UiApplicationPort(Protocol):
     def dashboard_managed_auth_prompt_kind(self) -> str: ...
 
     def managed_account_snapshot(self) -> dict: ...
+
+    async def refresh_managed_account_usage(self) -> dict: ...
 
     def managed_auth_last_failure_kind(self) -> str: ...
 
@@ -424,6 +421,8 @@ class UiApplicationPort(Protocol):
 
     def clear_debug_audio_fault_profiles(self) -> None: ...
 
+    def toggle_debug_photo_limited(self) -> bool: ...
+
     def handle_gpu_notice_action(self, action: GpuNoticeAction) -> object: ...
 
     async def handle_managed_gemma_notice_action(
@@ -432,4 +431,4 @@ class UiApplicationPort(Protocol):
     ) -> object: ...
 
 
-__all__ = ["TranslationEnablePreparation", "UiApplicationPort", "UiApplicationState"]
+__all__ = ["UiApplicationPort", "UiApplicationState"]

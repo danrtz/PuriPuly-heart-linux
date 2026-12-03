@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import copy
 import logging
+import os
 import sys
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
@@ -16,6 +17,7 @@ from puripuly_heart.app.adapters.application_runtime_shutdown import (
 from puripuly_heart.app.adapters.linux_process_priority import LinuxProcessPriority
 from puripuly_heart.app.adapters.local_asr_application import LocalASRApplicationSettings
 from puripuly_heart.app.adapters.peer_application_state import PeerApplicationSettings
+from puripuly_heart.app.adapters.photo_provider import PhotoProviderAdapter, photo_route_kind
 from puripuly_heart.app.adapters.system_directory_opener import SystemDirectoryOpener
 from puripuly_heart.app.adapters.ui_runtime import (
     UiAudioTestRuntimeAdapter,
@@ -41,6 +43,7 @@ from puripuly_heart.app.ports.runtime_pipeline_lifecycle import (
     RuntimePipelineStartCallbacks,
 )
 from puripuly_heart.app.ports.settings_secrets import SettingsSecretStorePort
+from puripuly_heart.app.ports.settings_view import PhotoStatusSnapshot
 from puripuly_heart.app.ports.ui_application import UiApplicationPort
 from puripuly_heart.app.ports.ui_models import (
     ManagedGemmaDashboardNotice,
@@ -93,11 +96,6 @@ from puripuly_heart.app.services.gpu_runtime_interaction import (
 from puripuly_heart.app.services.http_extension_registry import (
     HttpExtensionRegistryService,
 )
-from puripuly_heart.app.services.index_selection import (
-    IndexManagedAllowanceObservation,
-    IndexSelectionOwner,
-    translation_selection,
-)
 from puripuly_heart.app.services.llm_connection_readiness import LlmConnectionReadinessOwner
 from puripuly_heart.app.services.local_asr.local_asr_diagnostics import LocalASRDiagnosticsOwner
 from puripuly_heart.app.services.local_asr.local_asr_gpu_provisioning import (
@@ -121,6 +119,7 @@ from puripuly_heart.app.services.overlay.overlay_application import (
 from puripuly_heart.app.services.overlay.overlay_calibration_application import (
     OverlayCalibrationApplicationOwner,
 )
+from puripuly_heart.app.services.photo_application import PhotoApplicationOwner
 from puripuly_heart.app.services.provider.provider_credential_verification import (
     ProviderCredentialVerificationInteractionOwner,
 )
@@ -162,7 +161,10 @@ from puripuly_heart.app.wiring import (
     resolve_overlay_config_from_vnext,
     runtime_pipeline_inputs_from_vnext,
 )
-from puripuly_heart.app.wiring.wiring_agent_chat import compose_agent_transport
+from puripuly_heart.app.wiring.wiring_agent_chat import (
+    compose_agent_transport,
+    compose_relay_token_owner,
+)
 from puripuly_heart.app.wiring.wiring_application_runtime_logging import (
     compose_application_runtime_logging,
 )
@@ -181,12 +183,6 @@ from puripuly_heart.app.wiring.wiring_composition import (
     create_provider_credential_verification_interaction_owner,
     create_vrchat_osc_presence_probe_owner,
     create_windows_desktop_work_area,
-)
-from puripuly_heart.app.wiring.wiring_index_selection import (
-    IndexManagedAllowanceObserver,
-    check_index_availability,
-    gemma_fallback_settings,
-    unknown_managed_allowance,
 )
 from puripuly_heart.app.wiring.wiring_local_asr_application import (
     LocalASRApplicationRuntime,
@@ -214,7 +210,6 @@ from puripuly_heart.app.wiring.wiring_provider_runtime import (
     compose_provider_runtime,
 )
 from puripuly_heart.app.wiring.wiring_provider_runtime_policy import (
-    build_llm_provider_signature,
     provider_llm_for_translation,
 )
 from puripuly_heart.app.wiring.wiring_runtime_composition import RuntimeCompositionComponents
@@ -242,6 +237,7 @@ from puripuly_heart.config.provider_values import (
 )
 from puripuly_heart.config.resolved import OVERLAY_TARGET_STEAMVR
 from puripuly_heart.config.runtime_resolution import stt_supports_peer_auto_detection
+from puripuly_heart.config.service_endpoints import DEFAULT_PHOTO_RELAY_ENDPOINT
 from puripuly_heart.config.settings_vnext.schema import AppSettingsVNext
 from puripuly_heart.config.translation_values import TranslationModel
 from puripuly_heart.core.chatgpt.session import ChatGptSession
@@ -261,11 +257,14 @@ from puripuly_heart.core.local_asr.local_asr_provisioning import (
     LocalASRProvisioningSnapshot,
 )
 from puripuly_heart.core.local_translation.assets import GEMMA_26B_MODEL_ID
+from puripuly_heart.core.messages import ErrorDiagnostics
 from puripuly_heart.core.observability import DiagnosticEvent
 from puripuly_heart.core.orchestrator.configuration import (
     TranslationRuntimeConfigurationOwner,
 )
+from puripuly_heart.core.owned_thread import run_owned_thread_call
 from puripuly_heart.core.peer_capture import PeerCaptureSessionSnapshot
+from puripuly_heart.core.photo.recycle import recycle_captured_photo
 from puripuly_heart.core.runtime.gpu_asr import GpuASRChannel
 from puripuly_heart.core.runtime.local_asr_provider_runtime import (
     LocalASRProviderRuntimeOwner,
@@ -285,6 +284,7 @@ from puripuly_heart.core.telemetry import (
     HttpAppActiveDayTelemetryClient,
 )
 from puripuly_heart.core.translation_policy import FIXED_TRANSLATION_POLICY
+from puripuly_heart.runtime_layout import current_runtime_layout
 
 STT_RESET_DEADLINE_S = 300.0
 MANUAL_INPUT_TYPING_IDLE_TIMEOUT_S = 3.0
@@ -402,6 +402,13 @@ def _copy_provider_prompt_apply_fields(
                 target.intent.stt,
                 provider=source.intent.stt.provider,
                 cloud_free_tier_providers=list(source.intent.stt.cloud_free_tier_providers),
+                custom=copy.deepcopy(source.intent.stt.custom),
+                elevenlabs_scribe=replace(
+                    target.intent.stt.elevenlabs_scribe,
+                    enable_speaker_diarization=(
+                        source.intent.stt.elevenlabs_scribe.enable_speaker_diarization
+                    ),
+                ),
                 soniox=replace(
                     target.intent.stt.soniox,
                     enable_speaker_diarization=source.intent.stt.soniox.enable_speaker_diarization,
@@ -419,55 +426,25 @@ def _copy_provider_prompt_apply_fields(
     )
 
 
-def _managed_gemma_lifecycle_label(event: DiagnosticEvent, key: str) -> str:
-    value = event.fields.get(key)
-    if not isinstance(value, str):
-        return "none"
-    normalized = "".join(
-        character if character.isalnum() or character in "._:-" else "_"
-        for character in value.strip()
-    )
-    return normalized[:128] or "none"
-
-
 def _emit_managed_gemma_lifecycle_diagnostic(
     event: DiagnosticEvent,
     *,
-    log_basic: Callable[..., object],
-    log_diagnostic: Callable[..., object],
+    record_failure: Callable[[ErrorDiagnostics], object],
 ) -> None:
-    phase = _managed_gemma_lifecycle_label(event, "phase")
-    scope = _managed_gemma_lifecycle_label(event, "scope_name")
-    task = _managed_gemma_lifecycle_label(event, "task_name")
-    callback = _managed_gemma_lifecycle_label(event, "callback_name")
-    exception_class = _managed_gemma_lifecycle_label(event, "exception_class")
-    log_basic(
-        f"[ManagedGemma] lifecycle outcome=failed phase={phase} cause={exception_class}",
-        level=logging.ERROR,
-    )
-    log_diagnostic(
-        "[Diagnostic][ManagedGemma] lifecycle outcome=failed "
-        f"phase={phase} scope={scope} task={task} callback={callback} "
-        f"exception_class={exception_class}",
-        level=logging.ERROR,
-    )
-
-
-def _managed_gemma_failure_diagnostic(snapshot: ManagedGemmaTranslationSnapshot) -> str:
-    fields = [
-        "[Diagnostic][ManagedGemma] prepare outcome=failed",
-        f"backend={snapshot.backend or 'unknown'}",
-        f"phase={snapshot.failure_phase or 'unknown'}",
-        f"failure={snapshot.failure_code or 'unavailable'}",
-        f"cause={snapshot.cause_type or snapshot.error_type or 'unavailable'}",
-    ]
-    if snapshot.worker_exit_code is not None:
-        fields.append(f"worker_exit_code={snapshot.worker_exit_code}")
-    if snapshot.status_code is not None:
-        fields.append(f"status_code={snapshot.status_code}")
-    if snapshot.os_error_code is not None:
-        fields.append(f"os_error_code={snapshot.os_error_code}")
-    return " ".join(fields)
+    diagnostics = event.diagnostics
+    if diagnostics is None:
+        diagnostics = ErrorDiagnostics(
+            component="lifecycle.scope",
+            operation=None,
+            code="lifecycle_exception",
+            category="lifecycle",
+            visibility="diagnostic_only",
+            content_policy="metadata_only",
+            status_code=None,
+            retry_after_ms=None,
+            fields=event.fields,
+        )
+    record_failure(diagnostics)
 
 
 def compose_application_runtime(
@@ -580,24 +557,29 @@ def compose_application_runtime(
 
     def managed_gemma_status(snapshot: ManagedGemmaTranslationSnapshot) -> None:
         nonlocal managed_gemma_basic_state
-        basic_state = (snapshot.state, snapshot.backend, snapshot.error_type)
+        diagnostics = snapshot.failure_diagnostics
+        basic_state = (
+            snapshot.state,
+            snapshot.backend,
+            diagnostics.diagnostic_id if diagnostics is not None else None,
+        )
         if basic_state != managed_gemma_basic_state:
             managed_gemma_basic_state = basic_state
             if snapshot.state in {"checking", "ready", "failed"}:
                 fields = [f"state={snapshot.state}"]
                 if snapshot.backend is not None:
                     fields.append(f"backend={snapshot.backend}")
-                if snapshot.error_type is not None:
-                    fields.append(f"cause={snapshot.error_type}")
+                if (
+                    diagnostics is not None
+                    and diagnostics.fields.get("exception_class") is not None
+                ):
+                    fields.append(f"cause={diagnostics.fields['exception_class']}")
                 log_basic(
                     "[ManagedGemma] " + " ".join(fields),
                     level=logging.ERROR if snapshot.state == "failed" else logging.INFO,
                 )
-        if snapshot.state == "failed":
-            log_diagnostic(
-                _managed_gemma_failure_diagnostic(snapshot),
-                level=logging.ERROR,
-            )
+        if snapshot.state == "failed" and diagnostics is not None:
+            runtime_logging.emit_failure(diagnostics)
         if snapshot.state not in {
             "checking",
             "downloading",
@@ -613,7 +595,21 @@ def compose_application_runtime(
                 backend=snapshot.backend,
                 progress_percent=snapshot.progress_percent,
                 gpu_only=snapshot.model_id == GEMMA_26B_MODEL_ID,
-                failure_phase=snapshot.failure_phase,
+                failure_phase=(
+                    {
+                        "download": "download",
+                        "gemma_install": "provisioning",
+                        "inspection": "provisioning",
+                        "cleanup": "provisioning",
+                        "runtime_version": "runtime_files",
+                        "runtime_files": "runtime_files",
+                        "runtime_startup": "runtime",
+                        "runtime": "runtime",
+                        "prefix": "runtime",
+                    }.get(diagnostics.operation, "runtime")
+                    if diagnostics is not None
+                    else None
+                ),
             )
         )
 
@@ -624,8 +620,7 @@ def compose_application_runtime(
         status_sink=managed_gemma_status,
         lifecycle_diagnostic_sink=lambda event: _emit_managed_gemma_lifecycle_diagnostic(
             event,
-            log_basic=log_basic,
-            log_diagnostic=log_diagnostic,
+            record_failure=runtime_logging.emit_failure,
         ),
     )
 
@@ -1430,6 +1425,7 @@ def compose_application_runtime(
                         smooth_local=smooth
                     ),
                     rebuild_managed_gemma=lambda: provider_runtime.llm_rebuild.rebuild(),
+                    sync_photo=lambda: sync_photo_policy(),
                 ),
                 sync_ui=sync_ui_from_settings,
                 mutation_service_provider=lambda: None,
@@ -1567,8 +1563,7 @@ def compose_application_runtime(
         exc: Exception,
     ) -> None:
         log_basic(
-            "[GitHubStar] Failed to persist prompt "
-            f"{failure_context}: exception_class={type(exc).__name__}",
+            "[GitHubStar] Failed to persist prompt state",
             level=logging.WARNING,
         )
 
@@ -1576,19 +1571,20 @@ def compose_application_runtime(
         event: str,
         metadata: Mapping[str, object],
     ) -> None:
-        log_diagnostic(
-            f"[Lifecycle][GithubStarPromptRuntime] event={event} metadata={dict(metadata)}",
-            level=logging.WARNING,
-        )
+        diagnostics = metadata.get("diagnostics")
+        if isinstance(diagnostics, ErrorDiagnostics):
+            runtime_logging.emit_failure(diagnostics, severity="warning", disposition="degraded")
+        else:
+            log_diagnostic(
+                f"[Lifecycle][GithubStarPromptRuntime] event={event}",
+                level=logging.WARNING,
+            )
 
     def require_github_prompt() -> GithubStarPromptOwner:
         nonlocal github_prompt
         if github_prompt is None:
             github_prompt = compose_github_star_prompt_owner(
                 settings=settings,
-                managed_remaining_percent=lambda: (
-                    require_runtime_components().managed_account.usage.remaining_percent
-                ),
                 transaction_result_sink=(require_settings_application().results.set),
                 save_failure_sink=github_save_failure,
                 runtime_diagnostics_sink=github_diagnostic,
@@ -1600,10 +1596,9 @@ def compose_application_runtime(
         event: str,
         metadata: Mapping[str, object],
     ) -> None:
-        log_diagnostic(
-            f"[Telemetry] event={event} metadata={dict(metadata)}",
-            level=logging.INFO,
-        )
+        diagnostics = metadata.get("diagnostics")
+        if isinstance(diagnostics, ErrorDiagnostics):
+            runtime_logging.emit_failure(diagnostics, severity="warning", disposition="degraded")
 
     def telemetry_service() -> AppActiveDayTelemetryService:
         return AppActiveDayTelemetryService(
@@ -1843,6 +1838,112 @@ def compose_application_runtime(
         ),
     )
 
+    relay_token_owner = compose_relay_token_owner(settings=settings, config_path=config_path)
+    photo_source = current_runtime_layout().host_kind == "source"
+    relay_override = os.environ.get("PURIPULY_AGENT_RELAY_URL")
+    photo_provider = PhotoProviderAdapter(
+        session=chatgpt_session,
+        secret_store=create_settings_secret_store,
+        token_owner=relay_token_owner,
+        installation_id=relay_token_owner.installation_id,
+        broker_base_url=lambda: (
+            os.environ.get("PURIPULY_AGENT_BROKER_URL")
+            or settings.require_canonical().intent.translation.openrouter_broker_base_url
+        ),
+        relay_endpoint=(
+            DEFAULT_PHOTO_RELAY_ENDPOINT
+            if relay_override is None
+            else relay_override.removesuffix("/respond") + "/photo"
+        ),
+        allow_loopback_http=photo_source,
+        benchmark_route=os.environ.get("PURIPULY_PHOTO_BENCHMARK_ROUTE") if photo_source else None,
+        selected_route=lambda: (
+            settings.canonical.intent.photo.route if settings.canonical is not None else "managed"
+        ),
+    )
+
+    def photo_diagnostic(stage: str, fields: dict) -> None:
+        if "model" in fields and fields["model"] not in {
+            "gpt-6-luna",
+            "openai/gpt-6-luna",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+        }:
+            fields = {**fields, "model": "unknown"}
+        values = " ".join(
+            f"{key}={value:.3f}" if isinstance(value, float) else f"{key}={value}"
+            for key, value in fields.items()
+            if key
+            in {
+                "photo_id",
+                "attempt_id",
+                "block_id",
+                "duration_ms",
+                "request_elapsed_ms",
+                "image_base64_bytes",
+                "output_blocks",
+                "corrected_blocks",
+                "excluded_blocks",
+                "outcome",
+                "model",
+                "failure_code",
+                "generation",
+                "pid",
+                "interaction",
+                "reason",
+                "hand",
+                "facing_deg",
+                "forward_deg",
+                "distance_m",
+                "progress",
+            }
+            and isinstance(value, (str, int, float))
+        )
+        runtime_logging.emit_diagnostic(f"[Photo] {stage} {values}")
+
+    async def resolve_photo_route():
+        current = settings.canonical
+        if current is not None and not current.intent.photo.enabled:
+            return None
+        return await photo_provider.resolve_route()
+
+    async def discard_translated_photo(capture) -> None:
+        current = settings.canonical
+        if current is None or not current.intent.photo.delete_translated:
+            return
+        await run_owned_thread_call(lambda: recycle_captured_photo(capture))
+
+    async def photo_status(*, refresh: bool = True) -> PhotoStatusSnapshot:
+        kind = photo_route_kind(await photo_provider.resolve_route())
+        if kind != "managed":
+            return PhotoStatusSnapshot(kind)
+        allowance = (
+            await photo_provider.allowance() if refresh else photo_provider.cached_allowance()
+        )
+        if allowance is None:
+            return PhotoStatusSnapshot(kind)
+        return PhotoStatusSnapshot(kind, remaining=allowance[0], allowance=allowance[1])
+
+    photo_owner = PhotoApplicationOwner(
+        resolve_route=resolve_photo_route,
+        enabled=lambda: (
+            settings.canonical is not None and settings.canonical.intent.photo.enabled
+        ),
+        discard_translated=discard_translated_photo,
+        target_language=lambda: (
+            settings.canonical.intent.languages.source_language
+            if settings.canonical is not None
+            else "ko"
+        ),
+        diagnostic=photo_diagnostic,
+        wrist_calibration_path=Path(config_path).parent / "photo-wrist-calibration.json",
+    )
+    chatgpt_session.status_changed = photo_owner.notify_policy_changed
+
+    async def sync_photo_policy() -> None:
+        photo_owner.notify_policy_changed()
+        await photo_owner.wait_policy_applied()
+
     def translation_runtime_enabled() -> bool:
         owner = pipeline.translation_runtime_configuration
         return owner.snapshot().value.translation_enabled if owner is not None else False
@@ -1862,12 +1963,11 @@ def compose_application_runtime(
             verification_provider = None
             if translation.connection == "official_byok":
                 verification_provider = {
-                    "gemini": "google",
                     "openai": "openai",
                     "deepseek": "deepseek",
                 }.get(provider)
             elif (
-                translation.connection == "openrouter"
+                translation.connection in {"openrouter", "openrouter_korea"}
                 and translation.openrouter_selected_source == "byok"
             ):
                 verification_provider = "openrouter"
@@ -2011,95 +2111,10 @@ def compose_application_runtime(
     )
     require_settings_application().provider_runtime = provider_runtime.runtime
 
-    def selected_translation_runtime_applied() -> bool:
-        current = settings.canonical
-        return bool(
-            current is not None
-            and pipeline.llm_runtime is not None
-            and pipeline.llm_runtime.provider is not None
-            and signatures.last_llm_provider
-            == build_llm_provider_signature(current, http_extensions=http_extensions)
-        )
-
-    async def commit_index_fallback(
-        observation: IndexManagedAllowanceObservation,
-        guard: Callable[[], bool],
-        transition_guard: Callable[[], bool],
-    ):
-        async with control._resource_lock:
-            async with control._lock:
-                if ingress.frozen or not guard():
-                    return None
-                connection = "managed"
-                if observation.state == "exhausted":
-                    if (
-                        observation.confirm_current is not None
-                        and await observation.confirm_current()
-                    ):
-                        connection = "openrouter"
-                    else:
-                        unknown = unknown_managed_allowance("credential_not_current")
-                        index_selection.allowance_observation = unknown
-                        if unknown.diagnostics is not None:
-                            runtime_logging.emit_failure(
-                                unknown.diagnostics, severity="warning", disposition="degraded"
-                            )
-                current = settings.canonical
-                if current is None or translation_selection(current) != (
-                    "index_translate_35b",
-                    "public_api",
-                ):
-                    return None
-                result = await provider_application.apply_translation_selection(
-                    gemma_fallback_settings(current, connection),
-                    commit_guard=lambda: (
-                        not ingress.frozen
-                        and guard()
-                        and translation_selection(settings.canonical)
-                        == ("index_translate_35b", "public_api")
-                    ),
-                    runtime_guard=lambda: not ingress.frozen and transition_guard(),
-                )
-                if (
-                    result is not None
-                    and result.status
-                    in {
-                        "settings_commit_success_runtime_applied",
-                        "settings_commit_success_runtime_degraded",
-                        "settings_commit_success_runtime_interrupted",
-                    }
-                    and (
-                        not selected_translation_runtime_applied()
-                        or not await index_allowance.destination_credential_available()
-                    )
-                ):
-                    managed_account.translation.disable_for_provider_transition()
-                return result
-
-    index_allowance = IndexManagedAllowanceObserver(
-        settings=settings,
-        config_path=config_path,
-        verifier=require_provider_verifier(),
-        ingress_frozen=lambda: ingress.frozen,
-    )
-    index_selection = IndexSelectionOwner(
-        settings_provider=lambda: settings.committed_settings or settings.canonical,
-        probe=check_index_availability,
-        observe_allowance=index_allowance.observe,
-        commit_fallback=commit_index_fallback,
-        message_sink=show_short_message,
-        diagnostic_sink=lambda diagnostic: runtime_logging.emit_failure(
-            diagnostic, severity="warning", disposition="degraded"
-        ),
-        selected_runtime_applied=selected_translation_runtime_applied,
-        timeout_sink=managed_account.translation.disable_for_provider_transition,
-    )
-
     def install_pipeline(components: RuntimePipelineComponents) -> None:
         replace_translation_runtime_enabled(components.translation_runtime_configuration, False)
         pipeline.install(components)
         on_self_capture_state(components.self_capture.snapshot)
-        index_selection.start()
         llm_connection_readiness.sync()
 
     pipeline_launcher = RuntimePipelineLauncher(
@@ -2143,7 +2158,6 @@ def compose_application_runtime(
         ):
             return False
         return provider in {
-            LLMProviderName.GEMINI,
             LLMProviderName.OPENROUTER,
             LLMProviderName.QWEN,
             LLMProviderName.DEEPSEEK,
@@ -2210,6 +2224,7 @@ def compose_application_runtime(
         start_event_bridge=start_event_bridge,
         wait_for_event_bridge=wait_for_event_bridge,
         sync_clipboard=sync_clipboard,
+        start_photo=photo_owner.start,
     )
     startup = compose_application_startup(startup_adapter)
 
@@ -2371,6 +2386,7 @@ def compose_application_runtime(
             cycle_capture_fault=audio_owner.cycle_capture_fault_profile,
             cycle_stt_fault=audio_owner.cycle_stt_fault_profile,
             clear_audio_faults=audio_owner.clear_fault_profiles,
+            toggle_photo_limited=photo_owner.toggle_debug_limited,
         ),
         state=UiApplicationStateOwner(
             ApplicationUiStateAdapter(
@@ -2388,11 +2404,11 @@ def compose_application_runtime(
         settings_secrets=SettingsSecretsOwner(
             secret_store_factory=create_settings_secret_store,
         ),
-        index_selection=index_selection,
         settings_results=settings_owner.results,
         osc_state_publisher=lambda: require_vrc_mic_sync().publish_delta(),
         runtime_control_authority=runtime_control_authority,
         runtime_control_activity=runtime_control_activity,
+        photo_status_provider=photo_status,
         output_status_provider=lambda: {
             "overlay": {
                 **overlay_owner.output_snapshot(),
@@ -2434,20 +2450,38 @@ def compose_application_runtime(
                 gpu_device_id=canonical.intent.stt.gpu_device_id,
             )
         ),
-        selection_committed=index_selection.selection_changed,
         osc_discovery_retry=lambda: require_vrc_mic_sync().retry_automatic_discovery(),
     )
     application.attach_control(control)
     agent_chat = AgentChatOwner(
         control,
-        compose_agent_transport(settings=settings, config_path=config_path),
+        compose_agent_transport(
+            settings=settings, config_path=config_path, token_owner=relay_token_owner
+        ),
         localize=presentation.localize,
         support_log_snapshot=runtime_logging.support_log_snapshot,
     )
     application.attach_agent_chat(agent_chat)
-    settings.observe_commits(control._publish_committed)
+
+    def on_settings_committed(snapshot: AppSettingsVNext) -> None:
+        photo_owner.notify_policy_changed()
+        control._publish_committed(snapshot)
+
+    settings.observe_commits(on_settings_committed)
     application.register_application_shutdown_callbacks(
         (
+            application_shutdown_callback(
+                phase=SHUTDOWN_PHASE_FREEZE_INGRESS,
+                owner_name="PhotoApplicationOwner",
+                callback_name="stop_ingress",
+                callback=photo_owner.stop_ingress,
+            ),
+            application_shutdown_callback(
+                phase=SHUTDOWN_PHASE_OWNER_DRAIN_CANCEL,
+                owner_name="PhotoApplicationOwner",
+                callback_name="close",
+                callback=photo_owner.close,
+            ),
             application_shutdown_callback(
                 phase=SHUTDOWN_PHASE_FREEZE_INGRESS,
                 owner_name="AgentChatOwner",
@@ -2461,22 +2495,22 @@ def compose_application_runtime(
                 callback=agent_chat.close,
             ),
             application_shutdown_callback(
+                phase=SHUTDOWN_PHASE_OWNER_DRAIN_CANCEL,
+                owner_name="PhotoProviderAdapter",
+                callback_name="close",
+                callback=photo_provider.close,
+            ),
+            application_shutdown_callback(
+                phase=SHUTDOWN_PHASE_OWNER_DRAIN_CANCEL,
+                owner_name="AgentRelayTokenOwner",
+                callback_name="close",
+                callback=relay_token_owner.close,
+            ),
+            application_shutdown_callback(
                 phase=SHUTDOWN_PHASE_FREEZE_INGRESS,
                 owner_name="ApplicationControlOwner",
                 callback_name="freeze_ingress",
                 callback=control.freeze_ingress,
-            ),
-            application_shutdown_callback(
-                phase=SHUTDOWN_PHASE_FREEZE_INGRESS,
-                owner_name="IndexSelectionOwner",
-                callback_name="stop_ingress",
-                callback=index_selection.stop_ingress,
-            ),
-            application_shutdown_callback(
-                phase=SHUTDOWN_PHASE_OWNER_DRAIN_CANCEL,
-                owner_name="IndexSelectionOwner",
-                callback_name="close",
-                callback=index_selection.close,
             ),
             application_shutdown_callback(
                 phase=SHUTDOWN_PHASE_OWNER_DRAIN_CANCEL,

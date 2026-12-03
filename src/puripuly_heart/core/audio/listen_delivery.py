@@ -4,12 +4,15 @@ import asyncio
 import contextlib
 import logging
 import math
+from collections import deque
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from typing import Literal
 from uuid import UUID
 
 import numpy as np
 
+from puripuly_heart.config.provider_values import is_cloud_final_stt_provider
 from puripuly_heart.core.audio.format import AudioCaptureSpan
 from puripuly_heart.core.audio.ownership import OwnedVadEvent, PeerAudioSegmentLedger
 from puripuly_heart.core.audio.smart_turn import (
@@ -18,6 +21,8 @@ from puripuly_heart.core.audio.smart_turn import (
     SmartTurnInferenceOwner,
     SmartTurnRequestIdentity,
 )
+from puripuly_heart.core.diagnostics import emit_failure, exception_diagnostics
+from puripuly_heart.core.messages import ErrorDiagnostics
 from puripuly_heart.core.vad.gating import (
     PEER_HARD_ROLLOVER_PRE_ROLL_MS,
     SpeechChunk,
@@ -43,7 +48,6 @@ class ListenDeliveryController:
     HARD_LIMIT_S = 6.0
     CLOUD_FIVE_SECOND_PAUSE_MS = 192
     CLOUD_HARD_LIMIT_S = 10.0
-    CLOUD_FINAL_PROVIDER_IDS = frozenset({"soniox", "deepgram", "gemini_transcribe", "qwen_audio"})
     HARD_CUT_OVERLAP_MS = PEER_HARD_ROLLOVER_PRE_ROLL_MS
     SMART_PROBE_MS = 224
     SMART_COMPLETE_MS = 512
@@ -86,6 +90,8 @@ class ListenDeliveryController:
         self._four_second_task: asyncio.Task[None] | None = None
         self._five_second_task: asyncio.Task[None] | None = None
         self._hard_task: asyncio.Task[None] | None = None
+        self._timer_tasks: set[asyncio.Task[None]] = set()
+        self._failures: deque[ErrorDiagnostics] = deque(maxlen=16)
         self._closed = False
         self._seal_lock = asyncio.Lock()
 
@@ -96,6 +102,10 @@ class ListenDeliveryController:
     @property
     def capture_frame_lock(self) -> asyncio.Lock:
         return self._seal_lock
+
+    @property
+    def failure_diagnostics(self) -> tuple[ErrorDiagnostics, ...]:
+        return tuple(self._failures)
 
     async def handle_vad_event(self, event: object) -> None:
         if isinstance(event, SpeechChunk | SpeechEnd) and self._ledger.is_segment_terminal(
@@ -110,7 +120,7 @@ class ListenDeliveryController:
         if isinstance(event, SpeechEnd) and event.utterance_id == self._segment_id:
             if self._sample_rate_hz > 0:
                 delivery_pause_s = self._pause_samples / self._sample_rate_hz
-            snapshot = self._current_snapshot(event.utterance_id)
+            snapshot = self._ledger.segment_snapshot(event.utterance_id)
             if snapshot is not None:
                 smart_turn_incomplete = self._timely_incomplete(
                     snapshot.settings.delivery_threshold
@@ -128,7 +138,7 @@ class ListenDeliveryController:
             self._pause_started_at_s = None
             self._pause_id += 1
             self._sample_rate_hz = owned.segment.settings.target_sample_rate_hz
-            cloud_final = owned.segment.settings.provider_id in self.CLOUD_FINAL_PROVIDER_IDS
+            cloud_final = is_cloud_final_stt_provider(owned.segment.settings.provider_id)
             self._five_second_pause_ms = (
                 self.CLOUD_FIVE_SECOND_PAUSE_MS if cloud_final else self.FIVE_SECOND_PAUSE_MS
             )
@@ -189,18 +199,10 @@ class ListenDeliveryController:
             await self._seal(segment_id, reason="delivery_deadline", rollover=True)
             return
         pause_ms = self._observed_pause_ms()
-        if self._ledger.is_segment_terminal(segment_id):
-            if not speech_observed:
-                receipt = next(
-                    (
-                        item
-                        for item in self._ledger.terminal_receipts
-                        if item.identity.segment_id == segment_id
-                    ),
-                    None,
-                )
-                if receipt is not None and pause_ms >= receipt.segment.settings.vad_hangover_ms:
-                    await self._seal(segment_id, reason="delivery_pause", rollover=False)
+        receipt = self._ledger.terminal_receipt(segment_id)
+        if receipt is not None:
+            if not speech_observed and pause_ms >= receipt.segment.settings.vad_hangover_ms:
+                await self._seal(segment_id, reason="delivery_pause", rollover=False)
             return
         if not speech_observed and age_s >= self.FIVE_SECOND_AGE_S:
             if pause_ms >= self._five_second_pause_ms:
@@ -212,7 +214,7 @@ class ListenDeliveryController:
             return
         if speech_observed:
             return
-        snapshot = self._current_snapshot(segment_id)
+        snapshot = self._ledger.segment_snapshot(segment_id)
         if snapshot is None:
             return
         if snapshot.settings.delivery_profile_effective != "on":
@@ -237,7 +239,8 @@ class ListenDeliveryController:
 
     async def close(self) -> None:
         self._closed = True
-        tasks = self._cancel_timers()
+        self._cancel_timers()
+        tasks = tuple(self._timer_tasks)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         if self._owns_smart_turn_owner:
@@ -362,6 +365,39 @@ class ListenDeliveryController:
             self._run_hard_timer(segment_id, max(0.0, opened_at_s + self._hard_limit_s - now)),
             name="listen-deadline",
         )
+        snapshot = self._ledger.segment_snapshot(segment_id)
+        generation = snapshot.identity.activation_generation if snapshot is not None else None
+        for task in (self._four_second_task, self._five_second_task, self._hard_task):
+            self._timer_tasks.add(task)
+            task.add_done_callback(
+                lambda completed, segment_id=segment_id, generation=generation: self._observe_timer_result(
+                    completed, segment_id, generation
+                )
+            )
+
+    def _observe_timer_result(
+        self, task: asyncio.Task[None], segment_id: UUID, generation: int | None
+    ) -> None:
+        self._timer_tasks.discard(task)
+        if task.cancelled():
+            return
+        exception = task.exception()
+        if exception is None:
+            return
+        diagnostics = replace(
+            exception_diagnostics(
+                exception,
+                component="capture.peer",
+                operation="segmentation",
+                code="capture.peer.delivery_failed",
+            ),
+            channel="peer",
+            turn_id=str(segment_id),
+            generation=generation,
+        )
+        self._failures.append(diagnostics)
+        self._ledger.retain_delivery_failure(diagnostics)
+        emit_failure(logger, diagnostics, disposition="degraded", stage="segmentation")
 
     async def _run_pause_step_timer(
         self,
@@ -475,16 +511,6 @@ class ListenDeliveryController:
         if self._sample_rate_hz <= 0 or self._pause_samples <= 0:
             return 0
         return int(math.floor(self._pause_samples * 1000 / self._sample_rate_hz))
-
-    def _current_snapshot(self, segment_id: UUID):
-        return next(
-            (
-                snapshot
-                for snapshot in self._ledger.snapshots
-                if snapshot.identity.segment_id == segment_id
-            ),
-            None,
-        )
 
     @staticmethod
     def _capture_frontier(capture: tuple[AudioCaptureSpan, ...]) -> float | None:

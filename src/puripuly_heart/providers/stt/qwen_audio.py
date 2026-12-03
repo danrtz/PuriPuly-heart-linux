@@ -219,6 +219,7 @@ class _QwenSlot:
     number: int
     websocket: Any = None
     receiver: asyncio.Task[None] | None = None
+    close_task: asyncio.Task[None] | None = None
     task: _QwenTask | None = None
     finished_at_s: float | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -238,7 +239,6 @@ class _QwenAudioSession(STTBackendSession):
         self._slots = [_QwenSlot(0), _QwenSlot(1)]
         self._retiring_slots: dict[int, _QwenSlot] = {}
         self._retirement_tasks: dict[int, asyncio.Task[None]] = {}
-        self._next_slot = 0
         self._tasks: dict[STTProviderTurnIdentity, _QwenTask] = {}
         self._legacy_current: _QwenTask | None = None
         self._legacy_order: list[_QwenTask] = []
@@ -247,6 +247,8 @@ class _QwenAudioSession(STTBackendSession):
         )
         self._legacy_capacity = asyncio.Semaphore(2)
         self._admission_lock = asyncio.Lock()
+        self._stop_lock = asyncio.Lock()
+        self._drain_interrupted = False
         self._closing = False
         self._aborted = False
         self._task_finished_count = 0
@@ -282,10 +284,30 @@ class _QwenAudioSession(STTBackendSession):
     async def _begin(self, identity: STTProviderTurnIdentity | None) -> _QwenTask:
         if self._closing:
             raise QwenAudioProtocolError("Qwen Audio session is closed")
-        slot = self._slots[self._next_slot]
+        slot = None
+        reusable_finish = None
+        waits_for_release = True
+        now = self.backend.monotonic_clock()
+        for candidate in self._slots:
+            if candidate.task is not None and not candidate.task.done.is_set():
+                continue
+            finished = candidate.finished_at_s
+            if (
+                candidate.websocket is not None
+                and finished is not None
+                and now - finished < QWEN_AUDIO_IDLE_REUSE_TIMEOUT_S
+                and (reusable_finish is None or finished > reusable_finish)
+            ):
+                slot, reusable_finish = candidate, finished
+            elif reusable_finish is None:
+                needs_release = (
+                    candidate.websocket is not None and candidate.close_task is not None
+                ) or candidate.number in self._retiring_slots
+                if slot is None or (waits_for_release and not needs_release):
+                    slot, waits_for_release = candidate, needs_release
+        if slot is None:
+            raise QwenAudioProtocolError("Qwen Audio turn capacity exceeded")
         previous = slot.task
-        if previous is not None and not previous.done.is_set():
-            await asyncio.wait_for(previous.done.wait(), self.backend.task_finish_timeout_s)
         if previous is not None and previous.final_wait is not None:
             await asyncio.gather(previous.final_wait, return_exceptions=True)
         if self._closing:
@@ -295,17 +317,18 @@ class _QwenAudioSession(STTBackendSession):
             if slot.websocket is not None and slot.finished_at_s is not None
             else None
         )
-        if idle_s is not None and idle_s >= QWEN_AUDIO_IDLE_REUSE_TIMEOUT_S:
+        expired = idle_s is not None and idle_s >= QWEN_AUDIO_IDLE_REUSE_TIMEOUT_S
+        if expired:
             await self._reclaim_retiring_slot(slot.number)
-            if self._closing:
-                raise QwenAudioProtocolError("Qwen Audio session is closed")
+        if self._closing:
+            raise QwenAudioProtocolError("Qwen Audio session is closed")
+        if expired:
             self._retiring_slots[slot.number] = slot
             slot = _QwenSlot(slot.number)
             self._slots[slot.number] = slot
         task = _QwenTask(uuid.uuid4().hex, identity, slot)
         task.connection_idle_ms = int(idle_s * 1000) if idle_s is not None else None
         slot.task = task
-        self._next_slot = 1 - self._next_slot
         return task
 
     async def begin_turn(self, request: STTProviderTurnRequest) -> None:
@@ -352,6 +375,8 @@ class _QwenAudioSession(STTBackendSession):
         try:
             async with asyncio.timeout(self.backend.task_start_timeout_s):
                 slot = task.slot
+                if slot.websocket is not None and slot.close_task is not None:
+                    await self._close_slot(slot)
                 if slot.websocket is None:
                     factory = (
                         self.backend.websocket_factory or network_clients.external_websocket_connect
@@ -369,6 +394,7 @@ class _QwenAudioSession(STTBackendSession):
                     except TypeError:
                         connection = factory(self.backend.endpoint, headers=headers)
                     slot.websocket = await connection
+                    slot.close_task = None
                     if self._aborted:
                         await self._close_slot(slot)
                         raise QwenAudioProtocolError("Qwen Audio admission revoked")
@@ -637,6 +663,7 @@ class _QwenAudioSession(STTBackendSession):
                     )
                 else:
                     self._task_finished_count += 1
+                    slot.finished_at_s = self.backend.monotonic_clock()
                     await self._complete(task)
             elif event == "task-failed":
                 code = str(header.get("error_code") or "UNKNOWN")
@@ -679,14 +706,16 @@ class _QwenAudioSession(STTBackendSession):
             if self.backend.channel == "peer" and identity is not None and isinstance(text, str):
                 sequence = self._event_projection.next_update_sequence(identity)
                 if sequence is not None:
+                    empty = not text.strip()
                     self._event_projection.put_update(
                         STTProviderTurnUpdate(
                             identity,
                             sequence,
                             "provisional",
                             "replace",
-                            task.text + _separator(task.text, text) + text,
+                            "" if empty else task.text + _separator(task.text, text) + text,
                             observed_at=asyncio.get_running_loop().time(),
+                            non_retracting_empty=empty,
                         )
                     )
             return
@@ -874,8 +903,6 @@ class _QwenAudioSession(STTBackendSession):
                     ),
                 )
             )
-        if task.failure is None:
-            task.slot.finished_at_s = self.backend.monotonic_clock()
         task.done.set()
         task.ready.set()
         final_wait = task.final_wait
@@ -902,17 +929,42 @@ class _QwenAudioSession(STTBackendSession):
             return
         self._closing = True
         logger.warning(
-            "[QwenAudio] task failed channel=%s reason=%s cause_class=%s",
+            "[QwenAudio] task_failed channel=%s reason=%s cause_class=%s",
             self.backend.channel,
             reason,
             type(exc).__name__,
         )
         try:
-            await self._close_slot(task.slot)
-        finally:
             await self._complete(task, reason=reason)
+        finally:
+            self._start_slot_close(task.slot)
 
     async def _close_slot(self, slot: _QwenSlot) -> None:
+        closing = self._start_slot_close(slot)
+        try:
+            await asyncio.shield(closing)
+        except asyncio.CancelledError:
+            if slot.websocket is not None and (self._slots[slot.number] is slot or self._closing):
+                self.readiness_retry_safe = False
+            raise
+
+    def _start_slot_close(self, slot: _QwenSlot) -> asyncio.Task[None]:
+        slot.finished_at_s = None
+        closing = slot.close_task
+        if closing is None or closing.done():
+            closing = asyncio.create_task(
+                self._close_slot_transport(slot), name=f"qwen-audio-close:{slot.number}"
+            )
+            slot.close_task = closing
+            closing.add_done_callback(self._slot_close_done)
+        return closing
+
+    @staticmethod
+    def _slot_close_done(task: asyncio.Task[None]) -> None:
+        if not task.cancelled():
+            task.exception()
+
+    async def _close_slot_transport(self, slot: _QwenSlot) -> None:
         websocket = slot.websocket
         receiver, slot.receiver = slot.receiver, None
         if receiver is not None and receiver is not asyncio.current_task():
@@ -1020,7 +1072,7 @@ class _QwenAudioSession(STTBackendSession):
         await self.abort_for_toggle_off()
 
     async def abort_for_toggle_off(self) -> None:
-        if self._aborted:
+        if self._stopped:
             return
         self._aborted = self._closing = True
         for slot in self._slots:
@@ -1030,25 +1082,7 @@ class _QwenAudioSession(STTBackendSession):
                 task.ready.set()
                 if task.final_wait is not None:
                     task.final_wait.cancel()
-        await self._close_slots()
-        timers = [
-            slot.task.final_wait
-            for slot in self._slots
-            if slot.task is not None and slot.task.final_wait is not None
-        ]
-        if timers:
-            await asyncio.gather(*timers, return_exceptions=True)
-        self._tasks.clear()
-        self._legacy_current = None
-        self._legacy_order.clear()
-        self._event_projection.close()
-        if self._event_projection.is_legacy:
-            while not self._legacy_events.empty():
-                self._legacy_events.get_nowait()
-            self._legacy_events.put_nowait(None)
-            self._legacy_capacity.release()
-            self._legacy_capacity.release()
-        self._stopped = True
+        await self.stop()
 
     async def turn_events(self):
         async for event in self._event_projection.turn_events():
@@ -1100,31 +1134,48 @@ class _QwenAudioSession(STTBackendSession):
             yield event
 
     async def stop(self) -> None:
-        if self._stopped:
-            return
-        self._closing = True
-        for slot in self._slots:
-            task = slot.task
-            if task is not None and not task.done.is_set():
-                await self._seal(task)
-        pending = [slot.task.done.wait() for slot in self._slots if slot.task is not None]
-        if pending:
-            await asyncio.gather(*pending)
-        timers = [
-            slot.task.final_wait
-            for slot in self._slots
-            if slot.task is not None and slot.task.final_wait is not None
-        ]
-        if timers:
-            await asyncio.gather(*timers, return_exceptions=True)
-        await self._close_slots()
-        self._event_projection.close()
-        if self._event_projection.is_legacy:
-            await self._legacy_events.put(None)
-        self._stopped = True
+        async with self._stop_lock:
+            if self._stopped:
+                return
+            self._closing = True
+            try:
+                for slot in self._slots:
+                    task = slot.task
+                    if task is not None and not task.done.is_set():
+                        await self._seal(task)
+                pending = [slot.task.done.wait() for slot in self._slots if slot.task is not None]
+                if pending:
+                    await asyncio.gather(*pending)
+                timers = [
+                    slot.task.final_wait
+                    for slot in self._slots
+                    if slot.task is not None and slot.task.final_wait is not None
+                ]
+                if timers:
+                    await asyncio.gather(*timers, return_exceptions=True)
+                await self._close_slots()
+            except BaseException:
+                self._drain_interrupted = True
+                raise
+            if self._aborted:
+                self._tasks.clear()
+                self._legacy_current = None
+                self._legacy_order.clear()
+            self._event_projection.close()
+            if self._event_projection.is_legacy:
+                if self._aborted:
+                    while not self._legacy_events.empty():
+                        self._legacy_events.get_nowait()
+                    self._legacy_capacity.release()
+                    self._legacy_capacity.release()
+                await self._legacy_events.put(None)
+            self._stopped = True
 
     async def close(self) -> None:
-        await self.stop()
+        if self._drain_interrupted:
+            await self.abort_for_toggle_off()
+        else:
+            await self.stop()
 
 
 __all__ = [

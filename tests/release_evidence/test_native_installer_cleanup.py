@@ -2,19 +2,25 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import importlib.metadata
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+from puripuly_heart.config import prompts as prompts_module
 from puripuly_heart.release_evidence.native_installer_cleanup import (
     LEGACY_SCHEMA,
     NATIVE_SCHEMA,
+    PRUNING_SCHEMA,
+    RETIRED_PYTHON_SCHEMA,
     cleanup_plan,
     generate_include,
+    main,
     normalize_windows_relative,
     obsolete_owned_files,
     read_inventory,
@@ -68,7 +74,7 @@ def test_known_packaged_user_data_is_preserved_even_if_absent_from_native_invent
     legacy = _manifest(
         LEGACY_SCHEMA, *(_row(path) for path in protected), _row("runtime/obsolete.dll")
     )
-    native = _manifest(NATIVE_SCHEMA, _row("app/prompts/translation_prompt.md"))
+    native = _manifest(NATIVE_SCHEMA, _row("app/puripuly_heart/data/prompts/translation_prompt.md"))
 
     assert [row.path for row in obsolete_owned_files(legacy, native)] == ["runtime/obsolete.dll"]
     plan = cleanup_plan(json.dumps(legacy).encode(), json.dumps(native).encode())
@@ -176,6 +182,250 @@ def test_generator_never_overwrites_manifests_and_invalid_input_creates_no_inclu
     assert not output.exists()
 
 
+def _selected_packaging() -> tuple[dict[str, bytes], dict[str, bytes], dict]:
+    removed = {
+        "site-packages/numpy/_core/tests/test_numeric.py": b"numpy-test",
+        "site-packages/scipy/signal/tests/test_signaltools.py": b"scipy-test",
+        **{
+            f"site-packages/Scripts/{name}": f"sherpa-{name}".encode()
+            for name in ("onnxruntime.dll", "sherpa-onnx-c-api.dll", "sherpa-onnx-cxx-api.dll")
+        },
+    }
+    old_preloads = {
+        f"_runtime/local_qwen/{name}": f"python-onnx-{name}".encode()
+        for name in ("onnxruntime.dll", "onnxruntime_providers_shared.dll")
+    }
+    current = {
+        **{
+            path.replace("Scripts/", "sherpa_onnx/lib/"): payload
+            for path, payload in removed.items()
+            if "/Scripts/" in path
+        },
+        **{
+            path.replace("_runtime/local_qwen/", "site-packages/onnxruntime/capi/"): payload
+            for path, payload in old_preloads.items()
+        },
+        "site-packages/numpy/testing/__init__.py": b"public-testing-helper",
+        "site-packages/scipy/_lib/_testutils.py": b"scipy-import-helper",
+        "site-packages/Scripts/sherpa-onnx-c-api.lib": b"unselected-import-library",
+    }
+    obsolete = {**removed, **old_preloads}
+    evidence = {
+        "schema": PRUNING_SCHEMA,
+        "removed_files": [_row(path, payload) for path, payload in removed.items()],
+        "obsolete_files": [_row(path, payload) for path, payload in obsolete.items()],
+    }
+    return obsolete, current, evidence
+
+
+def _selected_plan(
+    current: dict[str, bytes], evidence: dict, *legacy_rows: dict, retired: tuple[dict, ...] = ()
+) -> dict:
+    return cleanup_plan(
+        json.dumps(_manifest(LEGACY_SCHEMA, _row("legacy-only.dll"), *legacy_rows)).encode(),
+        json.dumps(
+            _manifest(NATIVE_SCHEMA, *(_row(path, payload) for path, payload in current.items()))
+        ).encode(),
+        json.dumps(evidence).encode(),
+        retired_python_bytes=(
+            json.dumps(_manifest(RETIRED_PYTHON_SCHEMA, *retired)).encode() if retired else None
+        ),
+    )
+
+
+def test_packaging_cleanup_merges_exact_obsolete_identities_and_pins_both_inputs() -> None:
+    obsolete, current, evidence = _selected_packaging()
+    duplicate = evidence["removed_files"][0]
+    plan = _selected_plan(current, evidence, duplicate)
+
+    assert plan["inventory"] == sorted(
+        [_row("legacy-only.dll"), *(_row(path, payload) for path, payload in obsolete.items())],
+        key=lambda row: row["path"].casefold(),
+    )
+    assert not any(row["path"] in current for row in plan["inventory"])
+    assert not any(row["path"].startswith("_runtime/") for row in evidence["removed_files"])
+    assert (
+        plan["packaging_pruning_sha256"]
+        == hashlib.sha256(json.dumps(evidence).encode()).hexdigest()
+    )
+    assert (
+        plan["native_manifest_sha256"]
+        == hashlib.sha256(
+            json.dumps(
+                _manifest(
+                    NATIVE_SCHEMA, *(_row(path, payload) for path, payload in current.items())
+                )
+            ).encode()
+        ).hexdigest()
+    )
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "schema",
+        "missing-array",
+        "invalid-row",
+        "unsafe-path",
+        "duplicate-removed",
+        "duplicate-obsolete",
+        "mismatched-removed",
+        "missing-obsolete",
+        "unproven-obsolete",
+        "claimed-preload-removal",
+    ],
+)
+def test_packaging_cleanup_rejects_ambiguous_or_unproven_evidence(defect: str) -> None:
+    _, current, evidence = _selected_packaging()
+    row = evidence["removed_files"][0]
+    if defect == "schema":
+        evidence["schema"] = "unknown"
+    elif defect == "missing-array":
+        del evidence["removed_files"]
+    elif defect == "invalid-row":
+        row["bytes"] = True
+    elif defect == "unsafe-path":
+        row["path"] = "../outside.dll"
+    elif defect == "duplicate-removed":
+        evidence["removed_files"].append({**row, "path": row["path"].upper().replace("/", "\\")})
+    elif defect == "duplicate-obsolete":
+        evidence["obsolete_files"].append(dict(row))
+    elif defect == "mismatched-removed":
+        row["sha256"] = "0" * 64
+    elif defect == "missing-obsolete":
+        evidence["obsolete_files"] = evidence["obsolete_files"][1:]
+    elif defect == "unproven-obsolete":
+        evidence["obsolete_files"].append(_row("unknown-old.dll"))
+    else:
+        evidence["removed_files"].append(evidence["obsolete_files"][-1])
+    with pytest.raises(ValueError):
+        _selected_plan(current, evidence)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "unins000.dat",
+        "old/unowned.dll",
+        "models/old/model.onnx",
+        "settings.json",
+        "site-packages/numpy/testing/__init__.py",
+        "site-packages/Scripts/sherpa-onnx-c-api.lib",
+        "site-packages/colorama/tests/test_ansi.py",
+    ],
+)
+def test_packaging_cleanup_never_extends_to_unselected_or_user_paths(path: str) -> None:
+    _, current, evidence = _selected_packaging()
+    row = _row(path)
+    evidence["removed_files"].append(row)
+    evidence["obsolete_files"].append(row)
+    with pytest.raises(ValueError):
+        _selected_plan(current, evidence)
+
+
+@pytest.mark.parametrize("defect", ["current-file", "current-parent", "current-child"])
+def test_packaging_cleanup_rejects_current_path_and_ancestor_conflicts(defect: str) -> None:
+    _, current, evidence = _selected_packaging()
+    row = evidence["removed_files"][0]
+    if defect == "current-file":
+        current[row["path"].upper().replace("/", "\\")] = b"new-current-bytes"
+    elif defect == "current-parent":
+        current["site-packages/numpy/_core/tests"] = b"current-file"
+    else:
+        current[row["path"] + "/new"] = b"current-file"
+    with pytest.raises(ValueError):
+        _selected_plan(current, evidence)
+
+
+def test_packaging_cleanup_preserves_independent_exact_ownership_alternatives() -> None:
+    _, current, evidence = _selected_packaging()
+    path = "_runtime/local_qwen/onnxruntime.dll"
+    legacy = _row(path, b"legacy-onnx")
+    selected = next(row for row in evidence["obsolete_files"] if row["path"] == path)
+    retired = _row(path, b"native-2.10-onnx")
+    plan = _selected_plan(current, evidence, legacy, retired=(retired,))
+    item = next(row for row in plan["inventory"] if row["path"] == path)
+
+    assert plan["schema"] == "puripuly-heart/native-installer-cleanup/v2"
+    assert item == {
+        **legacy,
+        "alternative_identities": [
+            {"bytes": selected["bytes"], "sha256": selected["sha256"]},
+            {"bytes": retired["bytes"], "sha256": retired["sha256"]},
+        ],
+    }
+
+
+@pytest.mark.parametrize("counterpart", ["sherpa", "onnx"])
+@pytest.mark.parametrize("defect", ["missing", "changed"])
+def test_packaging_cleanup_requires_matching_retained_native_counterparts(
+    counterpart: str, defect: str
+) -> None:
+    _, current, evidence = _selected_packaging()
+    path = (
+        "site-packages/sherpa_onnx/lib/onnxruntime.dll"
+        if counterpart == "sherpa"
+        else "site-packages/onnxruntime/capi/onnxruntime.dll"
+    )
+    if defect == "missing":
+        del current[path]
+    else:
+        current[path] = b"different-build"
+    old_path = (
+        "site-packages/Scripts/onnxruntime.dll"
+        if counterpart == "sherpa"
+        else "_runtime/local_qwen/onnxruntime.dll"
+    )
+    with pytest.raises(ValueError):
+        _selected_plan(current, evidence, retired=(_row(old_path, b"old-wheel-counterpart"),))
+
+
+def test_generator_cli_accepts_optional_pruning_evidence_and_never_overwrites_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, current, evidence = _selected_packaging()
+    legacy = tmp_path / "legacy.json"
+    native = tmp_path / "native.json"
+    pruning = tmp_path / "native-packaging-pruning.json"
+    output = tmp_path / "cleanup.iss"
+    legacy.write_text(json.dumps(_manifest(LEGACY_SCHEMA, _row("legacy-only.dll"))))
+    native.write_text(
+        json.dumps(
+            _manifest(NATIVE_SCHEMA, *(_row(path, payload) for path, payload in current.items()))
+        )
+    )
+    pruning.write_text(json.dumps(evidence))
+    original = pruning.read_bytes()
+    with pytest.raises(ValueError, match="overwrite"):
+        generate_include(legacy, native, pruning, pruning)
+    assert pruning.read_bytes() == original
+    assert (
+        main(
+            [
+                "--legacy-manifest",
+                str(legacy),
+                "--native-manifest",
+                str(native),
+                "--packaging-pruning",
+                str(pruning),
+                "--output",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert result["obsolete_files"] == 8
+    assert result["native_manifest_sha256"] == hashlib.sha256(native.read_bytes()).hexdigest()
+    assert output.stat().st_size > 0
+    evidence["obsolete_files"].append(_row("../unowned"))
+    pruning.write_text(json.dumps(evidence))
+    output.unlink()
+    with pytest.raises(ValueError):
+        generate_include(legacy, native, output, pruning)
+    assert not output.exists()
+
+
 def _invoke(tmp_path: Path, root: Path, plan: dict) -> tuple[subprocess.CompletedProcess, str]:
     plan_path = tmp_path / "plan.json"
     result_path = tmp_path / "result.txt"
@@ -207,6 +457,244 @@ def _invoke(tmp_path: Path, root: Path, plan: dict) -> tuple[subprocess.Complete
     return process, detail
 
 
+def _selected_upgrade(
+    root: Path,
+) -> tuple[dict, dict[str, bytes], dict[str, bytes], dict[str, bytes]]:
+    obsolete, current, evidence = _selected_packaging()
+    protected = {
+        "unins000.dat": b"installer-generated-data",
+        "settings.json": b"saved-user-settings",
+        "models/japanese/sentinel": b"separately-provisioned-model",
+        "site-packages/scipy/signal/tests/user.py": b"unlisted-user-file",
+        "_runtime/local_qwen/private.dll": b"unrecognized-runtime",
+    }
+    for path, payload in {
+        "legacy-only.dll": b"official legacy file",
+        **obsolete,
+        **current,
+        **protected,
+    }.items():
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(payload)
+    plan = _selected_plan(
+        current,
+        evidence,
+        _row("_runtime/local_qwen/onnxruntime.dll", b"legacy-onnx"),
+    )
+    return plan, obsolete, current, protected
+
+
+@WINDOWS
+def test_selected_native_upgrade_removes_only_proven_obsolete_files_and_keeps_counterparts(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "installed"
+    plan, obsolete, current, protected = _selected_upgrade(root)
+    process, detail = _invoke(tmp_path, root, plan)
+    assert process.returncode == 0, detail
+    assert all(not (root / path).exists() for path in obsolete)
+    assert not (root / "legacy-only.dll").exists()
+    assert all((root / path).read_bytes() == payload for path, payload in current.items())
+    assert all((root / path).read_bytes() == payload for path, payload in protected.items())
+    process, detail = _invoke(tmp_path, root, plan)
+    assert process.returncode == 0, detail
+    assert all((root / path).read_bytes() == payload for path, payload in current.items())
+    assert all((root / path).read_bytes() == payload for path, payload in protected.items())
+
+
+@WINDOWS
+@pytest.mark.parametrize("cause", ["hash", "size", "locked", "hardlink", "junction"])
+def test_selected_native_upgrade_makes_partial_progress_and_safely_retries(
+    tmp_path: Path, cause: str
+) -> None:
+    root = tmp_path / "installed"
+    plan, obsolete, current, protected = _selected_upgrade(root)
+    relative = (
+        "site-packages/numpy/_core/tests/test_numeric.py"
+        if cause == "junction"
+        else "_runtime/local_qwen/onnxruntime.dll"
+    )
+    path = root / relative
+    original = obsolete[relative]
+    outside = tmp_path / "outside"
+    handle = None
+    link = None
+    if cause == "hash":
+        path.write_bytes(b"x" * len(original))
+    elif cause == "size":
+        path.write_bytes(b"x")
+    elif cause == "locked":
+        handle = path.open("rb")
+    elif cause == "hardlink":
+        os.link(path, outside)
+    else:
+        link = path.parent
+        link.rename(outside)
+        subprocess.run(
+            ["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(outside)],
+            capture_output=True,
+            check=True,
+        )
+    try:
+        before = path.read_bytes()
+        process, detail = _invoke(tmp_path, root, plan)
+        assert process.returncode == 0, detail
+        assert str(link or path) in detail
+        assert path.read_bytes() == before
+        assert all(not (root / name).exists() for name in obsolete if name != relative)
+        assert not (root / "legacy-only.dll").exists()
+        assert all((root / name).read_bytes() == payload for name, payload in current.items())
+        assert all((root / name).read_bytes() == payload for name, payload in protected.items())
+    finally:
+        if handle is not None:
+            handle.close()
+        if link is not None:
+            link.rmdir()
+    if cause in {"hash", "size"}:
+        path.write_bytes(original)
+    elif cause == "hardlink":
+        outside.unlink()
+    elif cause == "junction":
+        path.parent.mkdir()
+        path.write_bytes(original)
+    process, detail = _invoke(tmp_path, root, plan)
+    assert process.returncode == 0, detail
+    assert not path.exists()
+    if cause == "junction":
+        assert (outside / path.name).read_bytes() == original
+    assert all((root / name).read_bytes() == payload for name, payload in current.items())
+    assert all((root / name).read_bytes() == payload for name, payload in protected.items())
+
+
+@WINDOWS
+@pytest.mark.parametrize("identity", ["legacy", "selected", "retired", "unrelated"])
+@pytest.mark.parametrize("same_size", [False, True])
+def test_selected_upgrade_accepts_only_complete_independent_identities_without_false_failure(
+    tmp_path: Path, identity: str, same_size: bool
+) -> None:
+    root = tmp_path / "installed"
+    _, obsolete, current, protected = _selected_upgrade(root)
+    relative = "_runtime/local_qwen/onnxruntime.dll"
+    path = root / relative
+    selected = obsolete[relative]
+    legacy = b"l" * len(selected) if same_size else b"legacy-onnx"
+    _, _, evidence = _selected_packaging()
+    retired = b"r" * (len(selected) if same_size else len(selected) + 1)
+    plan = _selected_plan(
+        current, evidence, _row(relative, legacy), retired=(_row(relative, retired),)
+    )
+    payload = {
+        "legacy": legacy,
+        "selected": selected,
+        "retired": retired,
+        "unrelated": b"x" * len(retired),
+    }[identity]
+    path.write_bytes(payload)
+
+    process, detail = _invoke(tmp_path, root, plan)
+    assert process.returncode == 0, detail
+    if identity == "unrelated":
+        assert path.read_bytes() == payload
+        assert str(path) in detail
+    else:
+        assert not path.exists()
+        assert "preserved inaccessible or changed paths: 0." in detail
+    assert all(not (root / name).exists() for name in obsolete if name != relative)
+    assert all((root / name).read_bytes() == data for name, data in current.items())
+    assert all((root / name).read_bytes() == data for name, data in protected.items())
+
+
+@WINDOWS
+def test_native_python_upgrade_removes_old_distributions_and_loose_source(tmp_path: Path) -> None:
+    root = tmp_path / "installed"
+    site = root / "site-packages"
+    packages = {
+        "onnxruntime": ("1.28.0", "1.32.0"),
+        "sherpa_onnx": ("1.13.4", "1.13.8", "2.0.3"),
+        "sherpa_onnx_core": ("1.13.4", "1.13.8", "2.0.3"),
+        "zeroconf": ("0.150.0", "0.154.0"),
+    }
+    old = {"third_party/soxr/zeroconf-0.150.0.tar.gz": b"old licensed source"}
+    shared = "site-packages/zeroconf/__init__.py"
+    prior_shared = {shared: b"old zeroconf module"}
+    current = {
+        "third_party/soxr/zeroconf-0.154.0.tar.gz": b"new licensed source",
+        shared: b"new zeroconf module",
+    }
+    protected = {
+        "site-packages/flet-1.0.5.dist-info/METADATA": b"not owned by this migration",
+        "third_party/soxr/custom-source.tar.gz": b"user-supplied archive",
+    }
+    for name, versions in packages.items():
+        for version in versions:
+            files = current if version == versions[-1] else old
+            prefix = f"site-packages/{name}-{version}.dist-info"
+            files[f"{prefix}/METADATA"] = f"Name: {name}\nVersion: {version}\n".encode()
+            files[f"{prefix}/WHEEL"] = b"Wheel-Version: 1.0\n"
+    for path, content in (old | current | protected).items():
+        file = root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(content)
+
+    def versions(name: str) -> set[str]:
+        return {
+            dist.version
+            for dist in importlib.metadata.Distribution.discover(name=name, path=[str(site)])
+        }
+
+    assert {name: versions(name) for name in packages} == {
+        name: set(versions_) for name, versions_ in packages.items()
+    }
+    retired = tmp_path / "retired.json"
+    retired.write_text(
+        json.dumps(
+            _manifest(
+                RETIRED_PYTHON_SCHEMA,
+                *(_row(path, content) for path, content in (old | prior_shared).items()),
+            )
+        )
+    )
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text(json.dumps(_manifest(LEGACY_SCHEMA, _row("already-absent.dll"))))
+    native = tmp_path / "native.json"
+    native.write_text(
+        json.dumps(_manifest(NATIVE_SCHEMA, *(_row(path, data) for path, data in current.items())))
+    )
+    plan = generate_include(legacy, native, tmp_path / "cleanup.iss", retired_python=retired)
+    process, detail = _invoke(tmp_path, root, plan)
+
+    assert process.returncode == 0, detail
+    assert {name: versions(name) for name in packages} == {
+        name: {pins[-1]} for name, pins in packages.items()
+    }
+    assert all(not (root / path).exists() for path in old)
+    assert all((root / path).read_bytes() == data for path, data in (current | protected).items())
+
+
+@WINDOWS
+@pytest.mark.parametrize("defect", ["duplicate", "invalid-size", "invalid-hash", "not-array"])
+def test_helper_rejects_invalid_alternative_identities_before_any_deletion(
+    tmp_path: Path, defect: str
+) -> None:
+    root = tmp_path / "installed"
+    plan, obsolete, current, protected = _selected_upgrade(root)
+    item = next(row for row in plan["inventory"] if row["path"] == "legacy-only.dll")
+    identity = {"bytes": item["bytes"], "sha256": item["sha256"]}
+    if defect == "invalid-size":
+        identity["bytes"] = True
+    elif defect == "invalid-hash":
+        identity["sha256"] = "not-a-hash"
+    item["alternative_identities"] = identity if defect == "not-array" else [identity]
+    process, detail = _invoke(tmp_path, root, plan)
+    assert process.returncode != 0
+    assert detail
+    assert (root / "legacy-only.dll").exists()
+    assert all((root / name).read_bytes() == data for name, data in obsolete.items())
+    assert all((root / name).read_bytes() == data for name, data in current.items())
+    assert all((root / name).read_bytes() == data for name, data in protected.items())
+
+
 @WINDOWS
 def test_cleanup_removes_only_exact_owned_files_and_is_idempotent(tmp_path: Path) -> None:
     root = tmp_path / "installed"
@@ -219,8 +707,10 @@ def test_cleanup_removes_only_exact_owned_files_and_is_idempotent(tmp_path: Path
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"official legacy file")
-    (root / "app/prompts").mkdir(parents=True)
-    (root / "app/prompts/translation_prompt.md").write_bytes(b"new prompt asset")
+    (root / "app/puripuly_heart/data/prompts").mkdir(parents=True)
+    (root / "app/puripuly_heart/data/prompts/translation_prompt.md").write_bytes(
+        b"new prompt asset"
+    )
     plan = _plan(_row("old/deep/exact.dll"), _row("absent.dll"), *(_row(path) for path in obsolete))
 
     process, detail = _invoke(tmp_path, root, plan)
@@ -231,7 +721,9 @@ def test_cleanup_removes_only_exact_owned_files_and_is_idempotent(tmp_path: Path
     assert all(not (root / path).exists() for path in obsolete)
     assert not (root / "scipy").exists()
     assert not (root / "numpy.libs").exists()
-    assert (root / "app/prompts/translation_prompt.md").read_bytes() == b"new prompt asset"
+    assert (
+        root / "app/puripuly_heart/data/prompts/translation_prompt.md"
+    ).read_bytes() == b"new prompt asset"
     process, detail = _invoke(tmp_path, root, plan)
     assert process.returncode == 0, detail
 
@@ -557,3 +1049,85 @@ def test_native_upgrade_never_follows_inventory_reparse_targets(tmp_path, invent
     assert target.read_bytes() == original
     assert (root / "PuriPulyHeartGpuWorker.exe").read_bytes() == prior["PuriPulyHeartGpuWorker.exe"]
     assert (root / "ggml-cpu-retired.dll").exists()
+
+
+@WINDOWS
+def test_prompt_relocation_cleanup_preserves_customizations_and_usable_package_resources(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "installed"
+    packaged = root / "app/puripuly_heart/data/prompts"
+    shutil.copytree(ROOT / "src/puripuly_heart/data/prompts", packaged)
+    current = {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in packaged.rglob("*")
+        if path.is_file()
+    }
+    matching = root / "app/prompts/translation_prompt.md"
+    matching.parent.mkdir(parents=True)
+    matching.write_bytes((packaged / "translation_prompt.md").read_bytes())
+    modified = root / "app/prompts/prompt-rules/target-language/english.md"
+    modified.parent.mkdir(parents=True)
+    customized = b"x" * len((packaged / "prompt-rules/target-language/english.md").read_bytes())
+    modified.write_bytes(customized)
+    unknown = root / "app/prompts/unrecognized.md"
+    unknown.write_bytes(b"unrecognized custom prompt")
+    user_prompt = root / "prompts/translation_prompt.md"
+    user_prompt.parent.mkdir()
+    user_prompt.write_bytes(b"saved user customization")
+    legacy = _manifest(LEGACY_SCHEMA, _row("prompts/translation_prompt.md"))
+    native = _manifest(
+        NATIVE_SCHEMA, *(_row(path, content) for path, content in sorted(current.items()))
+    )
+    plan = cleanup_plan(json.dumps(legacy).encode(), json.dumps(native).encode())
+
+    assert {row["path"]: (row["bytes"], row["sha256"]) for row in plan["inventory"]} == {
+        path.replace("app/puripuly_heart/data/prompts/", "app/prompts/", 1): (
+            len(content),
+            hashlib.sha256(content).hexdigest(),
+        )
+        for path, content in current.items()
+    }
+    assert plan["preserved_paths"] == ["prompts/translation_prompt.md"]
+    process, detail = _invoke(tmp_path, root, plan)
+
+    assert process.returncode == 0, detail
+    assert not matching.exists()
+    assert modified.read_bytes() == customized
+    assert unknown.read_bytes() == b"unrecognized custom prompt"
+    assert user_prompt.read_bytes() == b"saved user customization"
+    assert all((root / path).read_bytes() == content for path, content in current.items())
+    monkeypatch.delenv("PURIPULY_HEART_PROMPTS_DIR", raising=False)
+    monkeypatch.setenv("PURIPULY_HEART_NATIVE_RESOURCE_ROOT", str(root / "app"))
+    prompts_module._reset_prompt_cache_for_tests()
+    assert prompts_module.get_prompts_dir() == packaged
+    rendered = prompts_module.render_translation_prompt_template(
+        prompts_module.get_translation_prompt_template(),
+        source_name="Korean",
+        target_name="English",
+    )
+    assert "Use contractions" in rendered
+    assert "## Examples" not in rendered
+    assert "${" not in rendered
+
+
+def test_prompt_relocation_cleanup_keeps_each_known_owned_identity() -> None:
+    path = "app/prompts/translation_prompt.md"
+    legacy_row = _row(path, b"known older bundled prompt")
+    current_row = _row(
+        "app/puripuly_heart/data/prompts/translation_prompt.md", b"byte-identical moved prompt"
+    )
+    legacy = _manifest(LEGACY_SCHEMA, legacy_row)
+    native = _manifest(NATIVE_SCHEMA, current_row)
+
+    plan = cleanup_plan(json.dumps(legacy).encode(), json.dumps(native).encode())
+
+    assert plan["inventory"] == [
+        {
+            **legacy_row,
+            "alternative_identities": [
+                {"bytes": current_row["bytes"], "sha256": current_row["sha256"]}
+            ],
+        }
+    ]

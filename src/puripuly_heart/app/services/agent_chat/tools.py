@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 from collections.abc import Callable, Mapping
 from copy import deepcopy
@@ -14,13 +15,13 @@ from puripuly_heart.app.control_presentation import (
 from puripuly_heart.app.ports.application_control import ApplicationControl
 from puripuly_heart.app.ports.settings_secrets import SettingsSecretKey
 from puripuly_heart.app.services.agent_chat.execution import (
-    CARD_COMMANDS,
-    DIRECT_COMMANDS,
+    AppAction,
     private_fields,
     project_catalog,
+    project_diagnostic_evidence,
     project_query,
-    request_schemas,
     safe_receipt,
+    select_app_action,
     validate,
 )
 from puripuly_heart.app.services.agent_chat.provider_setup import (
@@ -29,6 +30,7 @@ from puripuly_heart.app.services.agent_chat.provider_setup import (
     RECOGNITION_ALLOWANCES,
 )
 from puripuly_heart.app.services.application_audio_devices import safe_audio_device_label
+from puripuly_heart.app.services.managed.managed_auth import MANAGED_TRIAL_STATES
 from puripuly_heart.config.audio_host_api import normalize_input_host_api
 from puripuly_heart.config.provider_values import STTProviderName, is_custom_stt_provider
 from puripuly_heart.config.translation_values import (
@@ -96,11 +98,13 @@ def _approval_groups(changes: dict) -> list[dict]:
     return groups
 
 
-NAVIGATION_SECTIONS = ("api", "general", "overlay", "prompts")
+NAVIGATION_SECTIONS = ("api", "general", "overlay", "photo", "prompts")
 _OSC_ENUMS = {
     "configured_mode": frozenset({"automatic", "manual", "off", None}),
     "effective_mode": frozenset({"automatic", "manual", "off"}),
     "query_failure": frozenset({"oscquery_unavailable", None}),
+    "discovery_observation": frozenset({"unknown", "available", "absent", "unavailable"}),
+    "avatar_observation": frozenset({"unknown", "available", "unsupported", "unavailable"}),
     "local_availability": frozenset(
         {"closed", "off", "receiver_unavailable", "sender_unavailable", "starting", "available"}
     ),
@@ -115,12 +119,11 @@ _DYNAMIC_CHOICE_FIELDS = _AUDIO_ROUTE_FIELDS | {
 }
 _STT_SECRET_KEYS = {
     STTProviderName.DEEPGRAM.value: SettingsSecretKey.DEEPGRAM_API_KEY.value,
-    STTProviderName.GEMINI_TRANSCRIBE.value: SettingsSecretKey.GEMINI_TRANSCRIBE_API_KEY.value,
+    STTProviderName.GEMINI_TRANSCRIBE.value: SettingsSecretKey.GEMINI_API_KEY.value,
     STTProviderName.ELEVENLABS_SCRIBE.value: SettingsSecretKey.ELEVENLABS_SCRIBE_API_KEY.value,
     STTProviderName.SONIOX.value: SettingsSecretKey.SONIOX_API_KEY.value,
 }
 _TRANSLATION_SECRET_KEYS = {
-    "gemini": SettingsSecretKey.GOOGLE_API_KEY.value,
     "openai": SettingsSecretKey.OPENAI_API_KEY.value,
     "openrouter": SettingsSecretKey.OPENROUTER_API_KEY.value,
     "deepseek": SettingsSecretKey.DEEPSEEK_API_KEY.value,
@@ -168,6 +171,7 @@ def project_accounts(value: object) -> dict:
     if availability != "cached":
         remaining = None
     provider = managed.get("provider")
+    trial = managed.get("trial")
     return {
         "chatgpt": {
             **{
@@ -175,6 +179,7 @@ def project_accounts(value: object) -> dict:
                 for key in ("available", "signed_in", "in_progress", "sign_in_required")
             },
             "usage": {"availability": "unavailable", "remaining_percent": None},
+            **safe_receipt(chatgpt),
         },
         "managed": {
             "provider": (
@@ -184,12 +189,14 @@ def project_accounts(value: object) -> dict:
                 key: managed[key] if type(managed.get(key)) is bool else None
                 for key in ("available", "selected", "credential_present", "in_progress")
             },
+            "trial": trial if trial in MANAGED_TRIAL_STATES else "unknown",
             "budget": {
                 "unit": "percent",
                 "remaining_percent": remaining,
                 "availability": availability,
                 "freshness": "unknown",
             },
+            **safe_receipt(managed),
         },
         "puri": {
             "allowance": {
@@ -239,6 +246,18 @@ def project_osc_output(value: object) -> dict:
         }
     )
     result["remote_delivery"] = "unacknowledged"
+    result.update(project_diagnostic_evidence(source))
+    if isinstance(source.get("state_publication"), Mapping):
+        result["state_publication"] = _pick(
+            source["state_publication"],
+            (
+                "diagnostic_id",
+                "code",
+                "local_send_completed",
+                "local_send_requested",
+                "disposition",
+            ),
+        )
     listener = _mapping(source.get("local_listener"))
     if listener:
         status = listener.get("status")
@@ -272,8 +291,17 @@ def project_osc_output(value: object) -> dict:
 def _safe_osc_receipt(receipt: dict) -> dict:
     result = _pick(
         receipt,
-        ("instance_id", "operation_id", "request_id", "status", "terminal", "revision"),
+        (
+            "instance_id",
+            "operation_id",
+            "request_id",
+            "status",
+            "terminal",
+            "revision",
+            "diagnostic_id",
+        ),
     )
+    result.update(project_diagnostic_evidence(receipt))
     reason = receipt.get("reason")
     if type(reason) is str and reason in {
         "lifecycle_stopped",
@@ -347,13 +375,11 @@ def _schema(catalog: dict, source: dict) -> dict:
                 key: {"type": "string", "choices": source["value_choices_by_key"] + "/" + key}
                 for key in _choices(catalog, source["key_choices"])
             }
-        properties = {
-            key: _nullable(_schema(catalog, item)) for key, item in (members or {}).items()
-        }
+        properties = {key: _schema(catalog, item) for key, item in (members or {}).items()}
         return {
             "type": "object",
             "properties": properties,
-            "required": list(properties),
+            "required": [],
             "additionalProperties": False,
         }
     if kind == "array<string>":
@@ -386,24 +412,18 @@ def _schema(catalog: dict, source: dict) -> dict:
     return result
 
 
-def _nullable(schema: dict) -> dict:
-    return {"anyOf": [schema, {"type": "null"}]}
-
-
 def settings_tool_schema(catalog: dict) -> dict:
     schemas = _mapping(catalog.get("field_schemas"))
     if not SETTINGS_FIELDS <= schemas.keys():
         raise ValueError("settings schemas unavailable")
     properties = {
-        key: _nullable(
-            {"type": "string"} if key in _DYNAMIC_CHOICE_FIELDS else _schema(catalog, schemas[key])
-        )
+        key: {"type": "string"} if key in _DYNAMIC_CHOICE_FIELDS else _schema(catalog, schemas[key])
         for key in sorted(SETTINGS_FIELDS)
     }
     return {
         "type": "object",
         "properties": properties,
-        "required": list(properties),
+        "required": [],
         "additionalProperties": False,
     }
 
@@ -425,6 +445,7 @@ def project_audio_diagnosis(value: object) -> dict:
             "failure_code",
         ),
     )
+    result.update(safe_receipt(source))
     result["current_route"] = {
         key: safe_audio_device_label(item)
         for key, item in _mapping(source.get("current_route")).items()
@@ -452,9 +473,11 @@ def project_audio_diagnosis(value: object) -> dict:
                     "speech_threshold",
                     "elapsed_ms",
                     "failure_code",
+                    "device_metadata_availability",
                     "cleanup_complete",
                 ),
             )
+            projected.update(safe_receipt(candidate))
             samples = _mapping(candidate).get("observed_speech_probabilities")
             if isinstance(samples, list):
                 projected["observed_speech_probabilities"] = [
@@ -476,64 +499,120 @@ def project_audio_diagnosis(value: object) -> dict:
 
 
 def _safe_receipt(receipt: dict) -> dict:
-    result = _pick(
-        receipt,
-        (
-            "instance_id",
-            "operation_id",
-            "request_id",
-            "status",
-            "terminal",
-            "revision",
-            "reason",
-            "diagnostic_id",
-            "action",
-            "translation_enabled",
-            "runtime_ready",
-            "recognition",
-            "settings_changed",
-        ),
+    result = safe_receipt(receipt)
+    result.update(
+        _pick(
+            receipt,
+            (
+                "instance_id",
+                "operation_id",
+                "request_id",
+                "status",
+                "terminal",
+                "revision",
+                "reason",
+                "diagnostic_id",
+                "action",
+                "translation_enabled",
+                "runtime_ready",
+                "recognition",
+                "settings_changed",
+            ),
+        )
     )
     if isinstance(receipt.get("error"), Mapping):
         result["error"] = _pick(receipt["error"], ("code", "type", "current_revision"))
-    diagnostic_fields = ("diagnostic_id", "code", "category", "disposition", "operation")
-    if isinstance(receipt.get("diagnostics"), Mapping):
-        result["diagnostics"] = _pick(receipt["diagnostics"], diagnostic_fields)
-    if isinstance(receipt.get("transaction"), Mapping):
-        transaction = receipt["transaction"]
-        result["transaction"] = _pick(transaction, ("status",))
-        if isinstance(transaction.get("diagnostics"), Mapping):
-            result["transaction"]["diagnostics"] = _pick(
-                transaction["diagnostics"], diagnostic_fields
-            )
-    if isinstance(receipt.get("runtime_observation"), Mapping):
-        result["runtime_observation"] = _pick(receipt["runtime_observation"], ("status", "reason"))
-    if isinstance(receipt.get("channel"), Mapping):
-        state = receipt["channel"]
-        result["channel"] = _pick(
-            state,
-            (
-                "selected_provider",
-                "runtime_provider",
-                "capture_attached_provider",
-                "desired_active",
-                "effective_active",
-                "pending_handoff",
-                "failure_reason",
-                "provider_status",
-            ),
-        )
-        result["channel"]["capture"] = _pick(
-            state.get("capture"),
-            ("generation", "state", "desired_active", "effective_active", "has_source"),
-        )
     if isinstance(receipt.get("diagnosis"), Mapping):
         result["diagnosis"] = project_audio_diagnosis(receipt["diagnosis"])
     return result
 
 
+def project_operation_receipt(receipt: dict, tool: str) -> dict:
+    if tool == "osc.discovery.retry":
+        return _safe_osc_receipt(receipt)
+    result = _safe_receipt(receipt)
+    result.update(
+        _pick(
+            receipt,
+            (
+                "translation_result",
+                "recognition_result",
+                "recognition_execution_result",
+                "channel",
+                "captured_settings_revision",
+                "current_settings_revision",
+                "final_event",
+                "configured_provider",
+                "exercised_provider",
+                "recognition_scope",
+                "input_samples",
+                "sample_rate_hz",
+                "fixture_duration_seconds",
+                "configured_language",
+                "source_mode",
+                "accuracy",
+                "capture",
+                "translation",
+                "captured_generation",
+                "current_generation",
+                "source_language",
+                "target_language",
+                "output_delivery",
+                "display",
+                "failure_category",
+                "cleanup_complete",
+                "cleanup_outcome",
+                "managed_access",
+                "managed_remaining_percent",
+            ),
+        )
+    )
+    if isinstance(receipt.get("target_languages"), list):
+        result["target_languages"] = [
+            target for target in receipt["target_languages"][:2] if isinstance(target, str)
+        ]
+    if isinstance(receipt.get("target_results"), list):
+        result["target_results"] = [
+            {
+                **safe_receipt(target),
+                **_pick(target, ("target_language", "translation_result", "turn_id")),
+            }
+            for target in receipt["target_results"][:2]
+            if isinstance(target, Mapping)
+        ]
+    return result
+
+
 def _rejected(code: str, explanation: str) -> dict:
     return {"status": "rejected", "error": {"code": code, "explanation": explanation}}
+
+
+def _argument_problem(value: object, schema: dict, path: str = "") -> str | None:
+    try:
+        validate(value, schema)
+        return None
+    except ValueError:
+        pass
+    properties = schema.get("properties")
+    if type(value) is dict and isinstance(properties, dict):
+        for key in value:
+            if key in properties:
+                continue
+            parent, _, child = key.partition(".")
+            if child and isinstance(properties.get(parent), dict):
+                return f"{path}{key} is not a field; nest it as {path}{parent}: {{{child}: ...}}"
+            return f"remove {path}{key}, which is not a field of this action"
+        for key in schema.get("required", ()):
+            if key not in value:
+                return f"add {path}{key}"
+        for key, item in value.items():
+            problem = _argument_problem(item, properties[key], f"{path}{key}.")
+            if problem is not None:
+                return problem
+    name = path.removesuffix(".") or "arguments"
+    if value is None:
+        return f"omit {name} instead of sending null"
+    return f"{name} has an unsupported value"
 
 
 class AgentTools:
@@ -556,6 +635,7 @@ class AgentTools:
         self._confirmation_queue: list[dict] = []
         self._proposal_id: str | None = None
         self._tasks: set[asyncio.Task] = set()
+        self._command_requests: dict[str, dict] = {}
         self._scope = LifecycleScope("agent-settings-tools")
         self._closed = False
         self._localize: Callable[[str], str] = lambda key: key
@@ -585,6 +665,19 @@ class AgentTools:
             if isinstance(context.get(key), Mapping):
                 self._context[key] = deepcopy(context[key])
 
+    def observe_operation_receipt(self, receipt: dict) -> None:
+        if receipt.get("terminal") is not True or not receipt.get("operation_id"):
+            return
+        for signature, retained in self._command_requests.items():
+            accepted = retained.get("receipt")
+            if (
+                isinstance(accepted, dict)
+                and accepted.get("operation_id") == receipt["operation_id"]
+                and retained["request_id"] == receipt.get("request_id")
+            ):
+                del self._command_requests[signature]
+                return
+
     def reset_context(self) -> None:
         self._context.clear()
 
@@ -606,72 +699,82 @@ class AgentTools:
         arguments: dict,
         *,
         require_current: Callable[[], None] = lambda: None,
+        request_id: str | None = None,
     ) -> dict:
         require_current()
         if self._closed:
             return _rejected("tools_closed", "Settings tools are closed.")
         if type(arguments) is not dict:
             return _rejected("invalid_arguments", "Tool arguments must be an object.")
-        if name == "control_app":
-            return await self._control_app(arguments, require_current)
-        command = None
-        command_arguments = arguments
-        if name in {
-            "probe_translation",
-            "probe_self_recognition",
-            "probe_peer_recognition",
-            "diagnose_microphone",
-            "retry_osc_discovery",
-        }:
-            if arguments:
-                return _rejected("invalid_arguments", "Diagnostic tools take no arguments.")
-            if name == "diagnose_microphone":
-                command = "audio.diagnose"
-            elif name == "retry_osc_discovery":
-                command = "osc.discovery.retry"
-            elif name == "probe_translation":
-                command = "translation.probe"
-            else:
-                command = "recognition.probe"
-                command_arguments = {
-                    "channel": "self" if name == "probe_self_recognition" else "peer"
-                }
-        elif name == "set_capture":
-            if (
-                arguments.keys() != {"channel", "enabled"}
-                or type(arguments["channel"]) is not str
-                or arguments["channel"] not in {"self", "peer"}
-                or type(arguments["enabled"]) is not bool
-            ):
-                return _rejected(
-                    "invalid_arguments", "Provide a capture channel and boolean enabled."
-                )
-            command = "capture.set"
-        elif name == "set_translation":
-            if arguments.keys() != {"enabled"} or type(arguments["enabled"]) is not bool:
-                return _rejected("invalid_arguments", "Provide only boolean enabled.")
-            command = "translation.set"
-        if command is not None:
+        try:
+            action = select_app_action(name, arguments)
+        except ValueError:
+            return _rejected("invalid_arguments", "Choose a supported action for this tool.")
+        if action.tool == "manage_proposal" and "summary" not in action.fields:
+            arguments = {key: value for key, value in arguments.items() if key != "summary"}
+        catalog = {}
+        if action.settings:
+            try:
+                catalog = await self._control.query("settings.choices", {})
+                require_current()
+            except Exception:
+                return _rejected("settings_unavailable", "Settings choices are unavailable.")
+        schema = action.schema(catalog)
+        try:
+            validate(arguments, schema)
+        except ValueError:
+            problem = _argument_problem(arguments, schema) or "omit other fields and nulls"
+            return _rejected("invalid_arguments", f"Use {action.signature}; {problem}.")
+        return await self.execute_action(
+            action, action.arguments(arguments), catalog, require_current, request_id
+        )
+
+    async def execute_action(
+        self,
+        action: AppAction,
+        arguments: dict,
+        catalog: dict,
+        require_current: Callable[[], None],
+        request_id: str | None,
+    ) -> dict:
+        require_current()
+        if action.handler == "command":
+            command = arguments["command"]
             task = self._scope.create_task(
-                self._run_command(name, command, deepcopy(command_arguments), require_current),
-                name=f"{name}:{uuid4().hex}",
+                self._run_command(
+                    command,
+                    command,
+                    {key: value for key, value in arguments.items() if key != "command"},
+                    require_current,
+                    request_id,
+                ),
+                name=f"{command}:{uuid4().hex}",
             )
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
             return await asyncio.shield(task)
-        if name == "open_settings":
+        if action.handler == "query":
+            name = arguments["query"]
+            try:
+                source = await self._control.query(name, {})
+                require_current()
+                if not isinstance(source, dict) or source.get("status") == "failed":
+                    return {"status": "unavailable", "code": "query_unavailable"}
+                projected = await project_query(name, source, self._control, self._localize)
+                return {"status": "observed", "result": projected}
+            except Exception:
+                return {"status": "unavailable", "code": "query_unavailable"}
+        if action.handler == "card":
+            return await self._propose_command(
+                arguments["command"],
+                {key: value for key, value in arguments.items() if key != "command"},
+                require_current,
+            )
+        if action.handler == "navigation":
             return self._open_settings(arguments)
-        if name == "get_provider_setup":
+        if action.handler == "provider_setup":
             return self._get_provider_setup(arguments)
-        if name == "withdraw_confirmation":
-            if (
-                arguments.keys() != {"card_id"}
-                or type(arguments["card_id"]) is not str
-                or not arguments["card_id"]
-            ):
-                return _rejected(
-                    "invalid_arguments", "Provide only the current confirmation card ID."
-                )
+        if action.handler == "withdraw":
             card = self._confirmation
             if card is None or card["id"] != arguments["card_id"]:
                 return _rejected(
@@ -679,8 +782,13 @@ class AgentTools:
                 )
             self.cancel_confirmation()
             return {"status": "withdrawn", "card_id": card["id"]}
-        if name != "change_settings":
-            return _rejected("unsupported_tool", "This settings tool is not supported.")
+        if action.handler != "settings":
+            return _rejected("unsupported_tool", "This action is owned by the conversation.")
+        return await self._change_settings(arguments, catalog, require_current)
+
+    async def _change_settings(
+        self, arguments: dict, catalog: dict, require_current: Callable[[], None]
+    ) -> dict:
         if arguments.keys() != {"changes"} or type(arguments["changes"]) is not dict:
             return _rejected("invalid_arguments", "Provide only a changes object.")
         original = arguments["changes"]
@@ -688,31 +796,18 @@ class AgentTools:
             return _rejected(
                 "invalid_arguments", "The requested settings fields are not supported."
             )
-        changes = deepcopy({key: value for key, value in original.items() if value is not None})
-        if type(changes.get("languages")) is dict:
-            if changes["languages"].keys() - LANGUAGE_FIELD_PATHS.keys():
-                return _rejected("invalid_arguments", "Unknown language field.")
-            changes["languages"] = {
-                key: value for key, value in changes["languages"].items() if value is not None
-            }
-            if not changes["languages"]:
-                del changes["languages"]
-        if not changes:
+        changes = deepcopy(original)
+        if not changes or changes.get("languages") == {}:
             return _rejected("invalid_arguments", "Provide at least one supported change.")
-        if bool("translation.model" in changes) != bool("translation.connection" in changes):
-            return _rejected(
-                "invalid_arguments", "Provide translation model and connection together."
-            )
         context = deepcopy(self._context)
         if type(context.get("revision")) is not int:
             return _rejected("context_required", "Read current settings before changing them.")
+        schema = settings_tool_schema(catalog)
         try:
-            catalog = await self._control.query("settings.choices", {})
-            require_current()
-            schema = settings_tool_schema(catalog)
-        except Exception:
-            return _rejected("settings_unavailable", "Settings choices are unavailable.")
-        try:
+            if changes.keys() & {"translation.model", "translation.connection"}:
+                for field in ("translation.model", "translation.connection"):
+                    if field not in changes:
+                        changes[field] = context["settings"][SETTINGS_FIELD_PATHS[field]]
             for key, value in changes.items():
                 _validate(value, schema["properties"][key])
             if "translation.model" in changes:
@@ -967,6 +1062,7 @@ class AgentTools:
                 )
             elif connection in {
                 TranslationConnection.OPENROUTER.value,
+                TranslationConnection.OPENROUTER_KOREA.value,
                 TranslationConnection.OFFICIAL_BYOK.value,
             }:
                 secret = (
@@ -975,7 +1071,7 @@ class AgentTools:
                     else _TRANSLATION_SECRET_KEYS.get(provider)
                 )
                 fact.update(
-                    cost="free_tier_eligible" if provider == "gemini" else "provider_billed",
+                    cost="provider_billed",
                     credential_requirement="api_key",
                     credential_readiness=_credential_readiness(
                         presence, (secret,) if secret is not None else ()
@@ -1198,7 +1294,7 @@ class AgentTools:
             submitted = _safe_receipt(receipt)
             self._record_action(
                 {
-                    "tool": "change_settings",
+                    "tool": "settings.apply",
                     "action_id": request_id,
                     "phase": "submitted",
                     "changes": deepcopy(changes),
@@ -1247,7 +1343,7 @@ class AgentTools:
         self._record_action(
             {
                 "action_id": request_id,
-                "tool": "change_settings",
+                "tool": "settings.apply",
                 "phase": phase,
                 "changed": changes != previous,
                 "result": deepcopy(result),
@@ -1271,11 +1367,34 @@ class AgentTools:
         command: str,
         arguments: dict,
         require_current: Callable[[], None],
+        request_id: str | None = None,
     ) -> dict:
-        request_id = uuid4().hex
         require_current()
+        signature = json.dumps([command, arguments], sort_keys=True, separators=(",", ":"))
+        previous = self._command_requests.get(signature)
+        retained = self._command_requests.setdefault(
+            signature, {"request_id": request_id or uuid4().hex}
+        )
+        request_id = retained["request_id"]
+        receipt = retained.get("receipt")
+        if previous is not None and receipt is None:
+            return deepcopy(retained.get("result", {"status": "pending", "request_id": request_id}))
         try:
-            receipt = await self._control.submit(command, arguments, request_id=request_id)
+            if receipt is not None:
+                try:
+                    observed = await self._control.operation(receipt["operation_id"])
+                    if (
+                        isinstance(observed, dict)
+                        and observed.get("operation_id") == receipt["operation_id"]
+                        and observed.get("request_id") == request_id
+                        and isinstance(observed.get("status"), str)
+                    ):
+                        receipt = observed
+                except Exception:
+                    pass
+            else:
+                receipt = await self._control.submit(command, arguments, request_id=request_id)
+            retained["receipt"] = dict(receipt)
             self._record_action(
                 {
                     "tool": name,
@@ -1290,49 +1409,42 @@ class AgentTools:
             )
             if receipt.get("status") not in _TERMINAL:
                 receipt = await self._control.wait(receipt["operation_id"])
-            safe = _safe_receipt(receipt)
-            safe.update(
-                _pick(
-                    receipt,
-                    (
-                        "translation_result",
-                        "recognition_result",
-                        "channel",
-                        "captured_settings_revision",
-                        "current_settings_revision",
-                        "final_event",
-                        "configured_provider",
-                        "exercised_provider",
-                        "recognition_scope",
-                        "input_samples",
-                        "sample_rate_hz",
-                        "fixture_duration_seconds",
-                        "configured_language",
-                        "source_mode",
-                        "accuracy",
-                        "capture",
-                        "translation",
-                        "captured_generation",
-                        "current_generation",
-                        "source_language",
-                        "target_language",
-                        "output_delivery",
-                        "display",
-                        "failure_category",
-                    ),
-                )
-            )
-            if command == "osc.discovery.retry":
-                safe = _safe_osc_receipt(receipt)
+            safe = project_operation_receipt(receipt, name)
             result = {
                 "status": safe["status"] if safe.get("terminal") else "pending",
                 "receipt": safe,
             }
         except Exception:
-            result = {
-                "status": "failed",
-                "error": {"code": f"{command.replace('.', '_')}_operation_unavailable"},
-            }
+            if isinstance(receipt, dict) and receipt.get("operation_id"):
+                try:
+                    observed = await self._control.operation(receipt["operation_id"])
+                    if (
+                        isinstance(observed, dict)
+                        and observed.get("operation_id") == receipt["operation_id"]
+                        and observed.get("request_id") == request_id
+                        and isinstance(observed.get("status"), str)
+                    ):
+                        receipt = observed
+                except Exception:
+                    pass
+                result = {
+                    "status": receipt["status"] if receipt.get("terminal") else "pending",
+                    "receipt": project_operation_receipt(receipt, name),
+                }
+            else:
+                result = {
+                    "status": "unavailable",
+                    "request_id": request_id,
+                    "error": {"code": f"{command.replace('.', '_')}_outcome_unknown"},
+                }
+        if isinstance(receipt, dict):
+            retained["receipt"] = dict(receipt)
+        retained["result"] = deepcopy(result)
+        if self._command_requests.get(signature) is retained and (
+            result["status"] not in {"pending", "unavailable"}
+            or (isinstance(receipt, dict) and receipt.get("terminal") is True)
+        ):
+            self._command_requests.pop(signature, None)
         self._record_action(
             {
                 "tool": name,
@@ -1342,35 +1454,6 @@ class AgentTools:
             }
         )
         return result
-
-    async def _control_app(self, arguments: dict, require_current: Callable[[], None]) -> dict:
-        if arguments.keys() != {"request"} or type(arguments["request"]) is not dict:
-            return {"status": "rejected", "code": "invalid_control_request"}
-        request = deepcopy(arguments["request"])
-        try:
-            catalog = await self._control.query("settings.choices", {})
-            require_current()
-            validate(request, {"anyOf": request_schemas(catalog)})
-        except Exception:
-            return {"status": "rejected", "code": "invalid_control_request"}
-        action = request.pop("action")
-        request = {key: value for key, value in request.items() if value is not None}
-        if action.startswith("query."):
-            name = action.removeprefix("query.")
-            try:
-                source = await self._control.query(name, request)
-                require_current()
-                projected = await project_query(name, source, self._control, self._localize)
-                if name == "settings.current":
-                    self.observe_context(projected)
-                return {"status": "observed", "result": projected}
-            except Exception:
-                return {"status": "unavailable", "code": "query_unavailable"}
-        if action in DIRECT_COMMANDS:
-            return await self._run_command("control_app", action, request, require_current)
-        if action in CARD_COMMANDS:
-            return await self._propose_command(action, request, require_current)
-        return {"status": "rejected", "code": "unsupported_action"}
 
     async def _propose_command(
         self, command: str, arguments: dict, require_current: Callable[[], None]
@@ -1448,7 +1531,7 @@ class AgentTools:
         result.update(command=command, changes=deepcopy(card["changes"]))
         self._record_action(
             {
-                "tool": "control_app",
+                "tool": command,
                 "action_id": request_id,
                 "phase": "observed" if result["status"] == "pending" else "completed",
                 "result": deepcopy(result),

@@ -5,11 +5,13 @@ pub mod manifest;
 #[cfg(target_os = "linux")]
 mod linux_xr;
 pub mod openvr;
+pub mod photo;
 pub mod presentation;
 pub mod renderer;
 mod retry_episode;
 pub mod runtime;
 mod runtime_diagnostics;
+pub use runtime_diagnostics::{NativeCause, NativeFailure};
 mod spatial_policy;
 pub mod state;
 

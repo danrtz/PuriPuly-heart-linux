@@ -1,16 +1,21 @@
 from __future__ import annotations
 
 import asyncio
+import weakref
 
 import pytest
 
 pytest.importorskip("flet")
 
+import flet as ft
+
 from puripuly_heart.app.ports.provider_verifier import ProviderCredentialVerificationOutcome
+from puripuly_heart.ui import motion
 from puripuly_heart.ui.components.settings.api_key_field import ApiKeyField
 from puripuly_heart.ui.components.settings.api_key_verification_controller import (
     ApiKeyVerificationController,
 )
+from tests.ui.test_motion import LoopPage, Mount
 
 
 @pytest.mark.asyncio
@@ -481,7 +486,7 @@ async def test_completion_reports_actual_verification_not_restored_status(succes
     field._handle_blur(None)
     await field._run_verification()
 
-    assert completed == [("openrouter", success, None if success else "verification_failed")]
+    assert completed == [("openrouter", success, None if success else "verification_failed", None)]
     assert secret not in repr(completed)
     assert field._get_key_hash(secret) not in repr(completed)
 
@@ -568,12 +573,16 @@ async def test_completion_rejects_stale_async_save_failure_and_allows_retry(
         assert field.controller.status == "success"
         assert field.controller.last_verified_hash == field._get_key_hash("replacement")
     else:
-        assert completed == [("openrouter", False, "verification_failed")]
+        assert [item[:3] for item in completed] == [("openrouter", False, "verification_failed")]
+        assert completed[0][3].code == "verification_save_failed"
+        assert completed[0][3].fields["exception_class"] == (
+            "OSError" if raises else "RuntimeError"
+        )
         assert field.controller.status == "error"
         field._handle_blur(None)
         await field._run_verification()
         assert len(saves) == 2
-        assert completed[-1] == ("openrouter", True, None)
+        assert completed[-1] == ("openrouter", True, None, None)
         assert verified == ["openrouter"]
     assert "synthetic-private-value" not in repr(completed)
 
@@ -605,10 +614,15 @@ async def test_completion_forwards_typed_error_but_not_exception_prose() -> None
         field._handle_blur(None)
         await field._run_verification()
 
-    assert completed == [
+    assert [item[:3] for item in completed] == [
         ("openrouter", False, "openrouter.auth.credential_rejected"),
         ("openrouter", False, "verification_failed"),
     ]
+    assert [item[3].code for item in completed] == [
+        "openrouter.auth.credential_rejected",
+        "openrouter.auth.unknown",
+    ]
+    assert "401 unauthorized" not in repr(completed)
 
 
 @pytest.mark.asyncio
@@ -701,20 +715,22 @@ async def test_real_verification_preserves_typed_completion_recovery_and_generic
     controller.handle_blur(current["value"])
     await controller.run_pending()
     assert controller.status == "error"
-    assert completed == [("openrouter", False, "openrouter.auth.rate_limit")]
+    assert [item[:3] for item in completed] == [("openrouter", False, "openrouter.auth.rate_limit")]
+    assert completed[0][3].status_code == 429
 
     controller.handle_blur(current["value"])
     await controller.run_pending()
     assert controller.status == "success"
     assert controller.last_verified_hash == controller.key_hash(secret)
-    assert completed[-1] == ("openrouter", True, None)
+    assert completed[-1] == ("openrouter", True, None, None)
 
     current["value"] = "synthetic-rejected-value"
     controller.handle_blur(current["value"])
     await controller.run_pending()
     assert controller.status == "error"
     assert controller.last_verified_hash == ""
-    assert completed[-1] == ("openrouter", False, "verification_failed")
+    assert completed[-1][:3] == ("openrouter", False, "openrouter.auth.credential_rejected")
+    assert completed[-1][3].status_code == 401
     assert messages == [
         ("snackbar.verification_failed", "error.openrouter_auth.rate_limit"),
         ("snackbar.verification_ok", ""),
@@ -730,3 +746,152 @@ async def test_real_verification_preserves_typed_completion_recovery_and_generic
     assert secret not in retained
     assert controller.key_hash(secret) not in retained
     assert "Private upstream prose" not in retained
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_only_new_verification_results_animate(monkeypatch, success: bool) -> None:
+    page = LoopPage()
+    status = "success" if success else "error"
+    field = ApiKeyField(
+        "settings.openrouter_api_key",
+        "openrouter_api_key",
+        "openrouter",
+        on_verify=lambda provider, _key: ProviderCredentialVerificationOutcome(
+            status="verified" if success else "failed", provider=provider
+        ),
+        show_snackbar=lambda *_args: None,
+    )
+    Mount(monkeypatch, field, page)
+    Mount(monkeypatch, field._text_field, page)
+    icon = field._status_icon
+    Mount(monkeypatch, icon, page)
+    try:
+        field.value = "synthetic-key"
+        field._set_status(status)
+        assert icon.scale == 1.0
+        assert field.offset == ft.Offset(0, 0)
+
+        page.loop.run_until_complete(field.controller.verify_direct(field.value))
+        if success:
+            assert icon.scale == motion.POP_SCALE
+        else:
+            assert field.offset.x != 0
+        page.drain(0.3)
+
+        assert icon.scale == 1.0
+        if success:
+            assert icon.animate_scale == ft.Animation(260, ft.AnimationCurve.EASE_OUT_BACK)
+        assert field.offset == ft.Offset(0, 0)
+
+        field._set_status(status)
+        field._set_status(status)
+        assert not motion.is_animating(icon)
+        assert not motion.is_animating(field)
+        assert icon.scale == 1.0
+        assert field.offset == ft.Offset(0, 0)
+
+        hidden_tab = ft.Column(controls=[field], visible=False)
+        monkeypatch.setattr(field, "_parent", weakref.ref(hidden_tab), raising=False)
+        field._set_status("idle")
+        page.loop.run_until_complete(field.controller.verify_direct(field.value))
+        assert field.controller.status == status
+        assert not motion.is_animating(icon)
+        assert not motion.is_animating(field)
+    finally:
+        page.loop.close()
+
+
+@pytest.mark.parametrize("request_started", [True, False])
+def test_verification_from_previous_subtab_visit_updates_status_without_motion(
+    monkeypatch, request_started: bool
+) -> None:
+    page = LoopPage()
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    tasks = []
+    saved = []
+    completed = []
+
+    async def verify(provider: str, _key: str) -> ProviderCredentialVerificationOutcome:
+        started.set()
+        await finish.wait()
+        return ProviderCredentialVerificationOutcome(status="verified", provider=provider)
+
+    def run_task(callback, *args) -> None:
+        tasks.append(page.loop.create_task(callback(*args)))
+
+    monkeypatch.setattr(page, "run_task", run_task, raising=False)
+    field = ApiKeyField(
+        "settings.openrouter_api_key",
+        "openrouter_api_key",
+        "openrouter",
+        on_verify=verify,
+        on_save=lambda *args: saved.append(args),
+        on_complete=lambda *args: completed.append(args),
+        show_snackbar=lambda *_args: None,
+    )
+    Mount(monkeypatch, field, page)
+    Mount(monkeypatch, field._text_field, page)
+    icon = field._status_icon
+    Mount(monkeypatch, icon, page)
+    tab = ft.Column(controls=[field])
+    monkeypatch.setattr(field, "_parent", weakref.ref(tab), raising=False)
+
+    try:
+        field.value = "synthetic-key"
+        field._handle_change(None)
+        field._handle_blur(None)
+        if request_started:
+            page.loop.run_until_complete(asyncio.wait_for(started.wait(), timeout=1.0))
+        tab.visible = False
+        field.cancel_motion(update=False)
+        tab.visible = True
+        finish.set()
+        page.loop.run_until_complete(tasks[0])
+
+        assert saved == [("openrouter_api_key", "synthetic-key")]
+        assert completed == [("openrouter", True, None, None)]
+        assert icon.icon == ft.Icons.CHECK_CIRCLE_ROUNDED
+        assert icon.scale == 1.0
+        assert not motion.is_animating(icon)
+    finally:
+        page.loop.close()
+
+
+def test_returning_to_an_earlier_key_does_not_replay_its_superseded_feedback(monkeypatch) -> None:
+    page = LoopPage()
+    completed = []
+
+    async def verify(provider: str, key: str) -> ProviderCredentialVerificationOutcome:
+        if not completed:
+            for value in ("other-key", key):
+                field._text_field.value = value
+                field._handle_change(None)
+        return ProviderCredentialVerificationOutcome(status="verified", provider=provider)
+
+    field = ApiKeyField(
+        "settings.openrouter_api_key",
+        "openrouter_api_key",
+        "openrouter",
+        on_verify=verify,
+        on_complete=lambda *args: completed.append(args),
+        show_snackbar=lambda *_args: None,
+    )
+    icon = field._status_icon
+    for control in (field, field._text_field, icon):
+        Mount(monkeypatch, control, page)
+    try:
+        field.value = "first-key"
+        page.loop.run_until_complete(field.controller.verify_direct(field.value))
+
+        assert completed == [("openrouter", True, None, None)]
+        assert icon.icon == ft.Icons.CHECK_CIRCLE_ROUNDED
+        assert icon.scale == 1.0
+        assert not motion.is_animating(icon)
+
+        page.loop.run_until_complete(field.controller.verify_direct(field.value))
+
+        assert icon.scale == motion.POP_SCALE
+    finally:
+        field.cancel_motion(update=False)
+        page.loop.close()

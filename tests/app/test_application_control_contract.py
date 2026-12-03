@@ -6,6 +6,7 @@ import logging
 import socket
 from copy import deepcopy
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -41,9 +42,12 @@ from puripuly_heart.core.audio.source import (
     SelfMicCaptureChannelDecision,
     SoundDeviceInputMetadata,
 )
-from puripuly_heart.core.diagnostics import DIAGNOSTIC_RECORD_ATTRIBUTE
+from puripuly_heart.core.diagnostics import DIAGNOSTIC_RECORD_ATTRIBUTE, exception_diagnostics
 from puripuly_heart.core.http_extensions import http_extension_secret_key
 from puripuly_heart.core.messages import TransactionResult
+from puripuly_heart.core.overlay.bridge import OverlayBridge
+from puripuly_heart.core.overlay.manifest import OverlayLaunchManifest
+from puripuly_heart.core.overlay.process import DefaultOverlayProcessRunner
 from puripuly_heart.core.peer_capture import (
     PeerCaptureResolvedTarget,
     PeerCaptureTargetResolution,
@@ -56,6 +60,7 @@ from puripuly_heart.domain.events import (
     UIEventType,
 )
 from puripuly_heart.domain.models import Transcript, Translation
+from tests.app.test_overlay_process_manager import FakeOverlayManagedProcess
 
 
 def isolated_settings(path):
@@ -517,101 +522,174 @@ async def test_cli_model_only_selection_restores_saved_luna_connection(
 
 
 @pytest.mark.asyncio
-async def test_mixed_settings_batch_preserves_provider_languages_audio_and_telemetry(
+async def test_cli_photo_settings_apply_and_survive_restart(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("PURIPULY_HEART_SECRETS_PASSPHRASE", "isolated-test-passphrase")
+    path = tmp_path / "settings.json"
+    isolated_settings(path)
+    app = compose_headless_application(path)
+    try:
+        await app.start()
+        control = app.control()
+        control.bind_instance("photo-settings-control")
+        assert (await control.query("settings.current", {}))["settings"]["intent"]["photo"] == {
+            "enabled": True,
+            "route": "managed",
+            "delete_translated": False,
+        }
+        submitted = await control.submit(
+            "settings.apply",
+            {
+                "changes": {
+                    "photo.enabled": False,
+                    "photo.route": "gemini",
+                    "photo.delete_translated": True,
+                }
+            },
+            request_id="photo-settings",
+        )
+        result = await control.wait(submitted["operation_id"], timeout=10)
+        assert result["status"] in {"applied", "degraded"}
+        rejected = await control.submit(
+            "settings.apply",
+            {"changes": {"photo.route": "openai-api"}},
+            request_id="photo-settings-invalid",
+        )
+        rejected_result = await control.wait(rejected["operation_id"], timeout=10)
+        assert rejected_result["status"] == "rejected"
+    finally:
+        await app.stop()
+    restarted = compose_headless_application(path)
+    try:
+        await restarted.start()
+        restored = restarted.control()
+        restored.bind_instance("photo-settings-restarted")
+        photo = (await restored.query("settings.current", {}))["settings"]["intent"]["photo"]
+        assert photo == {"enabled": False, "route": "gemini", "delete_translated": True}
+    finally:
+        await restarted.stop()
+
+
+@pytest.mark.asyncio
+async def test_cli_vr_compatibility_is_boolean_persistent_and_does_not_enable_overlay(
     tmp_path, monkeypatch
 ) -> None:
     monkeypatch.setenv("PURIPULY_HEART_SECRETS_PASSPHRASE", "isolated-test-passphrase")
     path = tmp_path / "settings.json"
     isolated_settings(path)
-    initial = json.loads(path.read_text(encoding="utf-8"))
-    initial["intent"]["audio"]["input_device"] = "Previous microphone"
-    initial["intent"]["telemetry"]["enabled"] = True
-    path.write_text(json.dumps(initial), encoding="utf-8")
-    app = compose_headless_application(path)
-    try:
-        await app.start()
-        control = app.control()
-        control.bind_instance("mixed-settings-control")
-        submitted = await control.submit(
-            "settings.apply",
-            {
-                "changes": {
-                    "translation.model": "gpt_6_luna",
-                    "translation.connection": "official_byok",
-                    "languages": {"source": "en", "target": "ja"},
-                    "audio.input_device": "",
-                    "telemetry.enabled": False,
-                    "locale": "en",
-                }
-            },
-            request_id="mixed-settings",
-        )
-        result = await control.wait(submitted["operation_id"], timeout=10)
-        assert result["status"] == "degraded"
-        current = (await control.query("settings.current", {}))["settings"]["intent"]
-        assert current["translation"]["model"] == "gpt_6_luna"
-        assert current["translation"]["connection"] == "official_byok"
-        assert current["languages"]["source_language"] == "en"
-        assert current["languages"]["target_language"] == "ja"
-        assert current["audio"]["input_device"] == ""
-        assert current["telemetry"]["enabled"] is False
-        assert current["ui"]["locale"] == "en"
-        assert current["osc"]["connection_mode"] == "off"
-    finally:
-        await app.stop()
-    persisted = json.loads(path.read_text(encoding="utf-8"))["intent"]
-    assert persisted["translation"]["model"] == "gpt_6_luna"
-    assert persisted["translation"]["connection"] == "official_byok"
-    assert persisted["languages"]["source_language"] == "en"
-    assert persisted["languages"]["target_language"] == "ja"
-    assert persisted["audio"]["input_device"] == ""
-    assert persisted["telemetry"]["enabled"] is False
-    assert persisted["ui"]["locale"] == "en"
-    assert persisted["osc"]["connection_mode"] == "off"
+    legacy_settings = json.loads(path.read_text(encoding="utf-8"))
+    key = "vr_compatibility_mode"
+    legacy_settings["intent"]["overlay"].pop(key)
+    path.write_text(json.dumps(legacy_settings), encoding="utf-8")
+    field = f"overlay.{key}"
+    for initial, change in [(False, True), (True, False), (False, None)]:
+        app = compose_headless_application(path)
+        try:
+            await app.start()
+            control = app.control()
+            control.bind_instance(f"caption-compatibility-{initial}-{change}")
+            catalog = await control.query("settings.choices", {})
+            assert catalog["field_schemas"][field] == {"type": "boolean", "free_form": False}
+            before = await control.query("settings.current", {})
+            assert before["settings"]["intent"]["overlay"][key] is initial
+            output = (await control.query("overlay.status", {}))["output"]
+            assert output["desired_enabled"] is False
+            assert output["effective_vr_compatibility_mode"] is None
+            if change is not None:
+                admitted = await control.submit(
+                    "settings.apply",
+                    {"changes": {field: change}},
+                    request_id=f"compatibility-{change}",
+                )
+                result = await control.wait(admitted["operation_id"], timeout=5)
+                assert result["status"] == "applied", result
+                after = (await control.query("settings.current", {}))["settings"]
+                expected = deepcopy(before["settings"])
+                expected["intent"]["overlay"][key] = change
+                assert after == expected
+        finally:
+            await app.stop()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("provider_status", "expected_status"),
-    [
-        ("settings_commit_failed", "persistence_failed"),
-        ("settings_commit_success_runtime_interrupted", "interrupted"),
-    ],
-)
-async def test_mixed_settings_batch_stops_when_provider_apply_does_not_complete(
-    tmp_path, monkeypatch, provider_status, expected_status
+async def test_cli_vr_compatibility_setting_replaces_running_steamvr_child(
+    tmp_path, monkeypatch
 ) -> None:
     monkeypatch.setenv("PURIPULY_HEART_SECRETS_PASSPHRASE", "isolated-test-passphrase")
     path = tmp_path / "settings.json"
     isolated_settings(path)
+    launches: list[tuple[OverlayLaunchManifest, FakeOverlayManagedProcess]] = []
+    manifest_paths: list[Path] = []
+
+    def prepare(_runner: DefaultOverlayProcessRunner, _manifest: OverlayLaunchManifest) -> Path:
+        return tmp_path / "synthetic-overlay.exe"
+
+    async def spawn(
+        _runner: DefaultOverlayProcessRunner, _executable: Path, manifest_path: Path
+    ) -> FakeOverlayManagedProcess:
+        manifest_paths.append(manifest_path)
+        manifest = OverlayLaunchManifest.from_dict(
+            json.loads(manifest_path.read_text(encoding="utf-8"))
+        )
+        child = FakeOverlayManagedProcess(
+            overlay_instance_id=manifest.overlay_instance_id, ready_event_delay_ms=0
+        )
+        launches.append((manifest, child))
+        return child
+
+    broadcast_shutdown = OverlayBridge.broadcast_shutdown
+
+    async def shutdown(bridge: OverlayBridge) -> None:
+        await broadcast_shutdown(bridge)
+        for _, child in launches:
+            if child.overlay_instance_id == bridge.overlay_instance_id and child.returncode is None:
+                child._events.put_nowait(
+                    {"type": "shutdown_complete", "overlay_instance_id": child.overlay_instance_id}
+                )
+                child._exit_future.set_result(0)
+                return
+
+    monkeypatch.setattr(DefaultOverlayProcessRunner, "prepare", prepare)
+    monkeypatch.setattr(DefaultOverlayProcessRunner, "spawn", spawn)
+    monkeypatch.setattr(OverlayBridge, "broadcast_shutdown", shutdown)
     app = compose_headless_application(path)
     try:
         await app.start()
         control = app.control()
-        control.bind_instance("mixed-settings-failure")
-        original = (await control.query("settings.current", {}))["settings"]
+        control.bind_instance("active-caption-compatibility")
 
-        async def unavailable_provider_apply(_self, _updated, *, provider_requested=False):
-            assert provider_requested
-            control.results.set(TransactionResult(provider_status, None, None))
-            return expected_status != "persistence_failed"
+        async def assert_running_mode(mode: bool) -> None:
+            output = (await control.query("overlay.status", {}))["output"]
+            assert output["presentation_ready"] is True, output
+            assert output["effective_target"] == "steamvr", output
+            assert output["effective_vr_compatibility_mode"] is mode, output
+            manifest, child = launches[-1]
+            assert manifest.vr_compatibility_mode is mode
+            assert output["generation"] == manifest.overlay_instance_id
+            assert child.returncode is None
 
-        monkeypatch.setattr(type(control.application), "apply_settings", unavailable_provider_apply)
-        submitted = await control.submit(
-            "settings.apply",
-            {
-                "changes": {
-                    "translation.model": "gpt_6_luna",
-                    "languages": {"source": "en", "target": "ja"},
-                }
-            },
-            request_id="mixed-settings-failure",
-        )
-        result = await control.wait(submitted["operation_id"], timeout=10)
-        assert result["status"] == expected_status
-        assert (await control.query("settings.current", {}))["settings"] == original
+        enabled = await control.submit("overlay.set", {"enabled": True}, request_id="steamvr-on")
+        result = await control.wait(enabled["operation_id"], timeout=5)
+        assert result["status"] == "applied", result
+        await assert_running_mode(False)
+
+        for mode in (True, False):
+            admitted = await control.submit(
+                "settings.apply",
+                {"changes": {"overlay.vr_compatibility_mode": mode}},
+                request_id=f"active-compatibility-{mode}",
+            )
+            result = await control.wait(admitted["operation_id"], timeout=5)
+            assert result["status"] == "applied", result
+            persisted = json.loads(path.read_text(encoding="utf-8"))
+            assert persisted["intent"]["overlay"]["vr_compatibility_mode"] is mode
+            await assert_running_mode(mode)
+
+        assert [manifest.vr_compatibility_mode for manifest, _ in launches] == [False, True, False]
+        assert [child.returncode for _, child in launches] == [0, 0, None]
     finally:
         await app.stop()
+        assert all(child.returncode == 0 and not child.terminated for _, child in launches)
+        assert not any(manifest_path.exists() for manifest_path in manifest_paths)
 
 
 def test_headless_runtime_error_is_localized_in_dashboard_state(caplog) -> None:
@@ -1416,6 +1494,32 @@ async def test_declared_extension_secret_roundtrip_is_private_and_revision_safe(
 
         catalog = await control.query("settings.choices", {})
         assert "sample" in catalog["choices"]["translation.http_extension_id"]
+        for field in (
+            "translation.model",
+            "translation.connection",
+            "translation.connection_history",
+            "translation.previous_llm_model",
+        ):
+            assert "deepseek_v4_flash" not in catalog["choices"][field]
+            assert "deepseek_v4_flash_41" in catalog["choices"][field]
+        assert catalog["choices"]["translation.connection"]["deepseek_v4_flash_41"] == [
+            "managed",
+            "managed_china",
+            "openrouter",
+            "official_byok",
+        ]
+        providers = catalog["providers"]
+        assert "deepseek/deepseek-v4-flash-0731" not in providers["openrouter_models"]
+        assert "deepseek/deepseek-v4.1-flash-1017" in providers["openrouter_models"]
+        assert {
+            "deepseek_v4_flash_managed",
+            "deepseek_v4_flash_byok",
+        }.isdisjoint(providers["openrouter_selection_aliases"])
+        assert {
+            "deepseek_v4_flash_41_managed",
+            "deepseek_v4_flash_41_byok",
+        } <= set(providers["openrouter_selection_aliases"])
+        assert "deepseek-flash" in providers["deepseek_llm_models"]
         terms = await control.query("consent.peer_translation", {})
         assert terms["accepted"] is False
         assert terms["terms"] == t("peer_translation_eula.body")
@@ -1467,6 +1571,10 @@ async def test_declared_extension_secret_roundtrip_is_private_and_revision_safe(
             (
                 "settings.apply",
                 {"changes": {"osc.connection": {"mode": "off", "receive_port": True}}},
+            ),
+            (
+                "settings.apply",
+                {"changes": {"translation.model": "deepseek_v4_flash"}},
             ),
             (
                 "settings.apply",
@@ -1578,6 +1686,9 @@ class ControlledSource:
         self.frame = asyncio.Event()
         self.closed = 0
 
+    def opened_input_metadata(self):
+        return {"name": "controlled", "host_api": "controlled-api"}
+
     async def frames(self):
         await self.frame.wait()
         samples = np.full(512 * 4, 0.75, dtype=np.float32)
@@ -1631,8 +1742,12 @@ async def test_control_audio_test_reports_channel_failures_pending_stop_and_live
             hostapi_index=None,
             resolved_device_idx=None,
             resolved_device_name=None,
-            resolution_exception_class="DeviceUnavailable",
-            resolution_exception_message=None,
+            failure_diagnostics=exception_diagnostics(
+                RuntimeError(),
+                component="capture.self",
+                operation="source_open",
+                code="source_open_failed",
+            ),
             should_attempt_open=False,
             wasapi_auto_convert=False,
             wasapi_exclusive=False,
@@ -1662,7 +1777,8 @@ async def test_control_audio_test_reports_channel_failures_pending_stop_and_live
                 route,
                 should_attempt_open=True,
                 resolved_device_idx=2,
-                resolved_device_name="controlled",
+                resolved_device_name="resolved-only",
+                failure_diagnostics=None,
             ),
         )
         monkeypatch.setattr(
@@ -1674,7 +1790,7 @@ async def test_control_audio_test_reports_channel_failures_pending_stop_and_live
                 preferred_capture_channels=1,
                 metadata=SoundDeviceInputMetadata(
                     device_idx=2,
-                    name="controlled",
+                    name="resolved-only",
                     max_input_channels=1,
                     default_samplerate=16000.0,
                     metadata_status="ok",
@@ -1721,6 +1837,8 @@ async def test_control_audio_test_reports_channel_failures_pending_stop_and_live
             assert observed["speech_detected"] is True
             assert observed["speech_threshold"] is not None
         assert status["channels"]["self"]["device"]["name"] == "controlled"
+        assert status["channels"]["self"]["device"]["host_api"] == "controlled-api"
+        assert status["channels"]["self"]["device_metadata_availability"] == "observed"
         off = await control.submit("audio.test", {"enabled": False}, request_id="stop")
         stopped = await control.wait(off["operation_id"], timeout=5)
         assert stopped["status"] == "applied"
@@ -2342,6 +2460,7 @@ async def test_control_model_commands_download_import_delete_cancel_and_report_a
 
     from puripuly_heart.app.services.model_assets import ModelAssetsApplication
     from puripuly_heart.app.services.model_assets_catalog import ModelAssetChoice
+    from puripuly_heart.core.local_translation.assets import GemmaInstallState
 
     monkeypatch.setenv("PURIPULY_HEART_SECRETS_PASSPHRASE", "isolated-test-passphrase")
     monkeypatch.setattr(
@@ -2362,7 +2481,13 @@ async def test_control_model_commands_download_import_delete_cancel_and_report_a
             self.requests.append(request)
             self.started.set()
             await self.release.wait()
-            return SimpleNamespace(cancelled=self.cancelled, failed_model_ids=(), failure_codes=())
+            return SimpleNamespace(
+                cancelled=self.cancelled,
+                failed_model_ids=(),
+                failure_diagnostics=None,
+                recovery_diagnostics=(),
+                secondary_diagnostics=(),
+            )
 
         async def cancel_install(self, backend, *, origin=None):
             self.cancelled = True
@@ -2374,12 +2499,13 @@ async def test_control_model_commands_download_import_delete_cancel_and_report_a
     class Gemma:
         status = "missing"
 
-        def install_status(self, model_id):
-            return self.status
+        def install_state(self, model_id):
+            return GemmaInstallState(self.status, tmp_path / "gemma")
 
         async def install_assets(self, **kwargs):
             self.kwargs = kwargs
             self.status = "ready"
+            return SimpleNamespace(recovery_diagnostics=(), secondary_diagnostics=())
 
         async def delete_assets(self, model_id):
             self.status = "missing"
@@ -2549,3 +2675,67 @@ async def test_retired_asr_control_inputs_publish_canonical_choices_and_preserve
         assert persisted["peer_stt"]["provider"] == "local_fun_asr_mlt_nano"
     finally:
         await app.stop()
+
+
+class _PeerRetryApplication(_ManagedStatusApplication):
+    def __init__(self, outcome: bool) -> None:
+        super().__init__(SimpleNamespace(auth=None))
+        self.outcome = outcome
+        self.retries = 0
+
+    async def retry_peer_process_capture(self) -> bool:
+        self.retries += 1
+        return self.outcome
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("retry_available", "outcome", "expected"),
+    [
+        (None, True, ("rejected", "no_faulted_process_capture", 0)),
+        (False, True, ("rejected", "no_faulted_process_capture", 0)),
+        (True, True, ("applied", None, 1)),
+        (True, False, ("failed", None, 1)),
+    ],
+)
+async def test_audio_retry_distinguishes_inapplicable_from_attempted_restart(
+    retry_available, outcome, expected
+) -> None:
+    application = _PeerRetryApplication(outcome)
+    pipeline = SimpleNamespace(
+        current=(
+            None
+            if retry_available is None
+            else SimpleNamespace(
+                peer_capture=SimpleNamespace(
+                    snapshot=SimpleNamespace(retry_available=retry_available)
+                )
+            )
+        )
+    )
+    control = ApplicationControlOwner(
+        application=application,
+        settings=SimpleNamespace(
+            committed_settings=AppSettingsVNext(), observe_commits=lambda _callback: None
+        ),
+        pipeline=pipeline,
+        results=SettingsTransactionResultOwner(),
+        events=ControlEvents(),
+        provisioning=lambda: None,
+        gpu=lambda: None,
+        peer=lambda: None,
+        calibration=lambda: None,
+        gemma=lambda: None,
+        sync_ui=lambda: None,
+        locale_choices=("en",),
+        localize=lambda key: key,
+        gemma_selection=lambda _settings: None,
+    )
+    control.bind_instance("audio-retry-applicability")
+    admitted = await control.submit("audio.retry", {}, request_id="audio-retry")
+    terminal = await control.wait(admitted["operation_id"], timeout=5)
+    status, reason, retries = expected
+    assert terminal["terminal"] is True
+    assert terminal["status"] == status
+    assert terminal.get("reason") == reason
+    assert application.retries == retries

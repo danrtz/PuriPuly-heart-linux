@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from uuid import UUID
 
+from puripuly_heart.config.provider_values import is_cloud_final_stt_provider
 from puripuly_heart.core.audio.ownership import (
     AudioSegmentSnapshot,
     AudioSegmentTerminalReceipt,
@@ -25,7 +26,7 @@ from puripuly_heart.core.orchestrator.configuration import (
     TranslationRuntimeConfigSnapshot,
     TranslationRuntimeConfigSnapshotPort,
 )
-from puripuly_heart.core.orchestrator.peer_caption import CLOUD_PEER_PROVIDERS, PeerCaptionOwner
+from puripuly_heart.core.orchestrator.peer_caption import PeerCaptionOwner
 from puripuly_heart.core.orchestrator.translation_diagnostics import (
     LatencyInheritanceDiagnostic,
     LatencyStageDiagnostic,
@@ -54,9 +55,13 @@ from puripuly_heart.core.orchestrator.translation_turn import (
 )
 from puripuly_heart.core.speaker_identity import PeerSpeakerIdentityAllocator
 from puripuly_heart.core.stt.backend import (
+    STTFinalSpeakerRevision,
+    STTNativeSegmentRef,
+    STTNativeSpeakerMerge,
     STTProviderEpochEnded,
     STTProviderTurnTerminal,
     STTProviderTurnUpdate,
+    STTRecognitionPreviewDeadline,
     STTRecognitionUnit,
     STTRecognitionUnitTerminal,
 )
@@ -97,12 +102,16 @@ class PeerTranslationChannelOwner:
         default_factory=PeerSpeakerIdentityAllocator
     )
     _publication_order_by_generation: dict[int, int] = field(default_factory=dict)
+    _unit_publication_order_by_generation: dict[int, int] = field(default_factory=dict)
+    _turn_order_offset_by_generation: dict[int, int] = field(default_factory=dict)
+    _turn_order_offsets: OrderedDict[tuple[int, str], int] = field(default_factory=OrderedDict)
     _retired_local_vad_ids: OrderedDict[UUID, None] = field(default_factory=OrderedDict)
     _accepting_events: bool = field(init=False, default=True)
     cloud_captions: PeerCaptionOwner = field(init=False)
-    _cloud_final_scopes: dict[UUID, tuple[str, tuple[object, ...], AudioSegmentSnapshot | None]] = (
-        field(default_factory=dict)
-    )
+    _cloud_final_scopes: dict[
+        UUID,
+        tuple[str, tuple[object, ...], AudioSegmentSnapshot | None, STTNativeSegmentRef | None],
+    ] = field(default_factory=dict)
     _native_caption_orders: dict[UUID, tuple[RecognitionStreamIdentity, int]] = field(
         default_factory=dict
     )
@@ -116,7 +125,12 @@ class PeerTranslationChannelOwner:
             self.output_projection,
             self.clock,
             speaker_identities=self._speaker_identities,
+            speaker_diarization=self._speaker_diarization,
         )
+
+    def _speaker_diarization(self, provider_id: str) -> bool:
+        channel = self.local_asr_runtime.snapshot.channel_for("peer")
+        return channel.provider_id == provider_id and channel.speaker_diarization
 
     @property
     def accepting_events(self) -> bool:
@@ -145,6 +159,9 @@ class PeerTranslationChannelOwner:
         self._clear_peer_logical_turn_state()
         self._retired_local_vad_ids.clear()
         self._publication_order_by_generation.clear()
+        self._unit_publication_order_by_generation.clear()
+        self._turn_order_offset_by_generation.clear()
+        self._turn_order_offsets.clear()
         self.diagnostics.clear_latency_state(channel="peer")
 
     def translation_runtime_config_snapshot(self) -> TranslationRuntimeConfigSnapshot:
@@ -362,26 +379,6 @@ class PeerTranslationChannelOwner:
         self._retired_local_vad_ids.clear()
         self._clear_latency_state(channel="peer")
 
-    def _remember_context_entry(
-        self,
-        text: str,
-        timestamp: float,
-        *,
-        config_snapshot: TranslationRuntimeConfigSnapshot | None = None,
-        runtime: ChannelRuntime | None = None,
-        source_language: str | None = None,
-    ) -> None:
-        runtime = runtime or self.runtime
-        if runtime.channel != "peer":
-            raise ValueError("Peer translation owner received a non-Peer runtime")
-        self.translation_requests.remember_context(
-            text,
-            timestamp,
-            channel=runtime.channel,
-            config_snapshot=config_snapshot,
-            source_language=source_language,
-        )
-
     async def observe_source_activity(
         self,
         *,
@@ -415,6 +412,27 @@ class PeerTranslationChannelOwner:
         )
         self._publication_order_by_generation = {activation_generation: order}
         return order
+
+    def _turn_publication_order(
+        self,
+        activation_generation: int,
+        provider_epoch_id: str,
+        segment_order: int,
+    ) -> int:
+        key = (activation_generation, provider_epoch_id)
+        offset = self._turn_order_offsets.get(key)
+        if offset is None:
+            offset = max(
+                self._turn_order_offset_by_generation.get(activation_generation, 0),
+                self._unit_publication_order_by_generation.get(activation_generation, 0)
+                + 1
+                - segment_order,
+            )
+            self._turn_order_offset_by_generation = {activation_generation: offset}
+            self._turn_order_offsets[key] = offset
+            while len(self._turn_order_offsets) > 64:
+                self._turn_order_offsets.popitem(last=False)
+        return segment_order + offset
 
     async def handle_peer_owned_vad_event(self, owned: object) -> None:
         self._record_peer_owned_vad_event(owned)
@@ -478,14 +496,19 @@ class PeerTranslationChannelOwner:
         remembered = self._native_caption_orders.pop(unit.identity.unit_id, None)
         if remembered is None and not unit.is_final and not unit.text.strip():
             return
-        order = (
-            self._allocate_publication_order(stream.activation_generation)
-            if remembered is None
-            else remembered[1]
+        provider_id = stream.recognizer_id or (
+            str(stream.settings_scope[0]) if stream.settings_scope else ""
         )
+        if not unit.is_final and not self._cloud_captions_accept(provider_id):
+            if remembered is not None:
+                self._native_caption_orders[unit.identity.unit_id] = remembered
+            return
+        if remembered is None:
+            order = self._allocate_publication_order(stream.activation_generation)
+            self._unit_publication_order_by_generation = {stream.activation_generation: order}
+        else:
+            order = remembered[1]
         if not unit.is_final:
-            if not self._cloud_translation_enabled():
-                return
             self._native_caption_orders[unit.identity.unit_id] = (stream, order)
             await self.cloud_captions.partial(
                 Transcript(
@@ -497,7 +520,7 @@ class PeerTranslationChannelOwner:
                     publication_generation=stream.activation_generation,
                     source_order=order,
                 ),
-                provider_id=str(stream.settings_scope[0]) if stream.settings_scope else "",
+                provider_id=provider_id,
                 scope=(
                     stream.activation_generation,
                     stream.capture_epoch,
@@ -512,12 +535,35 @@ class PeerTranslationChannelOwner:
             publication_order=order,
         )
         self._cloud_final_scopes[transcript.utterance_id] = (
-            str(stream.settings_scope[0]) if stream.settings_scope else "",
+            provider_id,
             (stream.activation_generation, stream.capture_epoch, stream.provider_epoch_id),
+            None,
             None,
         )
         await self.handle_stt_event(
             STTFinalEvent(utterance_id=transcript.utterance_id, transcript=transcript)
+        )
+
+    async def handle_recognition_preview_deadline(
+        self, event: STTRecognitionPreviewDeadline
+    ) -> None:
+        stream = event.stream
+        provider_id = stream.recognizer_id or (
+            str(stream.settings_scope[0]) if stream.settings_scope else ""
+        )
+        if (
+            not self._accepting_events
+            or stream.channel != "peer"
+            or provider_id != "gemini_transcribe"
+        ):
+            return
+        remembered = self._native_caption_orders.get(event.unit_id)
+        if remembered is not None and remembered[0] != stream:
+            return
+        await self.cloud_captions.set_preview_deadline(
+            event.unit_id,
+            scope=(stream.activation_generation, stream.capture_epoch, stream.provider_epoch_id),
+            expires_at_s=event.expires_at_s,
         )
 
     async def handle_recognition_unit_terminal(self, event: STTRecognitionUnitTerminal) -> None:
@@ -535,6 +581,19 @@ class PeerTranslationChannelOwner:
                 self._native_caption_orders.pop(unit_id, None)
         await self.cloud_captions.retire_epoch(event.provider_epoch_id)
 
+    async def handle_speaker_evidence(
+        self,
+        revisions: tuple[STTFinalSpeakerRevision, ...],
+        *,
+        is_current: Callable[[], bool] | None,
+        speaker_merge: STTNativeSpeakerMerge | None,
+    ) -> None:
+        if not self._accepting_events:
+            return
+        await self.cloud_captions.speaker_evidence(
+            revisions, is_current=is_current, speaker_merge=speaker_merge
+        )
+
     async def handle_provider_turn_terminal(
         self,
         receipt: AudioSegmentTerminalReceipt,
@@ -543,6 +602,9 @@ class PeerTranslationChannelOwner:
         self._require_ingress()
         if receipt.identity != terminal.identity.segment:
             raise ValueError("provider terminal receipt identity mismatch")
+        if terminal.is_current is not None and not terminal.is_current():
+            await self.cloud_captions.retire(receipt.identity.segment_id)
+            return None
         if terminal.outcome not in {"final", "degraded"} or not terminal.text:
             await self.cloud_captions.retire(receipt.identity.segment_id)
             self.diagnostics.emit(
@@ -576,7 +638,11 @@ class PeerTranslationChannelOwner:
             publication_generation=receipt.identity.activation_generation,
             source_order=self._allocate_publication_order(
                 receipt.identity.activation_generation,
-                source_order=receipt.identity.segment_order,
+                source_order=self._turn_publication_order(
+                    receipt.identity.activation_generation,
+                    terminal.identity.provider_epoch_id,
+                    receipt.identity.segment_order,
+                ),
             ),
         )
         event = STTFinalEvent(
@@ -584,13 +650,14 @@ class PeerTranslationChannelOwner:
             transcript=transcript,
         )
         self._cloud_final_scopes[transcript.utterance_id] = (
-            receipt.segment.settings.provider_id,
+            terminal.identity.recognizer_id or receipt.segment.settings.provider_id,
             (
                 receipt.identity.activation_generation,
                 receipt.identity.capture_epoch,
                 terminal.identity.provider_epoch_id,
             ),
             receipt.segment,
+            terminal.native_segment,
         )
         await self.handle_stt_event(event)
         return event
@@ -657,7 +724,7 @@ class PeerTranslationChannelOwner:
             if event.channel != "peer":
                 raise ValueError("Peer translation owner received a non-Peer partial event")
             provider_id = self._current_provider_id()
-            if provider_id in CLOUD_PEER_PROVIDERS and self._cloud_translation_enabled():
+            if self._cloud_captions_accept(provider_id):
                 await self.cloud_captions.partial(
                     event.transcript,
                     provider_id=provider_id,
@@ -676,17 +743,20 @@ class PeerTranslationChannelOwner:
                     provider_id,
                     (event.transcript.publication_generation, provider_id),
                     None,
+                    None,
                 )
-            provider_id, scope, sealed = metadata
-            if provider_id in CLOUD_PEER_PROVIDERS and self._cloud_translation_enabled():
+            provider_id, scope, sealed, native_segment = metadata
+            if native_segment is not None or self._cloud_captions_accept(provider_id):
                 await self.cloud_captions.final(
                     event.transcript,
                     provider_id=provider_id,
                     scope=scope,
                     config=self.translation_runtime_config_snapshot(),
                     sealed=sealed,
+                    native_segment=native_segment,
                 )
                 return
+            await self.cloud_captions.retire(event.transcript.utterance_id)
             configuration = self.translation_runtime_config_snapshot().value
             self.diagnostics.emit(
                 RuntimeDiagnostic(
@@ -723,15 +793,25 @@ class PeerTranslationChannelOwner:
             and self._translation_enabled_for_runtime(self.runtime)
         )
 
+    def _cloud_captions_accept(self, provider_id: str) -> bool:
+        return is_cloud_final_stt_provider(provider_id) and self._cloud_translation_enabled()
+
     async def handle_provider_update(self, event: STTProviderTurnUpdate) -> None:
-        if event.is_current is not None and not event.is_current():
+        if not self._accepting_events or (event.is_current is not None and not event.is_current()):
             return
         identity = event.identity
-        provider_id = str(identity.settings_scope[0]) if identity.settings_scope else ""
-        if provider_id not in CLOUD_PEER_PROVIDERS or not self._cloud_translation_enabled():
+        provider_id = identity.recognizer_id or (
+            str(identity.settings_scope[0]) if identity.settings_scope else ""
+        )
+        if not self._cloud_captions_accept(provider_id):
             return
+        source_order = self._turn_publication_order(
+            identity.segment.activation_generation,
+            identity.provider_epoch_id,
+            identity.segment.segment_order,
+        )
         if not self.output_projection.output_runtime.peer_publication_is_authorized(
-            identity.segment.activation_generation, identity.segment.segment_order
+            identity.segment.activation_generation, source_order
         ):
             return
         await self.cloud_captions.partial(
@@ -746,7 +826,7 @@ class PeerTranslationChannelOwner:
                 ),
                 channel="peer",
                 publication_generation=identity.segment.activation_generation,
-                source_order=identity.segment.segment_order,
+                source_order=source_order,
             ),
             provider_id=provider_id,
             scope=(
@@ -755,39 +835,12 @@ class PeerTranslationChannelOwner:
                 identity.provider_epoch_id,
             ),
             config=self.translation_runtime_config_snapshot(),
+            source_is_current=event.is_current,
         )
 
     def _require_ingress(self) -> None:
         if not self._accepting_events:
             raise RuntimeError("Peer translation ingress is closed")
-
-    async def _handle_peer_final_transcript(
-        self,
-        transcript: Transcript,
-        *,
-        parent_utterance_id: UUID,
-        source: str,
-    ) -> None:
-        runtime = self.runtime
-        bundle = runtime.get_or_create_bundle(transcript.utterance_id)
-        bundle.with_transcript(transcript)
-        self._remember_source(transcript.utterance_id, source, channel="peer")
-        await self.output_projection.publish_ui(
-            TranslationUiMessage(
-                event_type=UIEventType.TRANSCRIPT_FINAL,
-                utterance_id=transcript.utterance_id,
-                payload=transcript,
-                source=source,
-                publication_generation=transcript.publication_generation,
-                source_order=transcript.source_order,
-                parent_utterance_id=parent_utterance_id,
-            )
-        )
-        self._record_latency_stage(
-            channel="peer",
-            utterance_id=transcript.utterance_id,
-            stage="stt_final",
-        )
 
     async def on_child_created(self, child: TranslationTurnChild) -> None:
         if child.channel != "peer":
@@ -796,10 +849,29 @@ class PeerTranslationChannelOwner:
             parent_utterance_id=child.parent_utterance_id,
             peer_turn_id=child.utterance_id,
         )
-        await self._handle_peer_final_transcript(
-            child.transcript,
-            parent_utterance_id=child.parent_utterance_id,
-            source=child.source,
+        transcript = child.transcript
+        runtime = self.runtime
+        bundle = runtime.get_or_create_bundle(transcript.utterance_id)
+        bundle.with_transcript(transcript)
+        self._remember_source(transcript.utterance_id, child.source, channel="peer")
+        await self.output_projection.publish_ui(
+            TranslationUiMessage(
+                event_type=UIEventType.TRANSCRIPT_FINAL,
+                utterance_id=transcript.utterance_id,
+                payload=transcript,
+                source=child.source,
+                transcript_language=self.output_projection.conversation_source_language(
+                    "peer", child.detected_language, child.config_snapshot.value
+                ),
+                publication_generation=transcript.publication_generation,
+                source_order=transcript.source_order,
+                parent_utterance_id=child.parent_utterance_id,
+            )
+        )
+        self._record_latency_stage(
+            channel="peer",
+            utterance_id=transcript.utterance_id,
+            stage="stt_final",
         )
 
     async def process_child(
@@ -818,17 +890,13 @@ class PeerTranslationChannelOwner:
             if child.target_language == "und"
             else child.target_language
         )
+        request = self._translation_process_request(child, target_language)
+        prepared = self._prepared_requests.get(child.utterance_id)
         if child.precomputed_translation is not None:
-            prepared = self._prepared_requests.get(child.utterance_id)
-            if prepared is None:
-                self._remember_context_entry(
-                    child.transcript.text,
-                    self.clock.now(),
-                    config_snapshot=config_snapshot,
-                    runtime=runtime,
-                    source_language=child.precomputed_translation.source_language,
-                )
-            return TranslationTurnProcessResult(
+            self.translation_requests.remember_precomputed(
+                request, child.precomputed_translation, prepared=prepared
+            )
+            result = TranslationTurnProcessResult(
                 "translated",
                 TranslationOutputSubmission(
                     parent_utterance_id=child.parent_utterance_id,
@@ -852,13 +920,20 @@ class PeerTranslationChannelOwner:
                     context_texts=None if prepared is None else prepared.context_texts,
                 ),
             )
-        result = await self.translation_requests.process(
-            self._translation_process_request(child, target_language),
-            cancellation_requested=cancellation_requested,
-            prepared=self._prepared_requests.get(child.utterance_id),
-        )
+        else:
+            result = await self.translation_requests.process(
+                request,
+                cancellation_requested=cancellation_requested,
+                prepared=prepared,
+            )
         if cancellation_requested():
             raise asyncio.CancelledError
+        if result.output is not None:
+            await self.output_projection.project_peer_overlay(
+                self._prepared_output_submission(result.output),
+                early=True,
+                cancellation_requested=cancellation_requested,
+            )
         return result
 
     @staticmethod
@@ -971,6 +1046,9 @@ class PeerTranslationChannelOwner:
                 "cancelled",
             }
             and not output_submitted
+            and not self.output_projection.peer_overlay_was_projected(
+                child.parent_utterance_id, child.sequence
+            )
         ):
             configuration = child.config_snapshot.value
             assignment = self._speaker_identities.assignment_for(child.utterance_id)
@@ -1101,12 +1179,9 @@ class PeerTranslationChannelOwner:
             return submission
         return replace(submission, context_texts=prepared.context_texts)
 
-    async def submit_translation_output(
-        self,
-        submission: TranslationOutputSubmission,
-    ) -> TranslationResultProjectionReceipt:
-        if submission.channel != "peer":
-            raise ValueError("Peer translation owner received non-Peer output")
+    def _prepared_output_submission(
+        self, submission: TranslationOutputSubmission
+    ) -> TranslationOutputSubmission:
         assignment = self._speaker_identities.assignment_for(submission.child_utterance_id)
         if assignment is not None:
             submission = replace(
@@ -1118,7 +1193,15 @@ class PeerTranslationChannelOwner:
                     else replace(submission.translation, speaker_assignment=assignment)
                 ),
             )
-        return await self._publish_translation_result(self._with_prepared_context(submission))
+        return self._with_prepared_context(submission)
+
+    async def submit_translation_output(
+        self,
+        submission: TranslationOutputSubmission,
+    ) -> TranslationResultProjectionReceipt:
+        if submission.channel != "peer":
+            raise ValueError("Peer translation owner received non-Peer output")
+        return await self._publish_translation_result(self._prepared_output_submission(submission))
 
     async def _publish_translation_result(
         self,

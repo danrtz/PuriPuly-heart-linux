@@ -8,11 +8,13 @@ import os
 import re
 import socket
 import subprocess
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol, TypeVar
 
+from puripuly_heart.core.diagnostics import sanitize_diagnostics
 from puripuly_heart.core.local_translation.assets import (
     GEMMA_26B_MODEL_ID,
     GemmaModelSpec,
@@ -31,6 +33,8 @@ from puripuly_heart.core.local_translation.runtime_profile import (
     build_gemma_server_command,
     default_gemma_runtime_paths,
 )
+from puripuly_heart.core.messages import ErrorDiagnostics
+from puripuly_heart.core.model_asset_diagnostics import model_asset_failure_diagnostics
 from puripuly_heart.core.translation_backend import require_translation_preparation_allowed
 
 GEMMA_PROMPT_TEMPLATE_VERSION = "translation-prefix-v1"
@@ -61,28 +65,48 @@ async def validate_gemma_runtime_version(executable: Path) -> None:
     )
     try:
         output, _ = await asyncio.wait_for(process.communicate(), timeout=10.0)
-    except BaseException:
-        if process.returncode is None:
-            process.kill()
-        await process.wait()
+    except BaseException as primary:
+        try:
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+        except BaseException as cleanup:
+            raise BaseExceptionGroup(
+                "Runtime version observation and cleanup failed", (primary, cleanup)
+            ) from primary
         raise
     version = output.decode("utf-8", errors="replace")
-    match = re.search(r"\bbuild\s+(\d+),\s+commit\s+([0-9a-f]{9,40})\b", version)
+    match = re.search(
+        r"^version: \S+ \(build ([0-9]{1,9}), commit ([0-9a-f]{9,40})\)\r?$",
+        version,
+        re.MULTILINE,
+    )
     if (
         process.returncode != 0
         or match is None
         or f"b{match[1]}" != LLAMA_CPP_BUILD
         or not LLAMA_CPP_COMMIT.startswith(match[2])
     ):
-        raise ManagedGemmaRuntimeVersionError(
-            f"Incompatible llama.cpp executable: {executable}. "
-            f"Use {LLAMA_CPP_BUILD} ({LLAMA_CPP_COMMIT[:9]}) or remove "
-            "PURIPULY_HEART_LLAMA_CPP_ROOT to use the managed runtime."
+        failure = ManagedGemmaRuntimeVersionError(
+            f"Incompatible llama.cpp executable. Use {LLAMA_CPP_BUILD} "
+            "or remove PURIPULY_HEART_LLAMA_CPP_ROOT to use the managed runtime."
         )
+        failure.failure_diagnostics = model_asset_failure_diagnostics(
+            failure,
+            operation="runtime_version",
+            code="model_assets.runtime_incompatible",
+            fields={
+                "exit_code": process.returncode,
+                "runtime_build": int(match[1]) if match is not None else None,
+                "build_match": match is not None and f"b{match[1]}" == LLAMA_CPP_BUILD,
+                "commit_match": match is not None and LLAMA_CPP_COMMIT.startswith(match[2]),
+            },
+        )
+        raise failure
 
 
 class ManagedGemmaRuntimeError(RuntimeError):
-    pass
+    failure_diagnostics: ErrorDiagnostics | None = None
 
 
 class ManagedGemmaRuntimeClosedError(ManagedGemmaRuntimeError):
@@ -108,12 +132,24 @@ class ManagedGemmaRuntimeProcess(Protocol):
     async def wait(self) -> int: ...
 
 
+@dataclass(slots=True)
+class ManagedGemmaCompletion:
+    retiring: bool = False
+    templating: bool = False
+    posting: bool = False
+    unconfirmed: bool = False
+
+
 class ManagedGemmaTransport(Protocol):
     async def wait_until_ready(self, *, timeout_s: float) -> None: ...
 
-    async def prepare_prefix(self, *, system_prompt: str, slot_id: int) -> None: ...
+    async def prepare_prefix(
+        self, *, system_prompt: str, slot_id: int, completion: ManagedGemmaCompletion | None = None
+    ) -> None: ...
 
-    async def wait_slot_idle(self, *, slot_id: int) -> None: ...
+    async def wait_slot_processing(self, *, slot_id: int) -> int | None: ...
+
+    async def wait_slot_idle(self, *, slot_id: int, task_id: int | None = None) -> None: ...
 
     async def restore_prefix(self, *, filename: str, slot_id: int) -> bool: ...
 
@@ -126,6 +162,7 @@ class ManagedGemmaTransport(Protocol):
         user_message: str,
         slot_id: int,
         max_output_tokens: int | None = None,
+        completion: ManagedGemmaCompletion | None = None,
     ) -> ManagedGemmaResponse: ...
 
     async def close(self) -> None: ...
@@ -156,6 +193,10 @@ class ManagedGemmaMetrics:
 class ManagedGemmaResponse:
     text: str
     metrics: ManagedGemmaMetrics
+    recovery_diagnostics: tuple[ErrorDiagnostics, ...] = ()
+    secondary_diagnostics: tuple[ErrorDiagnostics, ...] = ()
+    recovery_diagnostics_truncated: bool = False
+    secondary_diagnostics_truncated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +206,10 @@ class ManagedGemmaReadiness:
     source_language: str
     target_language: str
     prefix_identity: str
+    recovery_diagnostics: tuple[ErrorDiagnostics, ...] = ()
+    secondary_diagnostics: tuple[ErrorDiagnostics, ...] = ()
+    recovery_diagnostics_truncated: bool = False
+    secondary_diagnostics_truncated: bool = False
 
 
 def _allocate_loopback_port() -> int:
@@ -285,6 +330,64 @@ class ManagedGemmaRuntimeOwner:
         self._operation_tasks: set[asyncio.Task[object]] = set()
         self._releasing = False
         self._closed = False
+        self._diagnostics: deque[ErrorDiagnostics] = deque(maxlen=8)
+        self._recoveries: deque[ErrorDiagnostics] = deque(maxlen=8)
+        self._secondaries: deque[ErrorDiagnostics] = deque(maxlen=8)
+        self._diagnostics_truncated = False
+        self._recoveries_truncated = False
+        self._secondaries_truncated = False
+
+    @property
+    def diagnostics(self) -> tuple[ErrorDiagnostics, ...]:
+        return tuple(self._diagnostics)
+
+    @property
+    def diagnostics_truncated(self) -> bool:
+        return self._diagnostics_truncated
+
+    def _retain_recovery(self, diagnostics: ErrorDiagnostics) -> None:
+        self._recoveries_truncated |= len(self._recoveries) == self._recoveries.maxlen
+        self._recoveries.append(diagnostics)
+
+    def _retain_secondary(self, diagnostics: ErrorDiagnostics) -> None:
+        self._secondaries_truncated |= len(self._secondaries) == self._secondaries.maxlen
+        self._secondaries.append(diagnostics)
+
+    def _record_failure(
+        self, failure: BaseException, *, operation: str = "runtime"
+    ) -> ErrorDiagnostics:
+        if isinstance(failure, ManagedGemmaRuntimeVersionError):
+            operation, code = "runtime_version", "model_assets.runtime_incompatible"
+        elif isinstance(failure, ManagedGemmaRuntimeMissingError):
+            operation, code = "runtime_files", "model_assets.runtime_missing"
+        else:
+            code = "model_assets.runtime_failed"
+        diagnostics = model_asset_failure_diagnostics(failure, operation=operation, code=code)
+        failure.failure_diagnostics = diagnostics
+        if (
+            not self._diagnostics
+            or self._diagnostics[-1].diagnostic_id != diagnostics.diagnostic_id
+        ):
+            self._diagnostics_truncated |= len(self._diagnostics) == self._diagnostics.maxlen
+            self._diagnostics.append(diagnostics)
+        return diagnostics
+
+    async def _stop_after_failure(self, failure: BaseException) -> None:
+        try:
+            await self._stop_locked()
+        except BaseException as cleanup:
+            raise BaseExceptionGroup(
+                "Managed Gemma operation and cleanup failed", (failure, cleanup)
+            ) from failure
+
+    def _attach_cleanup(
+        self, primary: BaseException, cleanup: BaseException, *, operation: str
+    ) -> None:
+        diagnostics = self._record_failure(primary, operation=operation)
+        secondary = self._record_failure(cleanup, operation="slot_cleanup")
+        primary.failure_diagnostics = sanitize_diagnostics(
+            replace(diagnostics, causes=diagnostics.causes + (secondary,))
+        )
 
     @property
     def readiness(self) -> ManagedGemmaReadiness | None:
@@ -326,6 +429,10 @@ class ManagedGemmaRuntimeOwner:
                     spec=spec,
                 )
                 return readiness
+        except BaseException as failure:
+            if not isinstance(failure, asyncio.CancelledError):
+                self._record_failure(failure)
+            raise
         finally:
             self._operation_tasks.discard(task)
 
@@ -370,15 +477,24 @@ class ManagedGemmaRuntimeOwner:
             }
             if max_output_tokens is not None:
                 transport_kwargs["max_output_tokens"] = max_output_tokens
-            response = await self._await_server_work(
-                self._translate_settled(transport, transport_kwargs, slot_id)
-            )
+            response = await self._translate_settled(transport, transport_kwargs, slot_id)
             self._ensure_accepting()
             if generation != self._generation:
                 raise ManagedGemmaRuntimeError("managed Gemma result superseded by runtime change")
             self._ensure_process_alive()
             self._log_metrics(readiness, response.metrics)
-            return response
+            return ManagedGemmaResponse(
+                text=response.text,
+                metrics=response.metrics,
+                recovery_diagnostics=tuple(self._recoveries),
+                secondary_diagnostics=tuple(self._secondaries),
+                recovery_diagnostics_truncated=self._recoveries_truncated,
+                secondary_diagnostics_truncated=self._secondaries_truncated,
+            )
+        except BaseException as failure:
+            if not isinstance(failure, asyncio.CancelledError):
+                self._record_failure(failure)
+            raise
         finally:
             if slot_id is not None:
                 self._busy_slots.discard(slot_id)
@@ -406,35 +522,55 @@ class ManagedGemmaRuntimeOwner:
             await self._wait_slot_change_locked()
 
     async def _await_server_work(
-        self, work: Awaitable[_ServerResult], *, abort_on_cancel: bool = False
+        self,
+        work: Awaitable[_ServerResult],
+        *,
+        abort_on_cancel: bool = False,
+        retire_on_cancel: (
+            Callable[[asyncio.Future[_ServerResult]], Awaitable[None] | None] | None
+        ) = None,
     ) -> _ServerResult:
         task = asyncio.ensure_future(work)
         self._server_tasks.add(task)
+        retirement: asyncio.Task[None] | None = None
         cancellation: asyncio.CancelledError | None = None
-        abort_requested = False
         try:
-            while not task.done():
-                try:
-                    await asyncio.shield(task)
-                except asyncio.CancelledError as exc:
-                    cancellation = exc
-                    if abort_on_cancel and not abort_requested and not task.done():
-                        abort_requested = True
-                        task.cancel()
-                except BaseException:
+            while True:
+                pending = retirement if retirement is not None and not retirement.done() else task
+                if pending.done():
                     break
+                try:
+                    await asyncio.shield(pending)
+                except asyncio.CancelledError as exc:
+                    if cancellation is None and not task.done():
+                        if abort_on_cancel:
+                            task.cancel()
+                        elif retire_on_cancel is not None:
+                            retire = retire_on_cancel(task)
+                            if retire is not None:
+                                retirement = asyncio.create_task(retire)
+                                self._server_tasks.add(retirement)
+                    cancellation = exc
+                except BaseException:
+                    pass
             if cancellation is not None:
-                if not task.cancelled():
-                    failure = task.exception()
-                    if abort_requested and failure is not None:
-                        raise BaseExceptionGroup(
-                            "managed Gemma preparation cancellation cleanup failed",
-                            [cancellation, failure],
-                        )
+                failures = [
+                    failure
+                    for future in (task, retirement)
+                    if future is not None
+                    and not future.cancelled()
+                    and (failure := future.exception()) is not None
+                ]
+                if failures:
+                    raise BaseExceptionGroup(
+                        "managed Gemma cancellation cleanup failed", [cancellation, *failures]
+                    )
                 raise cancellation
             return task.result()
         finally:
             self._server_tasks.discard(task)
+            if retirement is not None:
+                self._server_tasks.discard(retirement)
 
     async def _translate_settled(
         self,
@@ -442,15 +578,93 @@ class ManagedGemmaRuntimeOwner:
         arguments: dict[str, object],
         slot_id: int,
     ) -> ManagedGemmaResponse:
+        completion = ManagedGemmaCompletion()
+
+        def retire(task: asyncio.Future[ManagedGemmaResponse]) -> Awaitable[None] | None:
+            completion.retiring = True
+            if completion.templating:
+                task.cancel()
+            if completion.posting:
+                return self._retire_completion(transport, slot_id, completion, task)
+            return None
+
+        return await self._await_server_work(
+            self._run_translation(transport, arguments, slot_id, completion),
+            retire_on_cancel=retire,
+        )
+
+    async def _run_translation(
+        self,
+        transport: ManagedGemmaTransport,
+        arguments: dict[str, object],
+        slot_id: int,
+        completion: ManagedGemmaCompletion,
+    ) -> ManagedGemmaResponse:
         try:
-            return await transport.translate(**arguments)  # type: ignore[arg-type]
-        except Exception:
+            return await transport.translate(completion=completion, **arguments)  # type: ignore[arg-type]
+        except Exception as primary:
+            if completion.unconfirmed:
+                self._unsettled = True
+                raise
             try:
                 await transport.wait_slot_idle(slot_id=slot_id)
-            except Exception:
+            except Exception as cleanup:
                 self._unsettled = True
+                self._attach_cleanup(primary, cleanup, operation="runtime")
+                raise primary from cleanup
             self._slot_identities[slot_id] = None
             raise
+
+    async def _retire_completion(
+        self,
+        transport: ManagedGemmaTransport,
+        slot_id: int,
+        completion: ManagedGemmaCompletion,
+        work: asyncio.Future[ManagedGemmaResponse],
+    ) -> None:
+        process = self._process
+
+        def same_child() -> bool:
+            return (
+                process is not None
+                and process is self._process
+                and process.returncode is None
+                and transport is self._transport
+            )
+
+        if work.done() or not completion.posting or not same_child():
+            return
+        observer = asyncio.current_task()
+        assert observer is not None
+
+        def stop_observing(_work: asyncio.Future[ManagedGemmaResponse]) -> None:
+            observer.cancel()
+
+        work.add_done_callback(stop_observing)
+        try:
+            task_id = await transport.wait_slot_processing(slot_id=slot_id)
+        except asyncio.CancelledError:
+            if work.done():
+                return
+            raise
+        except Exception as exc:
+            if same_child():
+                self._record_failure(exc, operation="slot_retirement_probe")
+            return
+        finally:
+            work.remove_done_callback(stop_observing)
+        if task_id is None or work.done() or not completion.posting or not same_child():
+            return
+
+        work.cancel()
+        await asyncio.wait((work,))
+        if same_child():
+            try:
+                await transport.wait_slot_idle(slot_id=slot_id, task_id=task_id)
+            except Exception as exc:
+                if same_child():
+                    self._unsettled = True
+                    self._record_failure(exc, operation="slot_cleanup")
 
     def _register_operation(self) -> asyncio.Task[object]:
         if self._closed:
@@ -503,20 +717,23 @@ class ManagedGemmaRuntimeOwner:
             await self._condition.wait_for(lambda: not self._transitioning)
             self._ensure_accepting()
             process_alive = self._process is not None and self._process.returncode is None
-            runtime_changed = (
+            invalidate_results = (
                 not process_alive
                 or self._requested_backend != backend
                 or self._requested_vulkan_device != requested_vulkan_device
                 or self._active_spec != resolved_spec
                 or self._install_dir != install_dir
-                or self._unsettled
             )
-            if runtime_changed:
+            if invalidate_results or self._unsettled:
                 require_translation_preparation_allowed()
                 self._transitioning = True
-                if not self._unsettled:
+                if invalidate_results:
                     self._generation += 1
                 self._readiness = None
+                self._recoveries.clear()
+                self._recoveries_truncated = False
+                self._secondaries.clear()
+                self._secondaries_truncated = False
                 try:
                     await self._drain_locked()
                     self._ensure_accepting()
@@ -524,7 +741,11 @@ class ManagedGemmaRuntimeOwner:
                     kwargs = dict(provision_kwargs or {})
                     kwargs.setdefault("install_dir", install_dir)
                     kwargs.setdefault("spec", resolved_spec)
-                    await self._provisioner(**kwargs)
+                    installed = await self._provisioner(**kwargs)
+                    for diagnostics in getattr(installed, "recovery_diagnostics", ()):
+                        self._retain_recovery(diagnostics)
+                    for diagnostics in getattr(installed, "secondary_diagnostics", ()):
+                        self._retain_secondary(diagnostics)
                     self._ensure_accepting()
                     await self._stop_locked()
                     try:
@@ -532,28 +753,38 @@ class ManagedGemmaRuntimeOwner:
                             backend=backend, vulkan_device=vulkan_device, spec=resolved_spec
                         )
                         self._ensure_process_alive()
-                    except asyncio.CancelledError:
-                        await self._stop_locked()
+                    except asyncio.CancelledError as exc:
+                        await self._stop_after_failure(exc)
                         raise
                     except Exception as exc:
-                        await self._stop_locked()
-                        if (
-                            backend != "gpu"
-                            or resolved_spec.model_id == GEMMA_26B_MODEL_ID
-                            or isinstance(exc, ManagedGemmaRuntimeVersionError)
-                        ):
+                        original = self._record_failure(exc, operation="runtime_startup")
+                        await self._stop_after_failure(exc)
+                        if isinstance(exc, ManagedGemmaRuntimeVersionError):
+                            raise
+                        if backend != "gpu" or resolved_spec.model_id == GEMMA_26B_MODEL_ID:
                             raise ManagedGemmaRuntimeError(
                                 f"managed Gemma {backend} startup failed; "
-                                f"check the runtime and GPU resources or explicitly select E4B CPU: {exc}"
+                                "check the runtime and GPU resources or explicitly select E4B CPU"
                             ) from exc
                         self._emit(
                             "[ManagedGemma] backend_fallback requested=gpu effective=cpu reason=vulkan_start_failed",
                             logging.WARNING,
                         )
-                        await self._start_locked(
-                            backend="cpu", vulkan_device=vulkan_device, spec=resolved_spec
-                        )
-                        self._ensure_process_alive()
+                        try:
+                            await self._start_locked(
+                                backend="cpu", vulkan_device=vulkan_device, spec=resolved_spec
+                            )
+                            self._ensure_process_alive()
+                        except BaseException as fallback:
+                            fallback.failure_diagnostics = model_asset_failure_diagnostics(
+                                BaseExceptionGroup(
+                                    "Managed Gemma GPU and CPU startup failed", (exc, fallback)
+                                ),
+                                operation="runtime_startup",
+                                code="model_assets.runtime_failed",
+                            )
+                            raise
+                        self._retain_recovery(original)
                     self._requested_backend = backend
                     self._requested_vulkan_device = requested_vulkan_device
                     self._active_spec = resolved_spec
@@ -583,12 +814,13 @@ class ManagedGemmaRuntimeOwner:
                     abort_on_cancel=not self._busy_slots,
                 )
             except Exception as exc:
+                original = self._record_failure(exc, operation="prefix")
                 require_translation_preparation_allowed()
                 self._transitioning = True
                 try:
                     await self._drain_locked()
                     self._ensure_accepting()
-                    await self._stop_locked()
+                    await self._stop_after_failure(exc)
                     if (
                         backend != "gpu"
                         or effective != "vulkan"
@@ -602,9 +834,19 @@ class ManagedGemmaRuntimeOwner:
                         "[ManagedGemma] backend_fallback requested=gpu effective=cpu reason=vulkan_prefill_failed",
                         logging.WARNING,
                     )
-                    await self._start_locked(
-                        backend="cpu", vulkan_device=vulkan_device, spec=resolved_spec
-                    )
+                    try:
+                        await self._start_locked(
+                            backend="cpu", vulkan_device=vulkan_device, spec=resolved_spec
+                        )
+                    except BaseException as fallback:
+                        fallback.failure_diagnostics = model_asset_failure_diagnostics(
+                            BaseExceptionGroup(
+                                "Managed Gemma GPU prefix and CPU startup failed", (exc, fallback)
+                            ),
+                            operation="prefix",
+                            code="model_assets.prefix_failed",
+                        )
+                        raise
                     self._requested_backend = backend
                     self._requested_vulkan_device = requested_vulkan_device
                     self._active_spec = resolved_spec
@@ -621,9 +863,13 @@ class ManagedGemmaRuntimeOwner:
                             self._prepare_prefix(transport, identity, slot_id, rendered_prompt),
                             abort_on_cancel=not self._busy_slots,
                         )
-                    except BaseException:
-                        await self._stop_locked()
-                        raise
+                    except BaseException as fallback:
+                        combined = BaseExceptionGroup(
+                            "Managed Gemma GPU and CPU prefix preparation failed", (exc, fallback)
+                        )
+                        await self._stop_after_failure(combined)
+                        raise combined from fallback
+                    self._retain_recovery(original)
                 finally:
                     self._transitioning = False
                     self._condition.notify_all()
@@ -638,6 +884,10 @@ class ManagedGemmaRuntimeOwner:
             source_language=source_language,
             target_language=target_language,
             prefix_identity=identity,
+            recovery_diagnostics=tuple(self._recoveries),
+            secondary_diagnostics=tuple(self._secondaries),
+            recovery_diagnostics_truncated=self._recoveries_truncated,
+            secondary_diagnostics_truncated=self._secondaries_truncated,
         )
         self._readiness = readiness
         return readiness, slot_id
@@ -650,18 +900,13 @@ class ManagedGemmaRuntimeOwner:
         target: str,
         backend: EffectiveGemmaBackend,
     ) -> str:
-        executable = (
-            self._runtime_paths.vulkan_server
-            if backend == "vulkan"
-            else self._runtime_paths.cpu_server
-        )
         return _prefix_identity(
             spec=spec,
             system_prompt=prompt,
             source_language=source,
             target_language=target,
             effective_backend=backend,
-            profile_identity=self._profile_identity + "\0" + str(executable.resolve()),
+            profile_identity=self._profile_identity,
         )
 
     async def _prepare_prefix(
@@ -671,10 +916,14 @@ class ManagedGemmaRuntimeOwner:
         slot_id: int,
         prompt: str,
     ) -> None:
+        completion: ManagedGemmaCompletion | None = None
         try:
             restored = await self._restore_prefix_locked(transport, identity, slot_id)
             if not restored:
-                await transport.prepare_prefix(system_prompt=prompt, slot_id=slot_id)
+                completion = ManagedGemmaCompletion()
+                await transport.prepare_prefix(
+                    system_prompt=prompt, slot_id=slot_id, completion=completion
+                )
                 self._ensure_process_alive()
                 await self._save_prefix_locked(transport, identity, slot_id)
         except asyncio.CancelledError:
@@ -682,11 +931,16 @@ class ManagedGemmaRuntimeOwner:
             if current is not None and current.cancelling() and not self._busy_slots:
                 await self._stop_locked()
             raise
-        except Exception:
+        except Exception as primary:
+            if completion is not None and completion.unconfirmed:
+                self._unsettled = True
+                raise
             try:
                 await transport.wait_slot_idle(slot_id=slot_id)
-            except Exception:
+            except Exception as cleanup:
                 self._unsettled = True
+                self._attach_cleanup(primary, cleanup, operation="prefix")
+                raise primary from cleanup
             raise
 
     def _clear_slots(self) -> None:
@@ -725,8 +979,14 @@ class ManagedGemmaRuntimeOwner:
         filename = cache.filename_for(identity, backend)
         try:
             restored = await transport.restore_prefix(filename=filename, slot_id=slot_id)
-        except Exception:
-            await transport.wait_slot_idle(slot_id=slot_id)
+        except Exception as primary:
+            diagnostics = self._record_failure(primary, operation="prefix_restore")
+            try:
+                await transport.wait_slot_idle(slot_id=slot_id)
+            except Exception as cleanup:
+                self._attach_cleanup(primary, cleanup, operation="prefix_restore")
+                raise primary from cleanup
+            self._retain_recovery(diagnostics)
             return False
         if restored:
             cache.touch(identity, backend)
@@ -749,8 +1009,14 @@ class ManagedGemmaRuntimeOwner:
         filename = cache.filename_for(identity, backend)
         try:
             await transport.save_prefix(filename=filename, slot_id=slot_id)
-        except Exception:
-            await transport.wait_slot_idle(slot_id=slot_id)
+        except Exception as primary:
+            diagnostics = self._record_failure(primary, operation="prefix_save")
+            try:
+                await transport.wait_slot_idle(slot_id=slot_id)
+            except Exception as cleanup:
+                self._attach_cleanup(primary, cleanup, operation="prefix_save")
+                raise primary from cleanup
+            self._retain_recovery(diagnostics)
             self._emit(
                 f"[ManagedGemma] prefix_cache save_failed backend={backend} identity={identity[:12]} slot={slot_id}",
                 logging.WARNING,
@@ -761,7 +1027,14 @@ class ManagedGemmaRuntimeOwner:
     def _ensure_process_alive(self) -> None:
         process = self._process
         if process is None or process.returncode is not None:
-            raise ManagedGemmaRuntimeError("managed Gemma process exited before readiness")
+            failure = ManagedGemmaRuntimeError("managed Gemma process exited before readiness")
+            failure.failure_diagnostics = model_asset_failure_diagnostics(
+                failure,
+                operation="runtime",
+                code="model_assets.process_exited",
+                fields={"exit_code": process.returncode if process is not None else None},
+            )
+            raise failure
 
     async def _wait_for_startup(
         self,
@@ -774,6 +1047,7 @@ class ManagedGemmaRuntimeOwner:
             transport.wait_until_ready(timeout_s=self._startup_timeout_s)
         )
         process_exit = asyncio.create_task(process.wait())
+        primary: BaseException | None = None
         try:
             done, _pending = await asyncio.wait(
                 (readiness, process_exit),
@@ -785,16 +1059,36 @@ class ManagedGemmaRuntimeOwner:
                     f"[ManagedGemma] process_exit phase=startup backend={backend} exit_code={exit_code}",
                     logging.ERROR,
                 )
-                raise ManagedGemmaRuntimeError(
-                    f"managed Gemma {backend} process exited during startup "
-                    f"with exit code {exit_code}"
+                failure = ManagedGemmaRuntimeError("managed Gemma process exited during startup")
+                failure.failure_diagnostics = model_asset_failure_diagnostics(
+                    failure,
+                    operation="runtime_startup",
+                    code="model_assets.process_exited",
+                    fields={"exit_code": exit_code, "backend": backend},
                 )
+                raise failure
             await readiness
+        except BaseException as exc:
+            primary = exc
+            raise
         finally:
             for task in (readiness, process_exit):
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(readiness, process_exit, return_exceptions=True)
+            results = await asyncio.gather(readiness, process_exit, return_exceptions=True)
+            failures = [
+                result
+                for result in results
+                if isinstance(result, BaseException)
+                and not isinstance(result, asyncio.CancelledError)
+                and result is not primary
+            ]
+            if failures:
+                if primary is not None:
+                    raise BaseExceptionGroup(
+                        "Managed Gemma startup observations failed", (primary, *failures)
+                    ) from primary
+                raise BaseExceptionGroup("Managed Gemma startup observations failed", failures)
 
     async def _start_locked(
         self,
@@ -830,7 +1124,9 @@ class ManagedGemmaRuntimeOwner:
             spec=spec,
         )
         port_index = command.index("--port")
-        self._profile_identity = "\0".join(command[1:port_index] + command[port_index + 2 :])
+        self._profile_identity = "\0".join(
+            (*command[1:port_index], *command[port_index + 2 :], str(executable.resolve()))
+        )
         self._unsettled = False
         process = await self._process_factory(command, process_cwd)
         self._process = process
@@ -843,8 +1139,8 @@ class ManagedGemmaRuntimeOwner:
                 transport=transport,
                 backend=backend,
             )
-        except BaseException:
-            await self._stop_locked()
+        except BaseException as failure:
+            await self._stop_after_failure(failure)
             raise
 
     async def release(self) -> None:
@@ -882,18 +1178,25 @@ class ManagedGemmaRuntimeOwner:
                 timeout=self._shutdown_timeout_s,
             )
             if done:
-                await asyncio.gather(*done, return_exceptions=True)
+                self._retain_settled_results(await asyncio.gather(*done, return_exceptions=True))
             if pending:
                 await self._stop_locked()
                 for work in tuple(self._server_tasks):
                     work.cancel()
                 done, pending = await asyncio.wait(pending, timeout=self._shutdown_timeout_s)
                 if done:
-                    await asyncio.gather(*done, return_exceptions=True)
+                    self._retain_settled_results(
+                        await asyncio.gather(*done, return_exceptions=True)
+                    )
                 if pending:
                     raise ManagedGemmaRuntimeError(
                         f"managed Gemma operations did not stop: {len(pending)}"
                     )
+
+    def _retain_settled_results(self, results: list[object]) -> None:
+        for result in results:
+            if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+                self._record_failure(result, operation="cleanup")
 
     async def _stop_locked(self) -> None:
         transport = self._transport
@@ -946,6 +1249,9 @@ class ManagedGemmaRuntimeOwner:
                     except BaseException as exc:
                         process_failures.append(exc)
             if process.returncode is not None and self._process is process:
+                for failure in process_failures:
+                    if not isinstance(failure, asyncio.CancelledError):
+                        self._retain_secondary(self._record_failure(failure, operation="cleanup"))
                 self._process = None
             else:
                 failures.extend(process_failures)
@@ -956,6 +1262,9 @@ class ManagedGemmaRuntimeOwner:
                         )
                     )
         if failures:
+            for failure in failures:
+                if not isinstance(failure, asyncio.CancelledError):
+                    self._record_failure(failure, operation="cleanup")
             try:
                 if len(failures) == 1:
                     raise failures[0]
@@ -996,9 +1305,14 @@ class ManagedGemmaRuntimeOwner:
     def _emit(self, message: str, level: int) -> None:
         if self._log_sink is None:
             return
-        result = self._log_sink(message, level)
-        if inspect.isawaitable(result):
-            raise TypeError("managed Gemma log sink must be synchronous")
+        try:
+            result = self._log_sink(message, level)
+            if inspect.isawaitable(result):
+                if inspect.iscoroutine(result):
+                    result.close()
+                raise TypeError("managed Gemma log sink must be synchronous")
+        except Exception as failure:
+            self._retain_secondary(self._record_failure(failure, operation="diagnostic_delivery"))
 
 
 __all__ = [

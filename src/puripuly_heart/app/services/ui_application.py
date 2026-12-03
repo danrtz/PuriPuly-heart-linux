@@ -37,15 +37,13 @@ from puripuly_heart.app.ports.settings_view import (
     LoopbackCaptureSettingsIntent,
     OpenRouterPkceTarget,
     OverlaySettingsSnapshot,
+    PhotoStatusSnapshot,
     PromptApplyIntent,
     ProviderApplyIntent,
     SettingsApplyOutcome,
     TelemetrySettingsIntent,
 )
-from puripuly_heart.app.ports.ui_application import (
-    TranslationEnablePreparation,
-    UiApplicationState,
-)
+from puripuly_heart.app.ports.ui_application import UiApplicationState
 from puripuly_heart.app.ports.ui_application_intents import (
     UiAudioTestRuntimePort,
     UiDiagnosticsRuntimePort,
@@ -74,7 +72,6 @@ from puripuly_heart.app.services.application_shutdown import (
     application_shutdown_callback,
 )
 from puripuly_heart.app.services.application_startup import ApplicationStartupOwner
-from puripuly_heart.app.services.index_selection import IndexSelectionOwner
 from puripuly_heart.app.services.settings.settings_transaction_result import (
     SettingsTransactionResultOwner,
 )
@@ -118,6 +115,7 @@ UI_APPLICATION_USER_INTENT_METHODS = frozenset(
         "connect_openrouter_via_pkce",
         "cycle_debug_capture_fault_profile",
         "cycle_debug_stt_fault_profile",
+        "toggle_debug_photo_limited",
         "ensure_gpu_device_discovery",
         "handle_gpu_notice_action",
         "handle_managed_gemma_notice_action",
@@ -240,14 +238,6 @@ def _guard_application_intent(method: Callable[..., Any]) -> Callable[..., Any]:
                 return await method(self, *args, **kwargs)
 
             if method.__name__ == "set_translation_enabled":
-                preparation = kwargs.get("preparation")
-                if preparation is not None:
-                    if (
-                        preparation.intent_revision != self._translation_selection_intent
-                        or not preparation.ready
-                        or self.translation_preparation_needs_refresh(preparation)
-                    ):
-                        return False
                 self._translation_selection_intent += 1
                 intent = self._translation_selection_intent
                 if activity is not None:
@@ -258,30 +248,6 @@ def _guard_application_intent(method: Callable[..., Any]) -> Callable[..., Any]:
                             or control.runtime_toggle_is_current(toggle_intent)
                         )
                     )
-                enabled = args[0] if args else kwargs.get("enabled")
-                if (
-                    enabled
-                    and preparation is None
-                    and self.translation_preparation_needs_refresh(None)
-                ):
-                    if control is not None and control.lock_owned_by_current_task():
-                        return False
-                    while True:
-                        preparation = await self.prepare_translation_enable(intent)
-                        if (
-                            preparation is None
-                            or not preparation.ready
-                            or intent != self._translation_selection_intent
-                        ):
-                            return False
-                        self._admit_application_intent(method.__name__)
-                        if control is None:
-                            return await apply()
-                        async with control.runtime_toggle_lock(toggle_intent):
-                            if intent != self._translation_selection_intent:
-                                return False
-                            if not self.translation_preparation_needs_refresh(preparation):
-                                return await control.run_runtime_toggle(toggle_intent, apply)
             if toggle_intent is not None:
                 return await control.run_runtime_toggle(toggle_intent, apply)
             if (
@@ -341,9 +307,9 @@ class UiApplicationBoundary:
         settings_secrets: SettingsSecretsPort,
         osc_state_publisher: Callable[[], object] | None = None,
         output_status_provider: Callable[[], dict[str, dict[str, object]]] | None = None,
+        photo_status_provider: Callable[..., Awaitable[PhotoStatusSnapshot]] | None = None,
         http_extension_registry: object | None = None,
         scene_observation_provider: Callable[[], dict[str, object] | None] | None = None,
-        index_selection: IndexSelectionOwner | None = None,
         runtime_control_authority: Callable[[str, asyncio.Task | None], bool | None] | None = None,
         runtime_control_activity: Callable[[], tuple[tuple[str, bool], ...]] | None = None,
         settings_results: SettingsTransactionResultOwner | None = None,
@@ -368,10 +334,10 @@ class UiApplicationBoundary:
         self._state_owner = state
         self._osc_state_publisher = osc_state_publisher
         self._output_status_provider = output_status_provider
+        self._photo_status_provider = photo_status_provider
         self._scene_observation_provider = scene_observation_provider
         self._runtime_control_authority = runtime_control_authority
         self._runtime_control_activity = runtime_control_activity
-        self._index_selection = index_selection
         self._translation_selection_intent = 0
         self._audio_test_start_revision = 0
         self._osc_runtime_activity: dict[asyncio.Task | None, _RuntimeControlActivity] = {}
@@ -479,6 +445,11 @@ class UiApplicationBoundary:
 
     def effective_osc_ports(self) -> tuple[int | None, int | None]:
         return self._runtime_shutdown.effective_osc_ports()
+
+    async def photo_status(self, *, refresh: bool = True) -> PhotoStatusSnapshot:
+        if self._photo_status_provider is None:
+            return PhotoStatusSnapshot(None)
+        return await self._photo_status_provider(refresh=refresh)
 
     def output_status(self) -> dict[str, dict[str, object]]:
         if self._output_status_provider is None:
@@ -675,54 +646,11 @@ class UiApplicationBoundary:
     def set_manual_input_activity(self, has_text: bool) -> None:
         self._input_runtime.set_manual_input_activity(has_text)
 
-    def _translation_preparation_required(self) -> bool:
-        selection = self._index_selection
-        if selection is None:
-            return False
-        current = self.compatibility_settings()
-        return bool(
-            (current is not None and current.intent.translation.model == "index_translate_35b")
-            or not selection.ready_for_enable
-        )
-
-    async def prepare_translation_enable(
-        self, intent_revision: int | None = None
-    ) -> TranslationEnablePreparation | None:
-        required = self._translation_preparation_required()
-        if intent_revision is None:
-            if not required:
-                return None
-            intent_revision = self._translation_selection_intent
-        selection = self._index_selection
-        ready = intent_revision == self._translation_selection_intent
-        if ready and required and selection is not None:
-            ready = await selection.prepare_enable()
-        return TranslationEnablePreparation(
-            intent_revision=intent_revision,
-            selection_generation=selection.generation if selection is not None else None,
-            ready=ready,
-        )
-
-    def translation_preparation_needs_refresh(
-        self, preparation: TranslationEnablePreparation | None
-    ) -> bool:
-        if preparation is None:
-            return self._translation_preparation_required()
-        if preparation.intent_revision != self._translation_selection_intent:
-            return False
-        selection = self._index_selection
-        generation = selection.generation if selection is not None else None
-        return bool(
-            preparation.selection_generation != generation
-            or (preparation.ready and selection is not None and not selection.ready_for_enable)
-        )
-
     async def set_translation_enabled(
         self,
         enabled: bool,
         *,
         allow_authorization: bool = True,
-        preparation: TranslationEnablePreparation | None = None,
     ) -> object:
         result = await self._input_runtime.set_translation_enabled(
             enabled,
@@ -943,6 +871,9 @@ class UiApplicationBoundary:
         if self._managed_auth_runtime.external_task_names:
             snapshot["in_progress"] = True
         return snapshot
+
+    async def refresh_managed_account_usage(self) -> dict:
+        return await self._managed.refresh_managed_account_usage()
 
     def managed_auth_last_failure_kind(self) -> str:
         accessor = getattr(self._managed, "managed_auth_last_failure_kind", None)
@@ -1328,11 +1259,19 @@ class UiApplicationBoundary:
         event: str,
         metadata: object,
     ) -> None:
-        details = dict(metadata) if isinstance(metadata, dict) else {}
-        self.log_diagnostic(
-            f"[Lifecycle][GithubStarPromptRuntime] event={event} metadata={details}",
-            level=logging.WARNING,
-        )
+        diagnostics = metadata.get("diagnostics") if isinstance(metadata, dict) else None
+        if isinstance(diagnostics, ErrorDiagnostics):
+            emit_failure(
+                logging.getLogger(__name__),
+                diagnostics,
+                severity="warning",
+                disposition="degraded",
+            )
+        else:
+            self.log_diagnostic(
+                f"[Lifecycle][GithubStarPromptRuntime] event={event}",
+                level=logging.WARNING,
+            )
 
     async def persist_github_star_prompt_opened(
         self,
@@ -1356,6 +1295,9 @@ class UiApplicationBoundary:
 
     def clear_debug_audio_fault_profiles(self) -> None:
         self._diagnostics.clear_debug_audio_fault_profiles()
+
+    def toggle_debug_photo_limited(self) -> bool:
+        return bool(self._diagnostics.toggle_debug_photo_limited())
 
     def handle_gpu_notice_action(self, action: GpuNoticeAction) -> object:
         return self._provider.handle_gpu_notice_action(action)

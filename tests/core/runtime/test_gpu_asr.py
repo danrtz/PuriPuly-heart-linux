@@ -530,6 +530,55 @@ async def test_pending_work_expires_exactly_at_twelve_seconds_before_start() -> 
     await runtime.close()
 
 
+async def test_pending_reaper_parks_and_wakes_behind_active_decode() -> None:
+    gate = asyncio.Event()
+    client = FakeASRWorkerClient(transcribe_gate=gate)
+    clock = FakeClock(_now=100.0)
+    scheduled_ticks: asyncio.Queue[asyncio.Event] = asyncio.Queue()
+
+    async def sleep_until_tick(_interval: float) -> None:
+        tick = asyncio.Event()
+        scheduled_ticks.put_nowait(tick)
+        await tick.wait()
+
+    runtime = SharedGpuASRRuntime(
+        process_factory=FakeASRWorkerFactory([client]),
+        clock=clock,
+        sleep=sleep_until_tick,
+    )
+    requests: list[asyncio.Task[ASRWorkerTranscription]] = []
+    try:
+        await _activate(runtime)
+        assert scheduled_ticks.empty()
+
+        samples = np.zeros(1600, dtype=np.float32)
+        active = asyncio.create_task(runtime.submit("self", samples, speech_end_at=100.0))
+        requests.append(active)
+        await asyncio.wait_for(client.started.wait(), timeout=5)
+        if not scheduled_ticks.empty():
+            scheduled_ticks.get_nowait().set()
+            await asyncio.sleep(0)
+        assert scheduled_ticks.empty()
+
+        pending = asyncio.create_task(runtime.submit("self", samples, speech_end_at=100.0))
+        requests.append(pending)
+        tick = await asyncio.wait_for(scheduled_ticks.get(), timeout=5)
+        clock.advance(12.0)
+        tick.set()
+
+        with pytest.raises(GpuASRWorkExpired, match="speech_end_ttl"):
+            await asyncio.wait_for(pending, timeout=5)
+        assert not active.done()
+        assert len(client.transcribe_calls) == 1
+        assert scheduled_ticks.empty()
+
+        gate.set()
+        assert (await asyncio.wait_for(active, timeout=5)).text == "self-1"
+    finally:
+        await runtime.close()
+        await asyncio.gather(*requests, return_exceptions=True)
+
+
 async def test_active_decode_survives_ttl() -> None:
     gate = asyncio.Event()
     client = FakeASRWorkerClient(transcribe_gate=gate)
@@ -1010,13 +1059,22 @@ async def test_recovery_activation_failure_discards_new_pending_work() -> None:
     await asyncio.sleep(0)
     activation_gate.set()
 
-    with pytest.raises(GpuASRWorkDiscarded, match="worker_recovery_failed"):
+    with pytest.raises(GpuASRWorkDiscarded, match="worker_recovery_failed") as caught:
         await asyncio.wait_for(pending, timeout=0.5)
     assert runtime.state == GpuASRRuntimeState.FAILED
     assert runtime.last_failure_code == "out_of_memory"
     terminal = [item for item in diagnostics if item.kind == "worker_failed"]
     assert terminal[-1].fields["failure"] == "out_of_memory"
     assert terminal[-1].fields["retry"] == "manual"
+    assert caught.value.failure_diagnostics is replacement.activation_error.failure_diagnostics
+    assert terminal[-1].failure_diagnostics is caught.value.failure_diagnostics
+    assert caught.value.__cause__ is replacement.activation_error
+    assert replacement.activation_error.__cause__ is decode_failure
+    assert caught.value.failure_resource_id
+    assert any(
+        cause.diagnostic_id == decode_failure.failure_diagnostics.diagnostic_id
+        for cause in caught.value.failure_diagnostics.causes
+    )
     await runtime.close()
 
 
@@ -1624,4 +1682,43 @@ async def test_activation_primary_survives_temporary_cleanup_debt(
         assert directories[0].cleanup_complete
     finally:
         denied = False
+        await runtime.close()
+
+
+async def test_diagnostic_sink_failure_cannot_replace_decode_or_block_recovery() -> None:
+    failure = ASRWorkerRequestError(
+        "decode_failure",
+        {"native_reason": "input_too_long", "native_status": 12},
+        attempt_started=True,
+    )
+    recovered = FakeASRWorkerClient()
+
+    async def broken_sink(diagnostic):
+        raise PermissionError(13, "PRIVATE_SINK_PATH")
+
+    runtime = SharedGpuASRRuntime(
+        process_factory=FakeASRWorkerFactory(
+            [FakeASRWorkerClient(transcribe_error=failure), recovered]
+        ),
+        diagnostic_sink=broken_sink,
+        clock=FakeClock(_now=10.0),
+    )
+    try:
+        await _activate(runtime)
+        with pytest.raises(GpuASRDecodeDropped) as caught:
+            await asyncio.wait_for(
+                runtime.submit("self", np.zeros(1600, dtype=np.float32), speech_end_at=10.0),
+                timeout=1,
+            )
+        assert caught.value.__cause__ is failure
+        assert caught.value.failure_diagnostics.fields["native_classification"] == "decode_failure"
+        await asyncio.wait_for(recovered.activation_started.wait(), timeout=1)
+        result = await asyncio.wait_for(
+            runtime.submit("self", np.zeros(1600, dtype=np.float32), speech_end_at=10.0),
+            timeout=1,
+        )
+        assert result.text == "self-1"
+        assert runtime._diagnostic_delivery_failure.fields["errno"] == 13
+        assert "PRIVATE" not in repr(runtime._diagnostic_delivery_failure)
+    finally:
         await runtime.close()

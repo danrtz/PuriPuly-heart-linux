@@ -12,8 +12,8 @@ from puripuly_heart.ui.settings.contract import (
     SettingsGeneralSurfaceSlots,
     SettingsOverlaySurfaceRegions,
     SettingsOverlaySurfaceSlots,
-    SettingsPromptSurfaceRegions,
-    SettingsPromptSurfaceSlots,
+    SettingsPhotoSurfaceRegions,
+    SettingsPhotoSurfaceSlots,
 )
 
 SETTINGS_ROW_SPACING = FOUNDATION_DESIGN_TOKENS.spacing.page
@@ -32,7 +32,7 @@ def compose_settings_api_surface(
     translation_connection_controls = ft.Row(
         [
             slots.cloud_free_tier,
-            slots.soniox_speaker_diarization,
+            slots.speaker_diarization,
             slots.translation_connection,
         ],
         spacing=SETTINGS_ROW_SPACING,
@@ -58,7 +58,13 @@ def compose_settings_api_surface(
         slots.local_llm_connection,
         slots.custom_stt_connection,
         slots.managed_key,
+        *(
+            control
+            for control in (slots.custom_vocabulary, slots.peer_expected_language)
+            if control is not None
+        ),
         slots.api_keys,
+        *((slots.system_prompt,) if slots.system_prompt is not None else ()),
     ]
     if slots.chatgpt_account is not None:
         rows.insert(rows.index(slots.managed_key), slots.chatgpt_account)
@@ -136,11 +142,26 @@ def compose_settings_general_surface(
     )
 
 
-def compose_settings_prompt_surface(
-    slots: SettingsPromptSurfaceSlots,
-) -> SettingsPromptSurfaceRegions:
-    return SettingsPromptSurfaceRegions(
-        rows=(slots.custom_vocabulary, slots.peer_expected_language, slots.persona)
+def compose_settings_photo_surface(
+    slots: SettingsPhotoSurfaceSlots,
+    *,
+    placeholder_factory: Callable[[], ft.Control],
+) -> SettingsPhotoSurfaceRegions:
+    return SettingsPhotoSurfaceRegions(
+        rows=(
+            compose_settings_triple_row(slots.enabled, slots.model, slots.route),
+            compose_settings_triple_row(
+                slots.delete_translated,
+                placeholder_factory(),
+                placeholder_factory(),
+            ),
+            slots.remaining,
+            *(
+                control
+                for control in (slots.chatgpt_account, slots.openai_key, slots.gemini_key)
+                if control is not None
+            ),
+        )
     )
 
 
@@ -205,6 +226,6 @@ __all__ = [
     "compose_settings_api_surface",
     "compose_settings_general_surface",
     "compose_settings_overlay_surface",
-    "compose_settings_prompt_surface",
+    "compose_settings_photo_surface",
     "compose_settings_triple_row",
 ]

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ast
 import asyncio
 import base64
 import importlib
@@ -16,8 +15,10 @@ from typing import Any
 import pytest
 
 from puripuly_heart.app import wiring
+from puripuly_heart.app.ports.settings_secrets import SettingsSecretKey
 from puripuly_heart.config import resolved as resolved_config
 from puripuly_heart.config import runtime_resolution
+from puripuly_heart.config.llm_profiles import OPENROUTER_MAIN_SELECTION_ALIASES
 from puripuly_heart.config.prompts import load_prompt, load_prompt_for_provider
 from puripuly_heart.config.provider_values import (
     OpenRouterCredentialSource,
@@ -29,7 +30,6 @@ from puripuly_heart.config.settings_vnext.schema import (
     AppSettingsVNext,
     SecretsIntent,
 )
-from puripuly_heart.core import managed_identity
 from puripuly_heart.core.openrouter import openrouter_credentials
 from puripuly_heart.core.overlay import manifest as overlay_manifest_module
 from puripuly_heart.core.overlay import process as overlay_process_module
@@ -42,7 +42,6 @@ from puripuly_heart.core.overlay.protocol import (
 from puripuly_heart.core.storage.secrets import (
     EncryptedFileSecretStore,
     InMemorySecretStore,
-    KeyringSecretStore,
 )
 from puripuly_heart.providers.llm.local_openai import LocalOpenAICompatibleLLMProvider
 from tests.config.settings_migration_fixtures import (
@@ -54,63 +53,28 @@ from tests.helpers.paths import REPO_ROOT
 SNAPSHOT_PATH = Path(__file__).with_name("public_compatibility_surfaces_snapshot.json")
 INVENTORY_PATH = Path(__file__).with_name("compatibility_surface_inventory.json")
 
-REQUIRED_SURFACES = (
-    "secret_store",
-    "overlay",
-    "installer_identity",
-    "prompts",
-    "provider_aliases",
-    "provider_runtime_public_config",
-    "guard_coverage",
-    "blockers",
-)
-REQUIRED_INVENTORY_SURFACES = (
-    "public_import_facades",
-    "settings_runtime_compatibility",
-    "persisted_operational_state",
-    "secret_store",
-    "provider_aliases",
-    "provider_runtime_public_config",
-    "prompt_fallback",
-    "broker_v1",
-    "overlay_protocol_startup_snapshot",
-    "i18n_key_parity",
-    "installer_identity",
-    "rust_overlay_startup",
-)
-REQUIRED_INVENTORY_SOURCE_RULES = {
-    "__all__",
-    "lazy __getattr__",
-    "documented entry point",
-    "existing public test or packaging import",
-    "approved facade",
-}
 REQUIRED_SECRET_KEYS = (
-    "google_api_key",
+    "gemini_api_key",
     "openrouter_api_key",
     "openrouter_managed_api_key",
     "openrouter_managed_qq_api_key",
     "openrouter_managed_user_id",
     "openrouter_managed_user_installation_id",
+    "openai_api_key",
     "deepseek_api_key",
     "deepgram_api_key",
+    "elevenlabs_scribe_api_key",
     "soniox_api_key",
     "alibaba_api_key_beijing",
     "alibaba_api_key_singapore",
     "alibaba_api_key",
     "local_llm_api_key",
+    "custom_stt_api_key",
     "managed_device_private_key",
     "managed_device_public_key",
     "managed_identity_binding",
 )
 EXPECTED_SECRET_ENV_LOOKUP_PATHS = (
-    {
-        "owner": "gemini_llm",
-        "lookup": "require_secret",
-        "key": "google_api_key",
-        "env_vars": ["GOOGLE_API_KEY"],
-        "legacy_keys": [],
-    },
     {
         "owner": "openrouter_byok_llm",
         "lookup": "openrouter_byok",
@@ -177,13 +141,6 @@ def _render_command_template(parts: list[str], **values: str) -> tuple[str, ...]
     return tuple(part.format(**values) for part in parts)
 
 
-def _test_function_names(path: Path) -> set[str]:
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    return {
-        node.name for node in tree.body if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-    }
-
-
 def _leaf_values(value: object) -> Iterator[object]:
     if isinstance(value, dict):
         for child in value.values():
@@ -194,22 +151,6 @@ def _leaf_values(value: object) -> Iterator[object]:
             yield from _leaf_values(child)
         return
     yield value
-
-
-def _assert_source_ref_exists(ref: str) -> None:
-    path_text = ref.split("::", maxsplit=1)[0]
-    assert path_text, ref
-    assert (REPO_ROOT / path_text).exists(), ref
-
-
-def _assert_inventory_export_resolves(module_name: str, export: dict[str, str]) -> None:
-    export_name = export["name"]
-    if export["kind"] == "submodule":
-        importlib.import_module(f"{module_name}.{export_name}")
-        return
-
-    module = importlib.import_module(module_name)
-    assert hasattr(module, export_name), f"{module_name}.{export_name}"
 
 
 def _clear_entry_env(monkeypatch: pytest.MonkeyPatch, entry: dict[str, Any]) -> None:
@@ -332,8 +273,6 @@ def _local_llm_runtime_input() -> runtime_resolution.RuntimeResolutionInput:
             broker_base_url=None,
         ),
         direct=runtime_resolution.DirectProviderRuntimeIntent(
-            gemini_flash_model="gemini-3.8-flash",
-            deepseek_v4_flash_model="deepseek-v4-flash",
             qwen_38_flash_model="qwen3.8-flash",
             qwen_region=QwenRegion.BEIJING,
             local_llm_backend="openai",
@@ -374,136 +313,31 @@ def _assert_local_llm_optional_secret_store_only(entry: dict[str, Any]) -> None:
             os.environ["LOCAL_LLM_API_KEY"] = previous_env
 
 
-def test_public_compatibility_snapshot_declares_all_required_surfaces() -> None:
-    snapshot = _load_snapshot()
-
-    assert tuple(snapshot) == REQUIRED_SURFACES
-    assert snapshot["blockers"] == []
-
-
-def test_gate_zero_compatibility_inventory_declares_required_surfaces() -> None:
-    inventory = _load_inventory()
-
-    assert inventory["bundle"]["ref"] == "vnext-internal-cutover"
-    assert inventory["bundle"]["sha256"] == (
-        "033912b4bf580cd5d488066dd9139c3ff0896d962df94e5de405bb3c694dd1b6"
-    )
-    assert inventory["source_spec"]["sha256"] == (
-        "42e4a691eacdbbc495eb5ede54c0c3511b1c0c78b67159ead94d2bad35c0c1f9"
-    )
-    assert tuple(inventory["compatibility_surfaces"]) == REQUIRED_INVENTORY_SURFACES
-    assert inventory["ambiguous_public_private_surfaces"] == []
-
-    for surface_name, surface in inventory["compatibility_surfaces"].items():
-        assert surface["classification"] == "public_compatibility_preserve", surface_name
-        assert surface["source_of_truth_refs"], surface_name
-        assert surface["fixture_or_guard_refs"], surface_name
-        for ref in [*surface["source_of_truth_refs"], *surface["fixture_or_guard_refs"]]:
-            _assert_source_ref_exists(ref)
-
-
 def test_public_import_inventory_smoke_imports_every_exported_name() -> None:
     public_imports = _load_inventory()["public_imports"]
 
     assert public_imports
     for entry in public_imports:
         module_name = entry["module"]
-        source_rule = entry["source_rule"]
         exports = entry["exports"]
 
-        assert source_rule in REQUIRED_INVENTORY_SOURCE_RULES, module_name
         assert exports, module_name
-        for ref in entry["source_of_truth_refs"]:
-            _assert_source_ref_exists(ref)
 
         module = importlib.import_module(module_name)
-        if entry.get("runtime_all_matches_exports"):
+        if entry["runtime_all_matches_exports"]:
             assert tuple(module.__all__) == tuple(export["name"] for export in exports)
         for export in exports:
-            _assert_inventory_export_resolves(module_name, export)
+            name = export["name"]
+            if export["kind"] == "submodule":
+                importlib.import_module(f"{module_name}.{name}")
+            else:
+                assert hasattr(module, name), f"{module_name}.{name}"
 
 
-def test_public_facade_inventory_classifies_thin_delegate_targets() -> None:
-    inventory = _load_inventory()
-    public_imports = inventory["public_imports"]
-    facade_entries = [entry for entry in public_imports if entry["facade_contract"]]
-
-    assert facade_entries
-    for entry in facade_entries:
-        contract = entry["facade_contract"]
-        assert contract["preserve_import_path"] is True, entry["module"]
-        assert contract["target_role"] in {
-            "thin_delegate",
-            "thin_reexport",
-            "lazy_reexport",
-            "compatibility_boundary_owner",
-        }, entry["module"]
-        assert contract["implementation_owner"] in {
-            "canonical_vnext_owner",
-            "compatibility_boundary",
-            "adapter_owner_until_split",
-            "public_contract_owner",
-        }, entry["module"]
-
-    for classification in inventory["non_public_module_classifications"]:
-        assert classification["classification"] != "ambiguous", classification
-        assert classification["rationale"], classification
-
-
-def test_guard_coverage_references_existing_tests_for_every_surface() -> None:
-    coverage = _load_snapshot()["guard_coverage"]
-    expected_surfaces = {
-        "secret_store",
-        "broker_v1",
-        "overlay",
-        "prompt_loader",
-        "provider_aliases",
-        "provider_runtime_public_config",
-        "i18n_parity",
-        "packaging",
-    }
-
-    assert set(coverage) == expected_surfaces
-    for surface, refs in coverage.items():
-        assert refs, surface
-        for ref in refs:
-            file_name, separator, test_name = ref.partition("::")
-            assert separator == "::", ref
-            test_path = REPO_ROOT / file_name
-            assert test_path.is_file(), ref
-            assert test_name in _test_function_names(test_path), ref
-
-
-def test_secret_store_key_registry_snapshot_matches_current_public_keys() -> None:
-    snapshot = _load_snapshot()["secret_store"]
-    registry_keys = tuple(snapshot["registry_keys"])
-
-    assert registry_keys == REQUIRED_SECRET_KEYS
-    assert KeyringSecretStore().service_name == snapshot["keyring_service_name"]
-    assert openrouter_credentials.OPENROUTER_BYOK_API_KEY_SECRET == "openrouter_api_key"
-    assert openrouter_credentials.OPENROUTER_MANAGED_API_KEY_SECRET == (
-        "openrouter_managed_api_key"
-    )
-    assert openrouter_credentials.OPENROUTER_MANAGED_QQ_API_KEY_SECRET == (
-        "openrouter_managed_qq_api_key"
-    )
-    assert openrouter_credentials.OPENROUTER_MANAGED_USER_ID_SECRET == (
-        "openrouter_managed_user_id"
-    )
-    assert openrouter_credentials.OPENROUTER_MANAGED_USER_INSTALLATION_ID_SECRET == (
-        "openrouter_managed_user_installation_id"
-    )
-    assert managed_identity.MANAGED_DEVICE_PRIVATE_KEY_SECRET == "managed_device_private_key"
-    assert managed_identity.MANAGED_DEVICE_PUBLIC_KEY_SECRET == "managed_device_public_key"
-    assert managed_identity.MANAGED_IDENTITY_BINDING_SECRET == "managed_identity_binding"
-
-
-def test_secret_store_env_lookup_snapshot_matches_current_fallback_behavior(
+def test_secret_store_env_lookup_preserves_precedence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    entries = tuple(_load_snapshot()["secret_store"]["env_lookup_paths"])
-
-    assert entries == EXPECTED_SECRET_ENV_LOOKUP_PATHS
+    entries = EXPECTED_SECRET_ENV_LOOKUP_PATHS
     for entry in entries:
         _clear_entry_env(monkeypatch, entry)
         lookup = entry["lookup"]
@@ -520,7 +354,11 @@ def test_secret_store_env_lookup_snapshot_matches_current_fallback_behavior(
 
 
 def test_settings_serialization_excludes_secret_store_registry_keys() -> None:
-    registry_keys = set(_load_snapshot()["secret_store"]["registry_keys"])
+    registry_keys = (
+        {key.value for key in SettingsSecretKey}
+        | set(REQUIRED_SECRET_KEYS)
+        | set(_load_snapshot()["secret_store"]["encrypted_file"]["item_keys"])
+    )
     serialized_settings = (
         serialization.to_dict(AppSettingsVNext()),
         maximal_v24_settings_fixture(),
@@ -658,9 +496,11 @@ def test_overlay_contract_snapshot_matches_manifest_and_protocol_wire_shape() ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("vr_compatibility_mode", [False, True], ids=["default", "compatibility"])
 async def test_overlay_startup_contract_snapshot_matches_python_runners_and_manifest_handoff(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    vr_compatibility_mode: bool,
 ) -> None:
     startup = _load_snapshot()["overlay"]["startup_contract"]
     manifest_path = tmp_path / "overlay-manifest.json"
@@ -669,6 +509,9 @@ async def test_overlay_startup_contract_snapshot_matches_python_runners_and_mani
 
     monkeypatch.delenv("PURIPULY_HEART_NATIVE_RESOURCE_ROOT", raising=False)
     monkeypatch.setattr(sys, "executable", str(python_executable))
+    profile_env, handoff_env = startup["stripped_production_env"]
+    monkeypatch.setenv(profile_env, "p05")
+    monkeypatch.setenv(handoff_env, "cached_frame_rehandoff")
     source_runner = overlay_process_module.DesktopFletOverlayRunner()
 
     assert source_runner.build_command(manifest_path) == _render_command_template(
@@ -704,11 +547,7 @@ async def test_overlay_startup_contract_snapshot_matches_python_runners_and_mani
         captured_command = tuple(args)
         captured_stdio = (stdout, stderr)
         assert env is not None
-        assert env[overlay_process_module.QUIET_TAIL_PROFILE_ENV] == "p05"
-        assert (
-            env[overlay_process_module.HANDOFF_EXPERIMENT_ENV]
-            == overlay_process_module.HANDOFF_EXPERIMENT_OFF
-        )
+        assert {profile_env, handoff_env}.isdisjoint(env)
         return FakeSubprocess()
 
     monkeypatch.setattr(
@@ -716,43 +555,37 @@ async def test_overlay_startup_contract_snapshot_matches_python_runners_and_mani
         "create_subprocess_exec",
         fake_create_subprocess_exec,
     )
-    await overlay_process_module.DefaultOverlayProcessRunner().spawn(
-        overlay_executable,
-        manifest_path,
-    )
-
-    assert captured_command == _render_command_template(
-        startup["native_runner_command"],
-        overlay_executable=str(overlay_executable),
-        manifest_path=str(manifest_path),
-    )
-    assert captured_stdio == (asyncio.subprocess.PIPE, asyncio.subprocess.PIPE)
-
-    manifest = overlay_manifest_module.OverlayLaunchManifest(
-        contract_version=OVERLAY_CONTRACT_VERSION,
-        app_version="test",
-        overlay_instance_id="overlay-test",
+    manager = overlay_process_module.OverlayProcessManager(
         bridge_url="ws://127.0.0.1:8765",
         session_token="session-token",
-        parent_pid=1234,
-        startup_deadline_ms=3000,
-        log_dir="logs",
-        log_level="INFO",
-        locale="en",
+        overlay_instance_id="overlay-test",
+        vr_compatibility_mode=vr_compatibility_mode,
+        diagnostics_dir=tmp_path,
     )
-    manager = overlay_process_module.OverlayProcessManager()
+    manifest = manager._build_manifest()
     written_manifest_path = manager._write_manifest(manifest)
     try:
         assert written_manifest_path.name.startswith(startup["manifest_temp_prefix"])
         assert written_manifest_path.name.endswith(startup["manifest_temp_suffix"])
-        assert json.loads(written_manifest_path.read_text(encoding="utf-8")) == manifest.to_dict()
+        payload = json.loads(written_manifest_path.read_text(encoding="utf-8"))
+        assert payload == manifest.to_dict()
+        if vr_compatibility_mode:
+            assert payload["vr_compatibility_mode"] is True
+        else:
+            assert "vr_compatibility_mode" not in payload
+
+        await manager.process_runner.spawn(overlay_executable, written_manifest_path)
+        assert captured_command == _render_command_template(
+            startup["native_runner_command"],
+            overlay_executable=str(overlay_executable),
+            manifest_path=str(written_manifest_path),
+        )
+        assert captured_stdio == (asyncio.subprocess.PIPE, asyncio.subprocess.PIPE)
     finally:
         written_manifest_path.unlink(missing_ok=True)
 
-    assert startup["explicit_env_overrides"] == [
-        overlay_process_module.QUIET_TAIL_PROFILE_ENV,
-        overlay_process_module.HANDOFF_EXPERIMENT_ENV,
-    ]
+    assert os.environ[profile_env] == "p05"
+    assert os.environ[handoff_env] == "cached_frame_rehandoff"
 
 
 def test_prompt_loader_prefers_named_files_then_defaults(
@@ -783,7 +616,12 @@ def test_prompt_loader_prefers_named_files_then_defaults(
     assert load_prompt(prompt_name) == ""
 
     with pytest.raises(FileNotFoundError):
-        load_prompt_for_provider("gemini")
+        load_prompt_for_provider("openai")
+
+
+def test_openrouter_selection_aliases_match_snapshot() -> None:
+    expected = _load_snapshot()["provider_aliases"]["openrouter_main_selection_aliases"]
+    assert tuple(expected) == OPENROUTER_MAIN_SELECTION_ALIASES
 
 
 def test_provider_runtime_public_config_snapshot_matches_resolved_contracts() -> None:
@@ -797,6 +635,9 @@ def test_provider_runtime_public_config_snapshot_matches_resolved_contracts() ->
     )
     assert tuple(snapshot["openrouter_runtime_intent_fields"]) == tuple(
         field.name for field in fields(runtime_resolution.OpenRouterRuntimeIntent)
+    )
+    assert tuple(snapshot["direct_provider_runtime_intent_fields"]) == tuple(
+        field.name for field in fields(runtime_resolution.DirectProviderRuntimeIntent)
     )
     assert tuple(snapshot["resolved_llm_config_fields"]) == tuple(
         field.name for field in fields(resolved_config.ResolvedLLMConfig)

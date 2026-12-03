@@ -13,7 +13,7 @@ from puripuly_heart.app.services.agent_chat.owner import AgentChatOwner
 from tests.app.test_agent_chat import Records, Tokens, answer, tool
 from tests.app.test_agent_chat_routing import selected_decision
 
-FIXTURES = Path(__file__).resolve().parents[2] / "agent-relay/tests/app-requests"
+FIXTURES = Path(__file__).resolve().parents[2] / "services/agent-relay/tests/app-requests"
 _VALUES = frozenset(
     {"agent_protocol", "route", "effort", "allow_tools", "type", "role", "name", "status"}
 )
@@ -43,7 +43,11 @@ async def _app_requests() -> list[dict]:
                     "encrypted_content": "synthetic",
                     "summary": [],
                 },
-                tool(),
+                {
+                    **tool(),
+                    "name": "read_app",
+                    "arguments": json.dumps({"topic": "output"}),
+                },
             ],
         },
         answer(),
@@ -65,7 +69,6 @@ async def _app_requests() -> list[dict]:
         )
 
     transport = AgentRelayTransport("https://relay.example/v1/respond", Tokens())
-    await transport._client.aclose()
     transport._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
     owner = AgentChatOwner(Records(), transport, localize=str)
     await owner.start()

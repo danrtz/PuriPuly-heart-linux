@@ -454,6 +454,7 @@ class ResolvedOverlayConfig:
     calibration: Mapping[str, ResolvedOptionValue]
     desktop_overlay_options: Mapping[str, ResolvedOptionValue]
     japanese_furigana: bool = False
+    vr_compatibility_mode: bool = False
 
     def __post_init__(self) -> None:
         _ensure_known_value(self.target, OVERLAY_TARGETS, field_name="target")

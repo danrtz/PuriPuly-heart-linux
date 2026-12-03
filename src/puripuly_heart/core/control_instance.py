@@ -477,6 +477,10 @@ def _record(
     return InstanceRecord(port, token, instance_id)
 
 
+def _retirement_marker(path: Path, record: InstanceRecord) -> Path:
+    return path.with_suffix(f".{record.instance_id}.retired")
+
+
 class InstanceLease:
     def __init__(
         self, path: Path, settings_path: str, stream: BinaryIO, security: _WindowsSecurity
@@ -486,6 +490,7 @@ class InstanceLease:
         self._stream = stream
         self._security = security
         self._published: InstanceRecord | None = None
+        self._retired_path: Path | None = None
 
     def publish(self, *, port: int, token: str, instance_id: str) -> None:
         if self._stream is None:
@@ -520,10 +525,30 @@ class InstanceLease:
                 output.flush()
             _record(temporary, self._security, temporary=True)
             os.replace(temporary, self._path)
-            self._security.verify_path(self._path)
             self._published = record
+            self._security.verify_path(self._path)
         finally:
             temporary.unlink(missing_ok=True)
+
+    def unpublish(self) -> None:
+        try:
+            self._remove_published_record()
+        except OSError:
+            if self._published is not None and self._retired_path is None:
+                marker = _retirement_marker(self._path, self._published)
+                with marker.open("xb"):
+                    pass
+                self._retired_path = marker
+            raise
+
+    def _remove_published_record(self) -> None:
+        if (
+            self._published is not None
+            and _exists(self._path)
+            and _record(self._path, self._security) == self._published
+        ):
+            self._path.unlink()
+        self._published = None
 
     def close(self) -> None:
         stream = self._stream
@@ -531,13 +556,9 @@ class InstanceLease:
             return
         self._stream = None
         try:
-            if (
-                self._published is not None
-                and _exists(self._path)
-                and _record(self._path, self._security) == self._published
-            ):
-                self._path.unlink()
+            self._remove_published_record()
         finally:
+            self._published = None
             with _local_leases_lock:
                 _local_leases.discard(str(self._path))
             try:
@@ -545,6 +566,8 @@ class InstanceLease:
             finally:
                 stream.close()
                 self._security.close()
+                if self._retired_path is not None:
+                    self._retired_path.unlink(missing_ok=True)
 
     def __enter__(self) -> InstanceLease:
         return self
@@ -592,17 +615,30 @@ def discover(settings_path: Path) -> InstanceRecord | None:
         path, _canonical = _identity(settings_path, security)
         if not _exists(path):
             return None
-        record = _record(path, security)
+        _record(path, security)
         lock_path = path.with_suffix(".lock")
         if not _exists(lock_path):
             return None
         security.verify_path(lock_path)
+
+        def current_record() -> InstanceRecord | None:
+            try:
+                record = _record(path, security)
+            except FileNotFoundError, InstanceSecurityError:
+                if not _exists(path):
+                    return None
+                raise
+            if _exists(_retirement_marker(path, record)):
+                return None
+            return record
+
         with _local_leases_lock:
-            if str(path) in _local_leases:
-                return record
+            local_owner = str(path) in _local_leases
+        if local_owner:
+            return current_record()
         with lock_path.open("r+b") as stream:
             if not security.lock(stream):
-                return record
+                return current_record()
             security.unlock(stream)
             return None
     finally:

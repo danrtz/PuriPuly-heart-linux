@@ -1,6 +1,6 @@
 # PuriPuly Heart on Linux
 
-This fork ports [kapitalismho/PuriPuly-heart](https://github.com/kapitalismho/PuriPuly-heart) to native Linux while keeping its interface, translation providers, conversation routing and settings model. It started from upstream `005bb36a` (2.10.0) and now integrates upstream `eac4fb46` (2.8.2 development snapshot). The development branch is `linux-port`.
+This fork ports [kapitalismho/PuriPuly-heart](https://github.com/kapitalismho/PuriPuly-heart) to native Linux while keeping its interface, translation providers, conversation routing and settings model. This update tracks upstream `a750859f` (the 2.13.0 development branch). The development branch is `linux-port`.
 
 The original project and this derivative are licensed under **AGPL-3.0-or-later**. Original attribution, licenses and third-party notices remain in the repository. This is an independent fork, not an official upstream Linux release.
 
@@ -47,15 +47,15 @@ To rebuild native components separately:
 scripts/linux/build-native.sh
 ```
 
-GPU ASR uses `transcribe.cpp` revision `8facde6fcd8fb9caa585a5788ab450df6e8ec7db` with Vulkan. The script disables its automatic system BLAS dependency because the upstream Rust bindings do not link that optional library correctly on Linux. Vulkan acceleration remains enabled. Upstream dynamic-backend DLL packaging is enabled only on Windows; the Linux worker retains its statically linked inference backend.
+GPU ASR uses `transcribe.cpp` revision `af4ea6d44ebf23ab6b70b6d698b8bb50d2ec3982` with Vulkan. The script disables its automatic system BLAS dependency because the upstream Rust bindings do not link that optional library correctly on Linux. Vulkan acceleration remains enabled. Upstream dynamic-backend DLL packaging is enabled only on Windows; the Linux worker retains its statically linked inference backend.
 
-Local translation uses official llama.cpp **b11537**, matching the upstream runtime pin, Linux CPU and Vulkan archives. Download sizes and SHA-256 digests are pinned and checked before extraction. The preparation command can also run independently:
+Local translation uses official llama.cpp **b12774**, matching the upstream runtime pin, Linux CPU and Vulkan archives. Download sizes and SHA-256 digests are pinned and checked before extraction. The preparation command can also run independently:
 
 ```sh
 .venv/bin/python -m puripuly_heart.release_evidence.linux_managed_gemma_distribution
 ```
 
-Runtime files are staged under `build/asr_worker`, `build/overlay` and `build/llama.cpp/llama.cpp-b11537`. Neither Windows executables nor Wine are used by the Linux application.
+Runtime files are staged under `build/asr_worker`, `build/overlay` and `build/llama.cpp/llama.cpp-b12774`. Neither Windows executables nor Wine are used by the Linux application.
 
 ## First use
 
@@ -192,3 +192,16 @@ The 2.10.0 integration preserves private POSIX control records, observes exited 
 The user confirmed that the earlier Linux build displayed captions inside their real VR headset on November 8, 2026. Furigana's desktop controls and native rendering are checked with synthetic captions; the updated furigana layout still needs a user check in the headset.
 
 The upstream architecture map currently omits these Linux adapter details; this guide records their Linux behavior.
+
+
+## Upstream 2.13.0 development update
+
+This update integrates the 155 commits after `005bb36a` through `a750859f`. Changes include the revised conversation-history paging, title-bar theme controls, speech and translation recovery, and the updated local ASR and Gemma runtimes. Linux keeps PipeWire audio, desktop and OpenXR captions, Japanese furigana, and the optional systemd CPU priority control.
+
+The Linux source GUI uses Flet's standard scroll controls. The upstream Windows client retains its custom wheel acceleration. The new native VR photo translator requires the Windows OpenVR renderer. VR caption compatibility settings are retained, but the Windows Direct3D flush behavior has no Linux equivalent. The existing Linux OpenXR subtitle path uses Vulkan.
+
+Upstream settings migration 59 saves a backup of older custom translation prompts before restoring the updated defaults. Check the prompt backup if you want to retain a custom prompt. The update was tested with isolated settings and did not migrate the installed configuration.
+
+The user confirmed that VR mode worked in their installed Linux build. The updated binary was exercised separately with a simulated Monado headset, including startup, shutdown, an invalid runtime, bridge disconnect and runtime loss. This does not cover physical-headset presentation for 2.13.0.
+
+The final Linux validation passed 13,038 Python tests (150 skipped), 347 native overlay tests (5 ignored), 16 native ASR tests and 260 Agent Relay tests. The GUI launched with isolated settings, and the paged history displayed Japanese readings on generated captions. Local Qwen Vulkan probes passed on both channels, and the pinned llama.cpp CPU and Vulkan builds both completed local Gemma translation. No live capture, VRChat OSC, cloud inference, or physical headset testing was used for this update.

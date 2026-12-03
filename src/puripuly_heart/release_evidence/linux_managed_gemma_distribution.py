@@ -29,15 +29,15 @@ class LinuxRuntimeArchive:
 LINUX_ARCHIVES = (
     LinuxRuntimeArchive(
         "cpu",
-        "llama-b11537-bin-ubuntu-x64.tar.gz",
-        17_801_203,
-        "ee03a40fcf16d2ebf88c02f7eac6ae40fbaf332aec18c18651dcd441610a5451",
+        "llama-b12774-bin-ubuntu-x64.tar.gz",
+        23_454_685,
+        "ab5837cca2317cfb7ecb5f85b550934e7355cd9df74cdde6e106581457034dbb",
     ),
     LinuxRuntimeArchive(
         "vulkan",
-        "llama-b11537-bin-ubuntu-vulkan-x64.tar.gz",
-        31_763_213,
-        "81908d169e6a07e115d0fbad7f94acba0597140fad957507c8f9dd75e65f4721",
+        "llama-b12774-bin-ubuntu-vulkan-x64.tar.gz",
+        37_166_104,
+        "75b7044df1232bd5bc78ffc753f14a5a44d9f3b5c67228b6103705c57084d02d",
     ),
 )
 MANIFEST_FILENAME = "linux-runtime-manifest.json"

@@ -16,6 +16,7 @@ from puripuly_heart.core.audio.ownership import (
     AudioSegmentIdentity,
     AudioSegmentTerminalReceipt,
     CaptureStreamInput,
+    OwnedVadEvent,
 )
 from puripuly_heart.core.audio.source import AudioSourceOpenFailure
 from puripuly_heart.core.runtime.self_capture import SelfCaptureSessionOwner
@@ -32,6 +33,7 @@ from puripuly_heart.core.self_capture import (
     SelfCaptureSessionState,
 )
 from puripuly_heart.core.stt.backend import (
+    STTChannelAvailability,
     STTProviderInputTerminal,
     STTProviderTurnIdentity,
     STTProviderTurnRequest,
@@ -717,7 +719,9 @@ async def test_recoverable_terminal_retires_utterance_without_interrupting_next_
             "failed",
             failure_reason="soniox_receive_failed",
             failure_retryable=True,
-            recovery_pending=True,
+            channel_availability=(
+                STTChannelAvailability.RECOVERING if True else STTChannelAvailability.UNAVAILABLE
+            ),
             epoch_disposition="retire",
         )
     )
@@ -787,7 +791,11 @@ async def test_input_terminal_retires_audio_without_faulting_active_self_capture
                     outcome,
                     channel="self",
                     failure_reason="provider_input_failed" if outcome == "failed" else None,
-                    recovery_pending=outcome == "failed",
+                    channel_availability=(
+                        STTChannelAvailability.RECOVERING
+                        if outcome == "failed"
+                        else STTChannelAvailability.UNAVAILABLE
+                    ),
                 )
             )
             if outcome == "failed":
@@ -1054,7 +1062,9 @@ async def test_permanent_or_exhausted_terminal_faults_capture(failure_retryable:
             "failed",
             failure_reason="soniox_receive_failed" if failure_retryable else "soniox_auth_failed",
             failure_retryable=failure_retryable,
-            recovery_pending=False,
+            channel_availability=(
+                STTChannelAvailability.RECOVERING if False else STTChannelAvailability.UNAVAILABLE
+            ),
             epoch_disposition="retire",
         )
     )
@@ -1081,7 +1091,11 @@ async def test_late_old_generation_terminal_does_not_fault_reactivated_capture(
             ),
             "failed",
             failure_reason="soniox_receive_failed",
-            recovery_pending=recovery_pending,
+            channel_availability=(
+                STTChannelAvailability.RECOVERING
+                if recovery_pending
+                else STTChannelAvailability.UNAVAILABLE
+            ),
             epoch_disposition="retire",
         )
     )
@@ -1103,7 +1117,9 @@ async def test_explicit_toggle_off_wins_over_late_recoverable_terminal() -> None
             STTProviderTurnIdentity(AudioSegmentIdentity(generation, 1, uuid4(), 1), "old", "old"),
             "failed",
             failure_reason="soniox_receive_failed",
-            recovery_pending=True,
+            channel_availability=(
+                STTChannelAvailability.RECOVERING if True else STTChannelAvailability.UNAVAILABLE
+            ),
             epoch_disposition="retire",
         )
     )
@@ -1204,6 +1220,86 @@ async def test_self_recognition_admission_keeps_exactly_eight_unsent_and_expires
 
 
 @pytest.mark.asyncio
+async def test_waiting_self_speech_expires_only_after_it_ends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sink = BlockingRecognitionSink()
+    adapter = SelfCaptureVadSinkAdapter(runtime_provider=lambda: sink)
+    owner, _, _, _, capture_loop, _ = build_owner(sink=adapter)
+    loop = asyncio.get_running_loop()
+
+    def speech_start(segment_id: object, order: int) -> SpeechStart:
+        now = loop.time()
+        span = AudioCaptureSpan(
+            capture_epoch=1,
+            callback_sequence=order,
+            source_sample_rate_hz=16_000,
+            source_start_sample=order * 8,
+            source_end_sample=order * 8 + 8,
+            source_start_monotonic_s=now,
+            source_end_monotonic_s=now + 8 / 16_000,
+            normalized_sample_rate_hz=16_000,
+            normalized_start_sample=order * 8,
+            normalized_end_sample=order * 8 + 8,
+        )
+        return SpeechStart(
+            segment_id,
+            pre_roll=np.empty((0,), dtype=np.float32),
+            chunk=np.ones((8,), dtype=np.float32),
+            chunk_capture=(span,),
+        )
+
+    try:
+        await owner.apply_intent(config(), enabled=True)
+        await asyncio.wait_for(capture_loop.started.wait(), timeout=1.0)
+        guarded = capture_loop.calls[0]["sink"]
+        ttl = guarded.wholly_unsent_ttl_s
+
+        blocking_id = uuid4()
+        await guarded.handle_vad_event(speech_start(blocking_id, 1))
+        await guarded.handle_vad_event(SpeechEnd(blocking_id))
+        await asyncio.wait_for(sink.started.wait(), timeout=1.0)
+
+        now = loop.time()
+        observe_vad_event = guarded.ledger.observe_vad_event
+
+        def observe_with_seal_delay(event: object, *, now_monotonic_s: float) -> OwnedVadEvent:
+            nonlocal now
+            observed = observe_vad_event(event, now_monotonic_s=now_monotonic_s)
+            if isinstance(event, SpeechEnd):
+                now += ttl / 2
+            return observed
+
+        async def advance_through_due_timers(when: float) -> None:
+            nonlocal now
+            now = when
+            checkpoint = loop.create_future()
+            loop.call_at(when, checkpoint.set_result, None)
+            await checkpoint
+
+        with monkeypatch.context() as clock_patch:
+            clock_patch.setattr(loop, "time", lambda: now)
+            clock_patch.setattr(guarded.ledger, "observe_vad_event", observe_with_seal_delay)
+            waiting_id = uuid4()
+            await guarded.handle_vad_event(speech_start(waiting_id, 2))
+            sealed_at = now + ttl + 1
+            await advance_through_due_timers(sealed_at)
+            assert sink.rejections == [], "queued Self speech expired before SpeechEnd"
+
+            await guarded.handle_vad_event(SpeechEnd(waiting_id))
+            await advance_through_due_timers(sealed_at + ttl - 1)
+            assert sink.rejections == [], "queued Self speech expired before its sealed deadline"
+            await advance_through_due_timers(sealed_at + ttl + 1)
+            assert [
+                (owned.segment.identity.segment_id, reason, outcome)
+                for owned, reason, outcome in sink.rejections
+            ] == [(waiting_id, "recognition_admission_timeout", "expired")]
+    finally:
+        sink.release.set()
+        await owner.close()
+
+
+@pytest.mark.asyncio
 async def test_production_adapter_routes_buffer_failure_to_immediate_scoped_terminal() -> None:
     sink = BlockingRecognitionSink()
     adapter = SelfCaptureVadSinkAdapter(runtime_provider=lambda: sink)
@@ -1300,6 +1396,7 @@ async def test_production_self_adapter_routes_exact_pressure_terminals_and_prese
     capture, _, provider, sources, _, _ = build_owner(sink=adapter)
     await capture.apply_intent(config(), enabled=True)
     guarded = capture.guard_vad_sink()
+    engine.provider_activation = guarded.ledger.settings.provider_activation
     assert guarded.max_wholly_unsent_segments == 8
     assert guarded.wholly_unsent_ttl_s == 12.0
     guarded.wholly_unsent_ttl_s = 0.05
@@ -2245,4 +2342,28 @@ async def test_partial_source_open_failure_keeps_cleanup_owner_and_blocks_reacti
     await owner.apply_intent(config(), enabled=True)
     assert len(calls) == 2 and owner.snapshot.cleanup_debt == 0
     assert owner.snapshot.state is SelfCaptureSessionState.RUNNING
+    await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_capture_fault_tears_down_and_retains_primary_when_observers_fail():
+    owner, _admission, provider, sources, _loop, _sink = build_owner()
+    await owner.apply_intent(config(), enabled=True)
+
+    def fail_observer(*args):
+        raise OSError(5, "private observer detail")
+
+    owner._diagnostic_sink = fail_observer
+    owner._state_changed = fail_observer
+    owner.note_recognition_failure("session_failed")
+    await wait_until(lambda: owner.snapshot.state is SelfCaptureSessionState.FAULTED)
+    await wait_until(lambda: not owner._fault_tasks)
+    snapshot = owner.snapshot
+    assert snapshot.failure_diagnostics.code == "capture.self.session_failed"
+    assert snapshot.failure_diagnostics.causes
+    assert sources[0].close_calls == 1
+    assert provider.release_calls[-1] == ("abort", None)
+    assert snapshot.desired_active is False
+    assert snapshot.has_source is False
+    assert "private" not in repr(snapshot.failure_diagnostics)
     await owner.close()

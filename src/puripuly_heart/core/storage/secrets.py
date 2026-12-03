@@ -7,12 +7,17 @@ import os
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+
+from puripuly_heart.core.diagnostics import exception_diagnostics
+
+_GEMINI_API_KEY = "gemini_api_key"
+_GEMINI_LEGACY_KEYS = ("gemini_transcribe_api_key", "google_api_key")
 
 
 class SecretStore(Protocol):
@@ -68,6 +73,18 @@ class KeyringSecretStore:
                 raise
             raise
 
+    def _migrate_gemini_api_key(self) -> None:
+        values = {key: self.get(key) for key in (_GEMINI_API_KEY, *_GEMINI_LEGACY_KEYS)}
+        selected = values[_GEMINI_API_KEY] or values["gemini_transcribe_api_key"]
+        if selected:
+            if not values[_GEMINI_API_KEY]:
+                self.set(_GEMINI_API_KEY, selected)
+            if self.get(_GEMINI_API_KEY) != selected:
+                raise ValueError("secret migration canonical write not retained")
+        for key in _GEMINI_LEGACY_KEYS:
+            if values[key] is not None and self.get(key) == values[key]:
+                self.delete(key)
+
 
 def mask_secret(value: str, *, unmasked_prefix: int = 3) -> str:
     if not value:
@@ -103,11 +120,7 @@ class EncryptedFileSecretStore:
             token = self._read()["items"].get(key)
             if token is None:
                 return None
-            try:
-                plaintext = self._fernet.decrypt(token.encode("ascii"))
-            except InvalidToken as exc:
-                raise ValueError("invalid passphrase or corrupted secrets file") from exc
-            return plaintext.decode("utf-8")
+            return self._decrypt(token)
 
     def set(self, key: str, value: str) -> None:
         token = self._fernet.encrypt(value.encode("utf-8")).decode("ascii")
@@ -123,6 +136,32 @@ class EncryptedFileSecretStore:
                 del raw["items"][key]
                 _atomic_write_json(self.path, raw)
 
+    def _migrate_gemini_api_key(self) -> None:
+        with _secret_file_lock(self.path):
+            raw = self._read()
+            values = {}
+            for key in (_GEMINI_API_KEY, *_GEMINI_LEGACY_KEYS):
+                token = raw["items"].get(key)
+                values[key] = self._decrypt(token) if token is not None else None
+            selected = values[_GEMINI_API_KEY] or values["gemini_transcribe_api_key"]
+            if selected and not values[_GEMINI_API_KEY]:
+                raw["items"][_GEMINI_API_KEY] = self._fernet.encrypt(
+                    selected.encode("utf-8")
+                ).decode("ascii")
+                _atomic_write_json(self.path, raw)
+            obsolete = [key for key in _GEMINI_LEGACY_KEYS if key in raw["items"]]
+            if obsolete:
+                for key in obsolete:
+                    del raw["items"][key]
+                _atomic_write_json(self.path, raw)
+
+    def _decrypt(self, token: str) -> str:
+        try:
+            plaintext = self._fernet.decrypt(token.encode("ascii"))
+        except InvalidToken as exc:
+            raise ValueError("invalid passphrase or corrupted secrets file") from exc
+        return plaintext.decode("utf-8")
+
     def _read(self) -> dict[str, Any]:
         raw = json.loads(self.path.read_text(encoding="utf-8"))
         if raw["salt"] != self._salt_b64:
@@ -133,14 +172,10 @@ class EncryptedFileSecretStore:
 @contextmanager
 def _secret_file_lock(path: Path) -> Iterator[None]:
     with path.with_suffix(path.suffix + ".lock").open("a+b") as handle:
-        handle.seek(0, os.SEEK_END)
-        if handle.tell() == 0:
-            handle.write(b"\0")
-            handle.flush()
-        handle.seek(0)
         if os.name == "nt":
             import msvcrt
 
+            handle.seek(0)
             while True:
                 try:
                     msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
@@ -150,6 +185,10 @@ def _secret_file_lock(path: Path) -> Iterator[None]:
                         raise
                     time.sleep(0.05)
             try:
+                handle.seek(0, os.SEEK_END)
+                if handle.tell() == 0:
+                    handle.write(b"\0")
+                    handle.flush()
                 yield
             finally:
                 handle.seek(0)
@@ -172,11 +211,37 @@ def _derive_key(*, passphrase: str, salt: bytes) -> bytes:
 
 def _atomic_write_json(path: Path, data: object) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
+    failure: Exception | None = None
     try:
         with tmp.open("w", encoding="utf-8") as stream:
             json.dump(data, stream, ensure_ascii=False, indent=2)
             stream.flush()
             os.fsync(stream.fileno())
         tmp.replace(path)
+    except Exception as exc:
+        failure = exc
+        raise
     finally:
-        tmp.unlink(missing_ok=True)
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception as cleanup_exc:
+            cleanup = exception_diagnostics(
+                cleanup_exc,
+                component="secret_store",
+                operation="temporary_cleanup",
+                code="secret_cleanup_failed",
+                category="transaction",
+                fields={"secret_write_succeeded": failure is None, "cleanup_confirmed": False},
+            )
+            if failure is None:
+                cleanup_exc.diagnostics = cleanup
+                raise
+            primary = exception_diagnostics(
+                failure,
+                component="secret_store",
+                operation="set_secret",
+                code="secret_write_failed",
+                category="transaction",
+                fields={"secret_write_succeeded": False},
+            )
+            failure.diagnostics = replace(primary, causes=(*primary.causes, cleanup))

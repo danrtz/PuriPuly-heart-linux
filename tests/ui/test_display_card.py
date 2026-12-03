@@ -15,6 +15,7 @@ from puripuly_heart.ui.fonts import default_font_family
 from puripuly_heart.ui.presentation_adapter import FletUiPresentationAdapter
 from puripuly_heart.ui.views.dashboard import DashboardView
 from tests.helpers.flet_page import attach_dummy_page
+from tests.ui.test_motion import LoopPage, Mount
 
 
 def _visible_text(card: DisplayCard) -> str:
@@ -71,18 +72,19 @@ def test_only_the_source_text_uses_the_dimmed_colour(
     card = DisplayCard(on_submit=lambda _text: None)
     _mute_display_updates(monkeypatch, card)
 
-    assert display_card_module.DISPLAY_SOURCE_COLOR != display_card_module.DISPLAY_MESSAGE_COLOR
-
     card.set_display("source text", font_family="font-source")
     assert _visible_text(card) == "source text"
-    assert _visible_color(card) == display_card_module.DISPLAY_SOURCE_COLOR
+    source_color = _visible_color(card)
+    assert source_color == display_card_module.COLOR_DISPLAY_SOURCE
     assert card._display_text.weight == display_card_module.DISPLAY_SOURCE_WEIGHT
+    assert card._display_text.weight != display_card_module.ft.FontWeight.BOLD
     assert card._display_text.font_family == "font-source"
 
     card.set_display_translation("translated text", font_family="font-target")
     assert _visible_text(card) == "translated text"
-    assert _visible_color(card) == display_card_module.DISPLAY_MESSAGE_COLOR
-    assert card._display_text.weight == display_card_module.DISPLAY_MESSAGE_WEIGHT
+    assert _visible_color(card) == display_card_module.COLOR_NEUTRAL_DARK
+    assert _visible_color(card) != source_color
+    assert card._display_text.weight == display_card_module.ft.FontWeight.BOLD
     assert card._display_text.font_family == "font-target"
 
 
@@ -227,14 +229,6 @@ def test_display_text_is_selectable_and_wraps_within_the_line_budget(
     assert smallest_size < biggest_size
     assert card._display_text.max_lines > fewest_lines
     assert card._display_text.max_lines == display_card_module._lines_for_size(smallest_size)
-
-
-def test_only_the_source_colour_is_dimmed_relative_to_messages() -> None:
-    assert display_card_module.DISPLAY_SOURCE_COLOR == display_card_module.COLOR_DISPLAY_SOURCE
-    assert display_card_module.DISPLAY_MESSAGE_COLOR == display_card_module.COLOR_NEUTRAL_DARK
-    assert display_card_module.DISPLAY_SOURCE_COLOR != display_card_module.DISPLAY_MESSAGE_COLOR
-    assert display_card_module.DISPLAY_SOURCE_WEIGHT != display_card_module.DISPLAY_MESSAGE_WEIGHT
-    assert display_card_module.DISPLAY_MESSAGE_WEIGHT == display_card_module.ft.FontWeight.BOLD
 
 
 def test_translation_never_grows_the_text_beyond_its_source_size(
@@ -787,3 +781,61 @@ def test_launch_input_hint_reaches_the_dashboard_input(monkeypatch: pytest.Monke
     )
     adapter.set_dashboard_launch_input_hint(first_launch=False)
     assert field.hint_text == "문제가 생겼나요? Puri에게 맡겨보세요."
+
+
+def test_display_notice_and_status_edges_do_not_replay_on_locale_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dashboard = DashboardView()
+    card = dashboard.display_card
+    holder = card._display_content
+    page = LoopPage()
+    try:
+        mount = Mount(monkeypatch, holder, page)
+        card.set_status("connecting")
+        card.did_mount()
+        card.set_status("connecting")
+        assert holder.opacity == 1.0
+
+        card.set_status("connected")
+        assert holder.opacity == 0.0
+        assert holder.padding.top == 5
+        page.drain(0.05)
+        assert holder.opacity == 1.0
+        assert holder.padding.top == 0
+
+        card.set_status("connected")
+        assert holder.opacity == 1.0
+        dashboard.set_managed_auth_pending(True)
+        assert holder.opacity == 0.0
+        assert _visible_text(card) == i18n_module.t("dashboard.managed_auth_pending")
+        page.drain(0.25)
+        updates = mount.updates
+        dashboard.set_managed_auth_pending(True)
+        assert mount.updates == updates
+
+        previous_locale = i18n_module.get_locale()
+        try:
+            i18n_module.set_locale("ko" if previous_locale != "ko" else "en")
+            dashboard.apply_locale()
+            assert _visible_text(card) == i18n_module.t("dashboard.managed_auth_pending")
+            assert holder.opacity == 1.0
+            assert mount.updates == updates
+        finally:
+            i18n_module.set_locale(previous_locale)
+        dashboard.apply_locale()
+
+        dashboard.set_managed_auth_pending(False)
+        assert holder.opacity == 0.0
+        card.will_unmount()
+        dashboard.will_unmount()
+        updates = mount.updates
+        page.drain(0.05)
+        card.did_mount()
+        dashboard.set_managed_auth_pending(False)
+        assert _visible_text(card) == i18n_module.t("display.connected")
+        assert holder.opacity == 1.0
+        assert holder.padding.top == 0
+        assert mount.updates == updates
+    finally:
+        page.loop.close()

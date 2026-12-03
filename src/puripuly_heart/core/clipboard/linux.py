@@ -12,7 +12,7 @@ import threading
 from collections.abc import Callable
 
 from puripuly_heart.core.clipboard.watcher import ClipboardWatcherError
-from puripuly_heart.core.runtime_logging import emit_basic_log
+from puripuly_heart.core.diagnostics import emit_failure, exception_diagnostics
 
 logger = logging.getLogger(__name__)
 _MAX_BYTES = 65536
@@ -117,11 +117,15 @@ class LinuxClipboardWatcher:
                     continue
                 self._last_text = text
                 self._on_text(text)
-            except Exception:
-                emit_basic_log(
+            except Exception as exc:
+                emit_failure(
                     logger,
-                    "[Clipboard] Clipboard text could not be submitted.",
-                    level=logging.ERROR,
+                    exception_diagnostics(
+                        exc,
+                        component="clipboard",
+                        operation="submit",
+                        code="clipboard_submit_failed",
+                    ),
                 )
 
     def stop(self) -> None:

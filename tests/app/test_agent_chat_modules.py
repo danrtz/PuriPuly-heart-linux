@@ -23,6 +23,7 @@ from puripuly_heart.app.services.agent_chat.tools import (
 )
 from puripuly_heart.app.services.application_audio_devices import safe_audio_device_label
 from puripuly_heart.ui.agent_chat_model import tool_label
+from puripuly_heart.ui.i18n import t_for_locale
 from tests.app.test_agent_chat import Records, answer, context_of, setting
 from tests.app.test_agent_chat_lifecycle import call, notices_done, watch
 from tests.app.test_agent_chat_routing import selected_decision
@@ -111,6 +112,28 @@ async def test_topic_read_returns_core_and_requested_module_only():
     assert setting(view, "overlay.background_alpha")["value"] == 0.6
 
 
+@pytest.mark.asyncio
+async def test_recognition_context_shows_custom_realtime_profile_with_localized_choices(catalog):
+    records = Records()
+    records.values["settings.choices"] = catalog
+    stt = records.values["settings.current"]["settings"]["intent"]["stt"]
+    stt["provider"] = "custom_realtime"
+    stt["custom"]["realtime_profile"] = "official"
+
+    def localize(key):
+        return t_for_locale("en", key)
+
+    snapshot = await collect_agent_context(
+        records, activity=AgentActivity(), topic="recognition", localize=localize
+    )
+    view = model_context(snapshot, "recognition", localize)
+    field = "stt.custom.realtime_profile"
+    assert view["recognition"]["settings"][field] == "official"
+    entry = view["catalogs"]["recognition"]["API"][field]
+    assert entry["label"] == "Realtime protocol"
+    assert entry["options"] == {"legacy": "Legacy compatibility", "official": "Official OpenAI"}
+
+
 def test_model_receipt_reports_settings_by_tool_field():
     receipt = model_receipt(
         {
@@ -139,7 +162,7 @@ def test_empty_device_and_language_values_are_not_reported_as_redacted():
 
 
 def test_every_context_topic_has_its_own_status_subject():
-    labels = {topic: tool_label(("get_app_context", topic), done=True) for topic in TOPICS}
+    labels = {topic: tool_label(("read_app", topic), done=True) for topic in TOPICS}
     assert len(set(labels.values())) == len(TOPICS)
 
 
@@ -169,7 +192,7 @@ async def test_selected_context_separates_omission_from_failed_observations(mode
 async def test_additional_reads_join_same_task_but_do_not_leak_into_new_task():
     transport = RoutedResponses(
         selected_decision("translation"),
-        call("get_app_context", {"topic": "audio"}),
+        call("read_app", {"topic": "audio"}),
         answer("Audio inspected."),
         answer("Language inspected."),
         answer("General settings inspected."),
@@ -260,13 +283,14 @@ async def test_queued_approval_notice_preserves_proposal_modules_across_a_detour
     transport = RoutedResponses(
         selected_decision("recognition"),
         call(
-            "change_settings",
+            "manage_proposal",
             {
+                "action": "settings",
                 "changes": {
                     "stt.provider": "deepgram",
                     "languages": {"source": "ja"},
                     "overlay.background_alpha": 0.3,
-                }
+                },
             },
         ),
         answer("Review the settings."),

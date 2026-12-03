@@ -195,19 +195,27 @@ async def test_owner_cleans_only_known_stale_install_residue_before_inspection(
     manifest = load_local_stt_asset_manifest(FUN_ASR_NANO_MODEL_ID)
     stale_staging = tmp_path / f"{manifest.install_dirname}.staging-abcd"
     stale_backup = tmp_path / f"{manifest.install_dirname}.backup"
+    stale_deleting = tmp_path / f"{manifest.install_dirname}.deleting-abcd"
     restored_install = tmp_path / manifest.install_dirname
     unrelated = tmp_path / f"{manifest.install_dirname}.evidence"
+    unrelated_deleting = tmp_path / "unknown-model.deleting-abcd"
     stale_staging.mkdir()
     stale_backup.mkdir()
+    stale_deleting.mkdir()
+    (stale_deleting / "weights.bin").write_bytes(b"stale")
     unrelated.mkdir()
+    unrelated_deleting.mkdir()
+    (unrelated_deleting / "weights.bin").write_bytes(b"preserve")
     owner = _owner(MutableProvisioningBackend(_all_states()), model_root=tmp_path)
 
     await owner.inspect_cpu()
 
     assert not stale_staging.exists()
     assert not stale_backup.exists()
+    assert not stale_deleting.exists()
     assert restored_install.exists()
     assert unrelated.exists()
+    assert (unrelated_deleting / "weights.bin").read_bytes() == b"preserve"
     assert owner.diagnostics[0].event == "cleanup"
     assert owner.diagnostics[0].outcome == "ready"
 
@@ -478,12 +486,20 @@ async def test_install_failure_retains_admission_identity_and_safe_native_cause(
             assert result.failed_model_ids == ()
             assert records == []
             assert events == []
+            assert result.failure_diagnostics is None
         else:
             assert result.cancelled is False
             assert result.failed_model_ids == (FUN_ASR_NANO_MODEL_ID,)
             assert result.snapshot.state_for(FUN_ASR_NANO_MODEL_ID).status == "download_failed"
+            diagnostics = result.failure_diagnostics
+            assert (
+                diagnostics is result.snapshot.state_for(FUN_ASR_NANO_MODEL_ID).failure_diagnostics
+            )
+            assert diagnostics.operation_id == operation
+            assert diagnostics.request_id == request
             assert len(records) == 1
             record = records[0]
+            assert record["diagnostic_id"] == diagnostics.diagnostic_id
             assert record["component"] == "local_asr_provisioning"
             assert record["operation"] == "models.install"
             assert record["stage"] == "installation"
@@ -885,6 +901,11 @@ async def test_composed_installer_failure_reconciles_results_safe_diagnostics_an
             assert secondary["fields"]["exception_class"] == "PermissionError"
             assert secondary["fields"]["errno"] == errno.EACCES
             assert secondary["fields"]["model_id"] == manifest.model_id
+            assert result.failure_diagnostics is not None
+            retained = result.failure_diagnostics
+            cleanup = retained if mode == "cancel" else retained.causes[-1]
+            assert cleanup.fields["exception_class"] == "PermissionError"
+            assert cleanup.fields["errno"] == errno.EACCES
             assert secondary["request_id"] == request_id
             assert secondary["disposition"] == "failed"
             assert (

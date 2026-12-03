@@ -7,6 +7,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from pathlib import Path
+from time import monotonic
 
 import pytest
 
@@ -160,32 +161,41 @@ def test_concurrent_process_creation_and_mutation_survive_fresh_process_reload(
         initial = EncryptedFileSecretStore(path, passphrase="synthetic")
         initial.set("unrelated", "keep")
     environment = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
-    children = [
-        subprocess.Popen(
-            [sys.executable, "-c", _PROCESS_WRITER, str(path), prefix],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=environment,
-        )
-        for prefix in ("discord", "qq", "chatgpt")
-    ]
+    children: dict[str, subprocess.Popen[str]] = {}
+    readers = ThreadPoolExecutor(max_workers=1, thread_name_prefix="secret-store-readiness")
+    failure: BaseException | None = None
     try:
-        for child in children:
-            assert child.stdout.readline().strip() == "ready"
-        for child in children:
-            child.stdin.write("open\n")
-            child.stdin.flush()
-        for child in children:
-            assert child.stdout.readline().strip() == "opened"
-        for child in children:
-            child.stdin.write("write\n")
-            child.stdin.flush()
+        for prefix in ("discord", "qq", "chatgpt"):
+            children[prefix] = subprocess.Popen(
+                [sys.executable, "-c", _PROCESS_WRITER, str(path), prefix],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=environment,
+            )
+        for phase, command in (("ready", "open\n"), ("opened", "write\n")):
+            deadline = monotonic() + 30
+            for prefix, child in children.items():
+                reading = readers.submit(child.stdout.readline)
+                try:
+                    line = reading.result(timeout=max(0, deadline - monotonic()))
+                except TimeoutError as error:
+                    raise AssertionError(
+                        f"{prefix} child (pid {child.pid}) timed out waiting for {phase!r} "
+                        "within 30s"
+                    ) from error
+                assert line.strip() == phase, (
+                    f"{prefix} child (pid {child.pid}) expected {phase!r}, "
+                    f"received {line!r}; returncode={child.poll()}"
+                )
+            for child in children.values():
+                child.stdin.write(command)
+                child.stdin.flush()
         salts = []
-        for child in children:
+        for prefix, child in children.items():
             stdout, stderr = child.communicate(timeout=30)
-            assert child.returncode == 0, stderr
+            assert child.returncode == 0, f"{prefix} child (pid {child.pid}): {stderr}"
             salts.append(json.loads(stdout)["salt"])
         assert len(set(salts)) == 1
         expected = {
@@ -219,16 +229,50 @@ print(json.dumps({key: store.get(key) for key in keys}))
             "qq-obsolete": None,
             "chatgpt-obsolete": None,
         }
+    except BaseException as error:
+        failure = error
+        raise
     finally:
-        for child in children:
-            if child.poll() is None:
-                child.kill()
-                child.communicate(timeout=10)
-            for stream in (child.stdin, child.stdout, child.stderr):
-                stream.close()
+        cleanup_errors = []
+        for prefix, child in children.items():
+            try:
+                if child.poll() is None:
+                    child.kill()
+            except Exception as error:
+                cleanup_errors.append(f"{prefix} kill: {error!r}")
+        try:
+            readers.shutdown(wait=True)
+        except Exception as error:
+            cleanup_errors.append(f"readers shutdown: {error!r}")
+        for prefix, child in children.items():
+            try:
+                stdout, stderr = child.communicate(timeout=10)
+                if failure is not None:
+                    failure.add_note(
+                        f"{prefix} child (pid {child.pid}, returncode={child.returncode}): "
+                        f"stdout={stdout!r}; stderr={stderr!r}"
+                    )
+            except Exception as error:
+                cleanup_errors.append(f"{prefix} drain: {error!r}")
+            finally:
+                try:
+                    child.wait(timeout=10)
+                except Exception as error:
+                    cleanup_errors.append(f"{prefix} reap: {error!r}")
+                for stream in (child.stdin, child.stdout, child.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception as error:
+                            cleanup_errors.append(f"{prefix} close: {error!r}")
+        if cleanup_errors:
+            message = "Child cleanup failed:\n" + "\n".join(cleanup_errors)
+            if failure is None:
+                raise AssertionError(message)
+            failure.add_note(message)
 
 
-@pytest.mark.parametrize("operation", ["get", "set", "delete"])
+@pytest.mark.parametrize("operation", ["get", "set", "delete", "migrate"])
 def test_retained_store_rejects_changed_salt_without_touching_replacement(
     tmp_path: Path, operation: str
 ) -> None:
@@ -242,6 +286,8 @@ def test_retained_store_rejects_changed_salt_without_touching_replacement(
     with pytest.raises(ValueError, match="salt changed"):
         if operation == "set":
             retained.set("managed", "old-instance")
+        elif operation == "migrate":
+            retained._migrate_gemini_api_key()
         else:
             getattr(retained, operation)("managed")
     assert path.read_bytes() == before
@@ -297,3 +343,89 @@ def test_failed_atomic_replace_preserves_contents_and_allows_retry(
     store.set("managed", "new")
     assert store.get("managed") == "new"
     assert store.get("unrelated") == "keep"
+
+
+@pytest.mark.parametrize("concurrent_key", ["unrelated", "gemini_api_key"])
+def test_gemini_migration_serializes_persistence_cleanup_and_other_instances(
+    tmp_path: Path, monkeypatch, concurrent_key: str
+) -> None:
+    path = tmp_path / "secrets.json"
+    migrating = EncryptedFileSecretStore(path, passphrase="synthetic")
+    migrating.set("gemini_transcribe_api_key", "synthetic-stt")
+    migrating.set("google_api_key", "synthetic-retired")
+    migrating.set("unrelated", "synthetic-unrelated")
+    retained = EncryptedFileSecretStore(path, passphrase="synthetic")
+    writing = threading.Event()
+    release = threading.Event()
+    attempted = threading.Event()
+    original = secrets._atomic_write_json
+
+    def gated_write(target: Path, data: object) -> None:
+        if threading.current_thread().name.startswith("migration"):
+            if "gemini_transcribe_api_key" in data["items"]:
+                writing.set()
+                assert release.wait(10)
+        original(target, data)
+
+    def concurrent_write() -> None:
+        attempted.set()
+        retained.set(concurrent_key, "synthetic-concurrent")
+
+    monkeypatch.setattr(secrets, "_atomic_write_json", gated_write)
+    with (
+        ThreadPoolExecutor(max_workers=1, thread_name_prefix="migration") as migrating_pool,
+        ThreadPoolExecutor(max_workers=1) as writing_pool,
+    ):
+        migration = migrating_pool.submit(migrating._migrate_gemini_api_key)
+        try:
+            assert writing.wait(10)
+            other_write = writing_pool.submit(concurrent_write)
+            assert attempted.wait(10)
+            with pytest.raises(TimeoutError):
+                other_write.result(timeout=0.1)
+        finally:
+            release.set()
+        migration.result(timeout=10)
+        other_write.result(timeout=10)
+
+    fresh = EncryptedFileSecretStore(path, passphrase="synthetic")
+    expected = {
+        "gemini_api_key": "synthetic-stt",
+        "unrelated": "synthetic-unrelated",
+        concurrent_key: "synthetic-concurrent",
+    }
+    for store in (migrating, retained, fresh):
+        assert {key: store.get(key) for key in expected} == expected
+        assert store.get("gemini_transcribe_api_key") is None
+        assert store.get("google_api_key") is None
+
+
+def test_failed_write_retains_cleanup_cause_without_replacing_primary(tmp_path, monkeypatch):
+    path = tmp_path / "secrets.json"
+    store = EncryptedFileSecretStore(path, passphrase="synthetic")
+    store.set("unrelated", "keep")
+    before = path.read_bytes()
+    original_unlink = Path.unlink
+    write_failure = PermissionError(13, "synthetic-private-path")
+
+    def deny_replace(_source, _target):
+        raise write_failure
+
+    def deny_cleanup(candidate, *args, **kwargs):
+        if candidate.suffix == ".tmp":
+            raise OSError(5, "synthetic-private-cleanup-path")
+        return original_unlink(candidate, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(Path, "replace", deny_replace)
+        scoped.setattr(Path, "unlink", deny_cleanup)
+        with pytest.raises(PermissionError) as raised:
+            store.set("managed", "synthetic-private-key")
+
+    assert raised.value is write_failure
+    assert raised.value.diagnostics.fields["errno"] == 13
+    assert raised.value.diagnostics.causes[-1].fields["errno"] == 5
+    assert raised.value.diagnostics.causes[-1].code == "secret_cleanup_failed"
+    assert path.read_bytes() == before
+    assert "synthetic-private" not in repr(raised.value.diagnostics)
+    path.with_suffix(".json.tmp").unlink(missing_ok=True)

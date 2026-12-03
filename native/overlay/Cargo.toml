@@ -1,6 +1,6 @@
 [package]
 name = "puripuly-heart-overlay"
-version = "2.10.0"
+version = "2.13.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 build = "build.rs"
@@ -14,13 +14,17 @@ name = "PuriPulyHeartOverlay"
 path = "src/main.rs"
 
 [dependencies]
+crossbeam-channel = "0.5.15"
 futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-28"] }
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-tungstenite = "0.28"
+unicode-normalization = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 anyhow = "1"
@@ -46,6 +50,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_System_IO",
     "Win32_System_ProcessStatus",
+    "Win32_Storage_FileSystem",
     "Win32_System_Threading",
 ] }
 

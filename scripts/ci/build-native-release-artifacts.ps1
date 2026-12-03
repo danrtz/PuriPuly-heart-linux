@@ -10,7 +10,7 @@ param(
     [string]$PythonEmbedArchive,
 
     [Parameter()]
-    [string]$InnoSetupVersion = "7.1.0",
+    [string]$InnoSetupVersion = "7.1.1",
 
     [Parameter()]
     [string]$InnoSetupCompiler = "",
@@ -301,7 +301,7 @@ function Invoke-InstallerLifecycle {
             "/DMyAppGroupName=PuriPuly-native-smoke-$runId",
             "/DMyAppDirName=$defaultDirectoryName",
             "/DInstallerSmokeAppDataRoot=$($data.Replace('\', '/'))",
-            "/DSkipLocalSttProvisioning=1", "/DMyPackagedAppDir=$OutputDir",
+            "/DSkipLocalSttProvisioning=1", "/DSkipPhotoModelProvisioning=1", "/DMyPackagedAppDir=$OutputDir",
             "/DNativeCleanupInclude=$cleanupInclude", "/DLocalASRModelsInclude=$asrModelsInclude", "/O$state", (Join-Path $repoRoot "installer.iss")
         )
         $negativeCases = @(
@@ -467,6 +467,10 @@ try {
             "-OutputDir", $OutputDir
         )
     }
+    $packagingPruning = Join-Path $evidenceRoot "native-packaging-pruning.json"
+    if (-not (Test-Path -LiteralPath $packagingPruning -PathType Leaf)) {
+        throw "Native release cleanup requires matching packaging evidence: $packagingPruning. With -SkipNativeBuild, retain the candidate build's evidence under -BuildRoot."
+    }
     $nativeModule = "puripuly_heart.release_evidence.native_distribution"
     Invoke-Checked -FilePath $ToolPython -ArgumentList @(
         "-m", $nativeModule, "validate-target",
@@ -488,6 +492,8 @@ try {
         "-m", "puripuly_heart.release_evidence.native_installer_cleanup",
         "--legacy-manifest", (Join-Path $repoRoot "native\windows_host\legacy-pyinstaller-v2.7.0.json"),
         "--native-manifest", (Join-Path $OutputDir "native-artifact-manifest.json"),
+        "--packaging-pruning", $packagingPruning,
+        "--retired-python-ownership", (Join-Path $repoRoot "native\windows_host\retired-native-python.json"),
         "--output", $cleanupInclude
     )
     Invoke-Checked -FilePath $ToolPython -ArgumentList @(

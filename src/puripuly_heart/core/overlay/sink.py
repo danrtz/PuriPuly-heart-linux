@@ -20,7 +20,7 @@ _ADAPTER_SEQUENCE_NAMESPACES = itertools.count(1)
 @dataclass(frozen=True, slots=True)
 class OverlayApplicationReceipt:
     stage: Literal["application_accepted"]
-    outcome: Literal["applied", "not_applied", "stale", "cancelled_local"]
+    outcome: Literal["applied", "registered", "not_applied", "stale", "cancelled_local"]
     publication_id: str
     scene_revision: int | None
     cause: str | None = None
@@ -150,6 +150,28 @@ class SelfActiveClear(OverlayEvent):
             raise ValueError("SelfActiveClear requires channel='self'")
 
 
+@dataclass(slots=True, eq=False)
+class PeerCaptionLineage:
+    scene: object
+    admitted_members: set[UUID] = field(default_factory=set)
+
+
+@dataclass(frozen=True, slots=True)
+class PeerCaptionRevision:
+    lineage: PeerCaptionLineage
+    required_members: tuple[UUID, ...] = ()
+    attribution_only: bool = False
+    is_current: Callable[[], bool] | None = field(default=None, compare=False, repr=False)
+
+
+@dataclass(slots=True, eq=False)
+class PeerPreviewLifetime:
+    deadline_at: float | None = None
+
+    def is_frozen_at(self, now: float | None) -> bool:
+        return self.deadline_at is not None and now is not None and now >= self.deadline_at
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class TranslationStreamUpdate(OverlayEvent):
     text: str
@@ -160,6 +182,11 @@ class TranslationStreamUpdate(OverlayEvent):
     source_text: str = ""
     peer_caption_revision: int = 0
     peer_superseded_unit_ids: tuple[UUID, ...] = ()
+    peer_lineage_revision: PeerCaptionRevision | None = field(default=None, compare=False)
+    peer_preview_is_current: Callable[[], bool] | None = field(
+        default=None, compare=False, repr=False
+    )
+    peer_preview_lifetime: PeerPreviewLifetime | None = field(default=None, compare=False)
 
     EVENT_TYPE: ClassVar[str] = "translation_stream_update"
 
@@ -203,13 +230,42 @@ class OverlaySink(Protocol):
 
 @runtime_checkable
 class PeerCaptionAdmissionPort(Protocol):
-    async def emit_peer_when_admissible(
+    async def register_peer_caption(
         self,
         event: OverlayEventUnion,
         *,
+        publication_generation: int,
+        is_current: Callable[[], bool] | None = None,
         on_wait: PeerPacingWaitObserver | None = None,
         admission_started_at: float | None = None,
     ) -> OverlayApplicationReceipt: ...
+
+    def retire_peer_generation(self, publication_generation: int) -> None: ...
+
+    def refresh_peer_caption_currentness(self) -> None: ...
+
+
+@runtime_checkable
+class PeerCaptionLineagePort(Protocol):
+    def open_peer_caption_lineage(self) -> PeerCaptionLineage: ...
+
+    def peer_caption_lineage_is_live(self, lineage: PeerCaptionLineage) -> bool: ...
+
+    def peer_caption_lineage_members_are_live(
+        self, lineage: PeerCaptionLineage, members: tuple[UUID, ...]
+    ) -> bool: ...
+
+
+@runtime_checkable
+class PeerCaptionPresentationPort(Protocol):
+    def peer_caption_translation_is_shown(
+        self,
+        utterance_id: UUID,
+        publication_generation: int,
+        revision: int,
+        target_language: str,
+        text: str,
+    ) -> bool: ...
 
 
 @runtime_checkable

@@ -747,62 +747,15 @@ def test_luna_materialization_does_not_persist_managed_connection() -> None:
     assert actual.openrouter_selection_alias is None
 
 
-@pytest.mark.parametrize("connection", ["managed", "managed_china"])
-def test_deepseek_v4_managed_materialization_migrates_to_41(connection: str) -> None:
-    canonical = AppSettingsVNext()
-    translation = replace(
-        canonical.intent.translation,
-        model="deepseek_v4_flash",
-        connection=connection,
-        connection_history={"deepseek_v4_flash": connection},
-        openrouter_model="google/gemma-4-31b-it",
-        openrouter_provider_routing="gemma4_31b_latency",
-    )
-
-    result = materialize_canonical_translation_settings(
-        replace(canonical, intent=replace(canonical.intent, translation=translation))
-    ).intent.translation
-
-    assert result.model == "deepseek_v4_flash_41"
-    assert result.connection == connection
-    assert result.connection_history["deepseek_v4_flash_41"] == connection
-    assert "deepseek_v4_flash" not in result.connection_history
-    assert result.openrouter_model == "deepseek/deepseek-v4.1-flash-1017"
-    assert result.openrouter_provider_routing == "deepseek_v4_flash_41_strict"
-    assert result.openrouter_selection_alias == "deepseek_v4_flash_41_managed"
-    assert result.openrouter_selected_source == "managed"
-
-
-def test_deepseek_40_openrouter_materialization_restores_shipped_identity() -> None:
-    canonical = AppSettingsVNext()
-    translation = replace(
-        canonical.intent.translation,
-        model="deepseek_v4_flash",
-        connection="openrouter",
-        openrouter_model="google/gemma-4-31b-it",
-        openrouter_provider_routing="gemma4_31b_latency",
-    )
-
-    result = materialize_canonical_translation_settings(
-        replace(canonical, intent=replace(canonical.intent, translation=translation))
-    ).intent.translation
-
-    assert result.model == "deepseek_v4_flash"
-    assert result.connection == "openrouter"
-    assert result.openrouter_model == "deepseek/deepseek-v4-flash-0731"
-    assert result.openrouter_provider_routing == "deepseek_v4_flash_latency"
-    assert result.openrouter_selection_alias == "deepseek_v4_flash_byok"
-
-
 @pytest.mark.parametrize("connection", ["managed", "managed_china", "openrouter"])
-def test_deepseek_41_materialization_persists_distinct_identity(connection: str) -> None:
+def test_deepseek_41_materialization_persists_routing_and_connection(connection: str) -> None:
     canonical = AppSettingsVNext()
     translation = replace(
         canonical.intent.translation,
         model="deepseek_v4_flash_41",
         connection=connection,
         openrouter_model="deepseek/deepseek-v4.1-flash",
-        openrouter_provider_routing="deepseek_v4_flash_latency",
+        openrouter_provider_routing="default",
     )
 
     result = materialize_canonical_translation_settings(
@@ -824,11 +777,11 @@ def test_deepseek_41_materialization_persists_distinct_identity(connection: str)
     )
 
 
-def test_old_official_deepseek_primary_materializes_as_41_direct() -> None:
+def test_official_deepseek_41_primary_materializes_as_direct() -> None:
     canonical = AppSettingsVNext()
     translation = replace(
         canonical.intent.translation,
-        model="deepseek_v4_flash",
+        model="deepseek_v4_flash_41",
         connection="official_byok",
     )
 
@@ -1035,3 +988,91 @@ def test_reentrant_start_notification_cannot_reopen_retirement_authority(
     assert (root / "qwen3-asr-0.6b-int8-sherpa").is_dir()
     compose_settings_owner(path).start()
     assert not (root / "qwen3-asr-0.6b-int8-sherpa").exists()
+
+
+def test_failed_backup_write_retains_cleanup_failure(tmp_path, monkeypatch):
+    from puripuly_heart.config.settings_vnext import compat
+
+    class FailedWrite:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def write(self, _data):
+            raise PermissionError(13, "synthetic-private-path")
+
+    def fail_cleanup(*_args, **_kwargs):
+        raise OSError(5, "synthetic-private-cleanup")
+
+    monkeypatch.setattr(Path, "open", lambda *_args, **_kwargs: FailedWrite())
+    monkeypatch.setattr(Path, "unlink", fail_cleanup)
+    with pytest.raises(Exception) as raised:
+        compat.create_pre_migration_backup(
+            tmp_path / "settings.json", b"synthetic-private-settings", previous_schema_version="0"
+        )
+    error = compat.safe_persistence_error(
+        compat.SettingsPersistenceStatus.BACKUP_FAILED, raised.value
+    )
+    assert error.diagnostics.fields["errno"] == 13
+    assert error.secondary_diagnostics[0].fields["errno"] == 5
+    assert error.secondary_diagnostics[0].cause_id == error.diagnostics.diagnostic_id
+    assert "synthetic-private" not in str(error)
+
+
+def test_load_failure_survives_unavailable_logging_sink(tmp_path, monkeypatch):
+    from puripuly_heart.config.settings_vnext import compat
+
+    def fail_read(_path):
+        raise PermissionError(13, "synthetic-private-path")
+
+    def fail_sink(*_args, **_kwargs):
+        raise RuntimeError("synthetic sink failure")
+
+    monkeypatch.setattr(Path, "read_bytes", fail_read)
+    monkeypatch.setattr(compat.logger, "log", fail_sink)
+    result = compat.load_vnext_settings(tmp_path / "settings.json")
+
+    assert result.status == compat.SettingsPersistenceStatus.PARSE_FAILED
+    assert result.error.diagnostics.fields["exception_class"] == "PermissionError"
+    assert result.error.diagnostics.fields["errno"] == 13
+    assert "synthetic" not in str(result.error)
+
+
+@pytest.mark.parametrize(
+    ("model", "connection"),
+    [("gemma4_26b_31b", "openrouter_korea"), ("gpt_6_luna", "official_byok")],
+)
+def test_canonical_persistence_round_trips_openrouter_korea_selection(
+    tmp_path: Path, model: str, connection: str
+) -> None:
+    base = AppSettingsVNext()
+    candidate = replace(
+        base,
+        intent=replace(
+            base.intent,
+            translation=replace(
+                base.intent.translation,
+                model=model,
+                connection=connection,
+                connection_history={"gemma4_26b_31b": "openrouter_korea", model: connection},
+            ),
+        ),
+    )
+
+    persistence = SettingsVNextCanonicalPersistenceAdapter()
+    path = tmp_path / "settings.json"
+    persistence.persist(path, materialize_canonical_translation_settings(candidate))
+
+    reloaded = persistence.load_active(path, startup=True)
+    assert not reloaded.migrated
+    translation = reloaded.canonical_settings.intent.translation
+    assert translation.model == model
+    assert translation.connection == connection
+    assert translation.connection_history == candidate.intent.translation.connection_history
+    if model == "gemma4_26b_31b":
+        assert translation.openrouter_model == "google/gemma-4-31b-it"
+        assert translation.openrouter_provider_routing == "gemma4_31b_korea"
+        assert translation.openrouter_selected_source == "byok"
+        assert translation.openrouter_selection_alias == "gemma4_26b_31b_byok"

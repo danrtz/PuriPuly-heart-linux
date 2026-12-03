@@ -14,6 +14,7 @@ from puripuly_heart.app.ports.agent_chat import (
     AgentSetupAction,
     AgentToolResult,
 )
+from puripuly_heart.core.conversation_history import ConversationRecord
 from puripuly_heart.ui.agent_chat_model import (
     active_status,
     applied_label,
@@ -21,10 +22,10 @@ from puripuly_heart.ui.agent_chat_model import (
     chat_items,
     done_status,
     history_rows,
+    response_handoff,
     select_left,
 )
 from puripuly_heart.ui.i18n import get_locale, language_name, set_locale, t
-from puripuly_heart.ui.views.logs import ConversationRecord
 
 
 @pytest.fixture(autouse=True)
@@ -111,19 +112,17 @@ def test_command_cards_reuse_the_change_card_and_name_their_fixed_result_line():
     )
 
 
-def test_control_app_progress_lines_come_from_the_requested_action():
-    working = snapshot(
-        busy=True, phase="working", active_tool=("control_app", "query.overlay.status")
-    )
+def test_six_tool_progress_lines_come_from_the_requested_action():
+    working = snapshot(busy=True, phase="working", active_tool=("read_app", "overview"))
     overview = t("agent_chat.subject.overview")
     assert active_status(working).text == t("agent_chat.status.check.active", subject=overview)
-    retrying = snapshot(busy=True, phase="working", active_tool=("control_app", "audio.retry"))
+    retrying = snapshot(busy=True, phase="working", active_tool=("retry_app", "audio"))
     assert active_status(retrying).text == t("agent_chat.status.peer_retry.active")
     results = (
-        AgentToolResult("a", "overlay.set", "applied", {}, "control_app"),
-        AgentToolResult("b", "query.app.status", "observed", {}, "control_app"),
-        AgentToolResult("c", "secrets.delete", "needs_confirmation", {}, "control_app"),
-        AgentToolResult("d", "models.retry", "failed", {}, "control_app"),
+        AgentToolResult("a", "overlay", "applied", {}, "set_app"),
+        AgentToolResult("b", "overview", "observed", {}, "read_app"),
+        AgentToolResult("c", "secrets.delete", "needs_confirmation", {}, "manage_proposal"),
+        AgentToolResult("d", "gpu_activation", "failed", {}, "retry_app"),
     )
     assert done_status(results) == " · ".join(
         (
@@ -134,22 +133,22 @@ def test_control_app_progress_lines_come_from_the_requested_action():
 
 
 def test_progress_line_is_app_defined_and_never_model_text():
-    working = snapshot(busy=True, phase="working", active_tool=("get_app_context", "diagnostics"))
+    working = snapshot(busy=True, phase="working", active_tool=("read_app", "diagnostics"))
     assert active_status(working).text == "최근 오류 확인 중"
     assert active_status(working).busy is True
     assert active_status(snapshot(busy=True, phase="thinking")).text == "생각 중"
     results = (
-        AgentToolResult("a", "overview", "observed", {}),
-        AgentToolResult("b", "diagnostics", "observed", {}),
+        AgentToolResult("a", "overview", "observed", {}, "read_app"),
+        AgentToolResult("b", "diagnostics", "observed", {}, "read_app"),
         AgentToolResult(
             "c",
-            None,
+            "settings",
             "applied",
             {"changes": {"stt.provider": "gemini_transcribe"}},
-            "change_settings",
+            "manage_proposal",
         ),
-        AgentToolResult("d", None, "rejected", {}, "diagnose_microphone"),
-        AgentToolResult("e", None, "withdrawn", {}, "withdraw_confirmation"),
+        AgentToolResult("d", "microphone", "rejected", {}, "probe_app"),
+        AgentToolResult("e", "withdraw", "withdrawn", {}, "manage_proposal"),
     )
     assert done_status(results) == "앱 상태 · 최근 오류 확인함 · 음성 인식 바꿈"
     assert active_status(snapshot()) is None
@@ -165,7 +164,7 @@ def test_change_blocks_merge_coupled_settings_and_format_values():
             "peer_expected_languages": ["en", "ja", "ko"],
         },
         "previous": {
-            "translation.model": "deepseek_v4_flash",
+            "translation.model": "deepseek_v4_flash_41",
             "translation.connection": "openrouter",
             "overlay.translation.enabled": True,
             "peer_vad.speech_threshold": 0.5,
@@ -200,7 +199,7 @@ def test_change_blocks_keep_routes_indivisible_and_each_language_separate():
                 "languages": {"source": "en", "target": "de"},
             },
             "previous": {
-                "translation.model": "deepseek_v4_flash",
+                "translation.model": "deepseek_v4_flash_41",
                 "translation.connection": "openrouter",
                 "audio.input_host_api": "MME",
                 "audio.input_device": "Microphone 1",
@@ -247,6 +246,27 @@ def test_manual_reset_dims_the_old_greeting_without_repeating_it():
         ("reset", False),
         ("user", False),
     ]
+
+
+def test_reply_handoff_uses_the_committed_message_transition_not_sentences():
+    repeat = AgentMessage("assistant", "Same sentence.")
+    prompt = AgentMessage("user", "Next")
+    presentation = AgentPresentation(4, 2, ("Same sentence.",))
+    live = snapshot(messages=(repeat, prompt), presentation=presentation)
+    notice = AgentMessage("notice", "[app notice] accepted")
+    final = AgentMessage("assistant", "Different authoritative text.")
+    settled = snapshot(
+        messages=(repeat, prompt, notice, final), presentation=replace(presentation, completed=True)
+    )
+    assert response_handoff(live, settled) == ("assistant:live:4:2", "assistant:3")
+    assert response_handoff(live, snapshot(messages=(repeat, prompt, notice))) is None
+    assert response_handoff(live, snapshot(messages=(repeat, prompt, prompt, repeat))) is None
+    assert (
+        response_handoff(
+            live, replace(settled, presentation=AgentPresentation(5, 2, ("Same sentence.",), True))
+        )
+        is None
+    )
 
 
 def record(channel, utterance, source, translation, **fields):
@@ -300,3 +320,19 @@ def test_history_joins_split_original_and_translation_records_of_one_utterance()
         (False, "Hi there", ("안녕하세요",)),
         (True, "first second", ("en:first", "en:second")),
     ]
+
+
+def test_history_group_uses_first_metadata_and_keeps_legacy_rows_separate():
+    records = [
+        record("self", "u1", "Hello", None, source_language="en", disposition="failed"),
+        record("peer", "legacy", "Listen", None),
+        record("self", "u1", "Hello", "안녕", source_language="ja", target_language="ko"),
+        record("self", "u1", None, "안녕", target_language="ja"),
+        record("self", "legacy", "Talk", None),
+    ]
+    joined, peer, mine = history_rows(records)
+    assert [row.key for row in (joined, peer, mine)] == ["self:u1", "row:1", "row:4"]
+    assert (joined.source, joined.source_language) == ("Hello", "en")
+    assert (joined.translations, joined.translation_languages) == (("안녕",), ("ko",))
+    assert not joined.failed
+    assert (peer.mine, mine.mine) == (False, True)

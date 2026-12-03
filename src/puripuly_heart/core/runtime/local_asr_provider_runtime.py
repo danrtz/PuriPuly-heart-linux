@@ -14,12 +14,13 @@ from puripuly_heart.core.audio.ownership import (
     OwnedStreamInput,
     OwnedVadEvent,
 )
-from puripuly_heart.core.diagnostics import emit_failure
+from puripuly_heart.core.diagnostics import emit_failure, exception_diagnostics
 from puripuly_heart.core.error_messages import stt_failure_report
 from puripuly_heart.core.lifecycle import LifecycleScope, start_lifecycle_task
 from puripuly_heart.core.local_asr.local_asr_provider_runtime import (
     LocalASRProviderRuntimeSnapshot,
     ProviderGpuRuntimePort,
+    ProviderRuntimeAttachment,
     ProviderRuntimeBuildRequest,
     ProviderRuntimeChannel,
     ProviderRuntimeChannelPhase,
@@ -148,6 +149,9 @@ class LocalASRProviderRuntimeOwner:
         }
         self._model_ids: dict[ProviderRuntimeChannel, str | None] = {
             channel: _prebuilt_model_id(initial_providers.get(channel)) for channel in _CHANNELS
+        }
+        self._speaker_diarization: dict[ProviderRuntimeChannel, bool] = {
+            channel: False for channel in _CHANNELS
         }
         self._last_requests: dict[ProviderRuntimeChannel, ProviderRuntimeBuildRequest] = {}
         self._last_terminal_failure_sinks: dict[
@@ -434,6 +438,7 @@ class LocalASRProviderRuntimeOwner:
             except Exception as exc:
                 if handle.provider is provider:
                     self._provider_ids[channel] = request.provider_id
+                    self._speaker_diarization[channel] = _speaker_diarization(request)
                     self._model_ids[channel] = request.model_id
                     self._last_requests[channel] = request
                     self._last_terminal_failure_sinks[channel] = on_terminal_failure
@@ -459,6 +464,7 @@ class LocalASRProviderRuntimeOwner:
                     failure_diagnostics=failure_diagnostics,
                 )
             self._provider_ids[channel] = request.provider_id
+            self._speaker_diarization[channel] = _speaker_diarization(request)
             self._model_ids[channel] = request.model_id
             self._last_requests[channel] = request
             self._last_terminal_failure_sinks[channel] = on_terminal_failure
@@ -547,6 +553,7 @@ class LocalASRProviderRuntimeOwner:
             finally:
                 current = self._handles[channel].provider
                 self._provider_ids[channel] = _prebuilt_provider_id(current)
+                self._speaker_diarization[channel] = False
                 self._model_ids[channel] = _prebuilt_model_id(current)
                 self._channel_phases[channel] = (
                     "inactive" if current is None else "running" if start else "ready"
@@ -583,6 +590,7 @@ class LocalASRProviderRuntimeOwner:
                 raise
             self._pending_candidates.pop(channel, None)
             self._provider_ids[channel] = _prebuilt_provider_id(provider)
+            self._speaker_diarization[channel] = False
             self._model_ids[channel] = _prebuilt_model_id(provider)
             self._channel_phases[channel] = "running" if start else "ready"
             await self._publish_state()
@@ -672,6 +680,7 @@ class LocalASRProviderRuntimeOwner:
             self._pending_candidates.pop(channel, None)
             self._pending_requests.pop(channel, None)
             self._provider_ids[channel] = request.provider_id
+            self._speaker_diarization[channel] = _speaker_diarization(request)
             self._model_ids[channel] = request.model_id
             self._last_requests[channel] = request
             self._last_terminal_failure_sinks[channel] = on_terminal_failure
@@ -706,10 +715,9 @@ class LocalASRProviderRuntimeOwner:
         request = self._pending_requests.get(channel)
         candidate = self._pending_candidates.get(channel)
         await self._handles[channel].commit_pending_handoff()
-        if request is not None and (
-            request.provider_id != "qwen_audio" or self._handles[channel].provider is candidate
-        ):
+        if request is not None and self._handles[channel].provider is candidate:
             self._provider_ids[channel] = request.provider_id
+            self._speaker_diarization[channel] = _speaker_diarization(request)
             self._model_ids[channel] = request.model_id
         await self._publish_state()
 
@@ -763,6 +771,7 @@ class LocalASRProviderRuntimeOwner:
                 finally:
                     if handle.provider is None:
                         self._provider_ids[channel] = None
+                        self._speaker_diarization[channel] = False
                         self._model_ids[channel] = None
                         self._channel_phases[channel] = "inactive"
             else:
@@ -1005,22 +1014,21 @@ class LocalASRProviderRuntimeOwner:
         settings: AudioSegmentSettingsSnapshot,
     ) -> _ScopedRecognitionProvider:
         handle = self._handles[channel]
-        scope = (
-            settings.provider_id,
-            settings.provider_signature,
-            settings.runtime_signature,
-        )
+        scope = settings.provider_configuration_scope
+
+        def accepts(provider: object) -> bool:
+            return (
+                getattr(provider, "scoped_settings_scope", None) == scope
+                and getattr(provider, "provider_activation", None) is settings.provider_activation
+            )
+
         current, _generation = handle.current_provider_generation()
         target = next(
-            (
-                provider
-                for provider in handle.retained_scoped_providers
-                if getattr(provider, "scoped_settings_scope", None) == scope
-            ),
+            (provider for provider in handle.retained_scoped_providers if accepts(provider)),
             None,
         )
         if target is None and current is not None:
-            if getattr(current, "scoped_settings_scope", None) == scope:
+            if accepts(current):
                 for retired in handle.retained_scoped_providers:
                     if not await handle.retire_retained_scoped_provider(retired):
                         raise RuntimeError("provider_resource_quarantined")
@@ -1385,6 +1393,10 @@ class LocalASRProviderRuntimeOwner:
             provider = await result if inspect.isawaitable(result) else result
             if provider is None:
                 raise RuntimeError("provider factory returned no provider")
+            if isinstance(provider, ScopedRecognitionEngine) and isinstance(
+                on_terminal_failure, ProviderRuntimeAttachment
+            ):
+                provider.provider_activation = on_terminal_failure.token
             if request.warmup:
                 failure_stage = "provider_warmup"
                 if isinstance(provider, ScopedRecognitionEngine):
@@ -1554,6 +1566,7 @@ class LocalASRProviderRuntimeOwner:
                 rtf=_optional_float(fields.get("rtf")),
                 queue_wait_seconds=_optional_float(fields.get("queue_wait_seconds")),
                 worker_exit_code=_optional_int(fields.get("exit_code")),
+                failure_diagnostics=diagnostic.failure_diagnostics,
             )
         )
         await self._publish_state()
@@ -1583,6 +1596,7 @@ class LocalASRProviderRuntimeOwner:
             pending_handoff=bool(lifecycle["pending_handoff"]),
             has_resources=handle.has_resources,
             provider_live=(provider is not None and bool(getattr(provider, "is_live", True))),
+            speaker_diarization=self._speaker_diarization[channel],
         )
 
     def _failed_result(
@@ -1701,6 +1715,12 @@ class LocalASRProviderRuntimeOwner:
                     event="state_changed_sink",
                     outcome="failed",
                     failure_type=type(exc).__name__,
+                    failure_diagnostics=exception_diagnostics(
+                        exc,
+                        component="stt.provider_runtime",
+                        operation="state_changed",
+                        code="diagnostic_sink_failed",
+                    ),
                 )
             )
 
@@ -1716,6 +1736,12 @@ class LocalASRProviderRuntimeOwner:
                     event="state_changed_sink",
                     outcome="failed",
                     failure_type=type(exc).__name__,
+                    failure_diagnostics=exception_diagnostics(
+                        exc,
+                        component="stt.provider_runtime",
+                        operation="state_changed",
+                        code="diagnostic_sink_failed",
+                    ),
                 )
             )
             return
@@ -1748,6 +1774,12 @@ class LocalASRProviderRuntimeOwner:
                     event="state_changed_sink",
                     outcome="failed",
                     failure_type=type(exception).__name__,
+                    failure_diagnostics=exception_diagnostics(
+                        exception,
+                        component="stt.provider_runtime",
+                        operation="state_changed",
+                        code="diagnostic_sink_failed",
+                    ),
                 )
             )
 
@@ -1826,6 +1858,10 @@ def _optional_string(value: object) -> str | None:
 
 def _gpu_discovery_failure_code(exc: BaseException) -> str:
     return _optional_string(getattr(exc, "code", None)) or type(exc).__name__
+
+
+def _speaker_diarization(request: ProviderRuntimeBuildRequest) -> bool:
+    return request.config.provider_options.get("enable_speaker_diarization") is True
 
 
 def _prebuilt_provider_id(provider: object | None) -> str | None:
