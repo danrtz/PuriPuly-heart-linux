@@ -13,6 +13,7 @@ import numpy as np
 from puripuly_heart.core.diagnostics import emit_failure
 from puripuly_heart.core.error_messages import stt_failure_report
 from puripuly_heart.core.lifecycle import LifecycleScope, start_lifecycle_task
+from puripuly_heart.core.messages import ErrorDiagnostics
 from puripuly_heart.core.owned_thread import run_owned_thread_call as _run_owned_thread_call
 
 DEFAULT_LOCAL_DECODE_BACKLOG_WARN_SIZE = 8
@@ -84,6 +85,7 @@ class LocalDecodeCoordinator:
     _scope: LifecycleScope = field(init=False, repr=False)
     _worker_task: asyncio.Task[None] | None = field(init=False, default=None, repr=False)
     _reaper_task: asyncio.Task[None] | None = field(init=False, default=None, repr=False)
+    _pending_work: asyncio.Event = field(init=False, default_factory=asyncio.Event, repr=False)
     _active_job: LocalDecodeJob | None = field(init=False, default=None, repr=False)
     _next_sequence: int = field(init=False, default=1, repr=False)
     _worker_generation: int = field(init=False, default=0, repr=False)
@@ -93,6 +95,10 @@ class LocalDecodeCoordinator:
     _closed: bool = field(init=False, default=False, repr=False)
     _failed: bool = field(init=False, default=False, repr=False)
     _close_complete: asyncio.Event = field(init=False, repr=False)
+    failure_diagnostics: ErrorDiagnostics | None = field(init=False, default=None, repr=False)
+    delivery_failure_diagnostics: ErrorDiagnostics | None = field(
+        init=False, default=None, repr=False
+    )
 
     def __post_init__(self) -> None:
         if self.sample_rate_hz <= 0:
@@ -148,6 +154,8 @@ class LocalDecodeCoordinator:
         self._queue.append(job)
         self._queued_audio_ms += audio_ms
         self._update_backlog_warning()
+        if self.pending_ttl_s is not None and len(self._queue) == 1:
+            self._pending_work.set()
         self._ensure_worker()
         self._ensure_reaper()
         return job
@@ -222,6 +230,10 @@ class LocalDecodeCoordinator:
         assert self.pending_ttl_s is not None
         interval_s = min(0.25, max(0.01, self.pending_ttl_s / 2.0))
         while not self._closed:
+            if not self._queue:
+                self._pending_work.clear()
+                await self._pending_work.wait()
+                continue
             await asyncio.sleep(interval_s)
             now = self.queue_clock()
             expired: list[LocalDecodeExpired] = []
@@ -318,6 +330,9 @@ class LocalDecodeCoordinator:
             self._active_job = None
 
     async def _notify_failure(self, failure: LocalDecodeFailure) -> None:
+        self.failure_diagnostics = stt_failure_report(
+            failure.error, provider="local_asr", channel="unknown", operation="decode"
+        ).diagnostics
         try:
             await self.on_failure(failure)
         except asyncio.CancelledError:
@@ -330,11 +345,16 @@ class LocalDecodeCoordinator:
             secondary = stt_failure_report(
                 callback_exc, provider="local_asr", channel="unknown", operation="decode"
             ).diagnostics
+            secondary = replace(
+                secondary,
+                code="stt.decode_callback_failed",
+                cause_id=primary.diagnostic_id,
+                causes=(*secondary.causes, primary),
+            )
+            self.delivery_failure_diagnostics = secondary
             emit_failure(
                 logger,
-                replace(
-                    secondary, code="stt.decode_callback_failed", cause_id=primary.diagnostic_id
-                ),
+                secondary,
                 severity="warning",
                 disposition="degraded",
                 stage="decode",

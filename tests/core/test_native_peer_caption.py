@@ -8,18 +8,26 @@ import pytest
 from puripuly_heart.core.orchestrator.translation_turn import (
     _final_transcript_fragment,
     _final_transcript_segments,
-    _native_soniox_source_groups,
+    _native_peer_source_groups,
 )
-from puripuly_heart.core.speaker_identity import native_soniox_attribution
+from puripuly_heart.core.speaker_identity import native_peer_attribution
 from puripuly_heart.domain.models import FinalLanguageRun, FinalSpeakerRun
 from tests.core.test_peer_caption_lifecycle import (
     final,
     idle,
     partial,
-    setup,
     transcript,
     turn_loop,
 )
+from tests.core.test_peer_caption_lifecycle import setup as lifecycle_setup
+
+
+def setup():
+    harness, backend, events, clock = lifecycle_setup()
+    harness.peer_owner.cloud_captions.speaker_diarization = lambda provider_id: (
+        provider_id == "soniox"
+    )
+    return harness, backend, events, clock
 
 
 def native(texts, order=1, *, session="session", states=None, languages=None, identity=None):
@@ -58,7 +66,7 @@ def test_native_groups_conserve_original_source_and_missing_attribution(
     speakers, expected, representatives
 ):
     item = native(tuple(zip(("one ", "two ", "three"), speakers, strict=True)))
-    groups = _native_soniox_source_groups(item)
+    groups = _native_peer_source_groups(item)
     fragments = [
         _final_transcript_fragment(item, group, item.utterance_id, preserve_speaker_runs=True)
         for group in groups
@@ -71,7 +79,7 @@ def test_native_groups_conserve_original_source_and_missing_attribution(
     assert [
         (attribution.key.local_speaker_id if attribution.key else None)
         for fragment in fragments
-        for attribution in [native_soniox_attribution(fragment.text, fragment.final_speaker_runs)]
+        for attribution in [native_peer_attribution(fragment.text, fragment.final_speaker_runs)]
     ] == representatives
     assert [group.source_text_start for group in groups] == [
         sum(len(text) for text in expected[:index]) for index in range(len(expected))
@@ -83,14 +91,14 @@ def test_native_groups_conserve_original_source_and_missing_attribution(
 
 def test_native_groups_attach_punctuation_without_relaxing_other_segment_callers():
     item = native((("( ", None), ("one", "A"), (", ", None), ("two", "A"), ("!", "B")))
-    (group,) = _native_soniox_source_groups(item)
+    (group,) = _native_peer_source_groups(item)
     fragment = _final_transcript_fragment(
         item, group, item.utterance_id, preserve_speaker_runs=True
     )
     assert fragment.text == item.text
     assert fragment.final_speaker_runs == item.final_speaker_runs
     assert (
-        native_soniox_attribution(fragment.text, fragment.final_speaker_runs).key.local_speaker_id
+        native_peer_attribution(fragment.text, fragment.final_speaker_runs).key.local_speaker_id
         == "A"
     )
     assert [group.text for group in _final_transcript_segments(item, split_speakers=True)] == [
@@ -127,7 +135,7 @@ def test_native_groups_retain_unsafe_or_incompatible_boundaries(boundary):
                 item.final_speaker_runs[2],
             ),
         )
-    groups = _native_soniox_source_groups(item)
+    groups = _native_peer_source_groups(item)
     assert len(groups) == (2 if boundary in ("language", "session") else 3)
     assert "".join(group.text for group in groups) == item.text
 
@@ -135,11 +143,11 @@ def test_native_groups_retain_unsafe_or_incompatible_boundaries(boundary):
 def test_broken_correspondence_retains_text_and_native_fallback_evidence():
     item = native((("one two", "A"),))
     item = replace(item, final_speaker_runs=(replace(item.final_speaker_runs[0], text="wrong"),))
-    (group,) = _native_soniox_source_groups(item)
+    (group,) = _native_peer_source_groups(item)
     fragment = _final_transcript_fragment(
         item, group, item.utterance_id, preserve_speaker_runs=True
     )
-    attribution = native_soniox_attribution(fragment.text, fragment.final_speaker_runs)
+    attribution = native_peer_attribution(fragment.text, fragment.final_speaker_runs)
     assert fragment.text == item.text
     assert attribution.state == "malformed"
     assert attribution.source == "soniox"
@@ -181,7 +189,7 @@ async def test_known_constraint_survives_unknown_join_without_borrowing_color(mo
             assert joined.source_text == "and unassigned"
             assert joined.speaker_assignment.attribution.state == "missing"
             assert joined.speaker_assignment.palette_index is None
-            assert "## Peer continuation" in backend.calls[-1].system_prompt
+            assert "## Peer Continuation" in backend.calls[-1].system_prompt
         clock.advance(0.2)
         other = native((("but another speaker", "B"),), 3)
         await partial(
@@ -191,7 +199,7 @@ async def test_known_constraint_survives_unknown_join_without_borrowing_color(mo
         await idle(harness)
         assert events[-1].utterance_id == other.utterance_id
         assert events[-1].source_text == other.text
-        assert "## Peer continuation" not in backend.calls[-1].system_prompt
+        assert "## Peer Continuation" not in backend.calls[-1].system_prompt
         assert backend.calls[-1].text == other.text
         assert events[-1].speaker_assignment.attribution.key.local_speaker_id == "B"
         assert [entry.text for entry in harness.peer_runtime.translation_history] == (
@@ -244,8 +252,8 @@ async def test_independent_unknown_resets_constraint_and_first_known_join_establ
             joined_source,
             "but original speaker",
         ]
-        assert ("## Peer continuation" in backend.calls[-2].system_prompt) == (lines == 3)
-        assert "## Peer continuation" not in backend.calls[-1].system_prompt
+        assert ("## Peer Continuation" in backend.calls[-2].system_prompt) == (lines == 3)
+        assert "## Peer Continuation" not in backend.calls[-1].system_prompt
         assert events[-2].speaker_assignment.attribution.key.local_speaker_id == "B"
         assert events[-2].speaker_assignment.palette_index == 1
         assert events[-1].speaker_assignment.attribution.key.local_speaker_id == "A"
@@ -304,7 +312,7 @@ async def test_unsafe_final_or_actual_session_change_cannot_join(monkeypatch, bo
         assert events[-1].speaker_assignment.attribution.speaker_scope_id == (
             "new" if boundary.startswith("session") else "session"
         )
-        assert "## Peer continuation" not in backend.calls[-1].system_prompt
+        assert "## Peer Continuation" not in backend.calls[-1].system_prompt
     finally:
         await harness.stop()
 
@@ -331,7 +339,7 @@ async def test_non_target_routes_keep_strict_source_segmentation(provider):
 
 
 @pytest.mark.asyncio
-async def test_grouped_final_replaces_preview_without_tail_barrier_and_keeps_source_order():
+async def test_grouped_final_replaces_preview_without_tail_barrier_and_keeps_history_order():
     harness, backend, events, clock = setup()
     try:
         await harness.start()
@@ -356,18 +364,25 @@ async def test_grouped_final_replaces_preview_without_tail_barrier_and_keeps_sou
         ]
         backend.completions[1].set_result(None)
         await turn_loop()
-        assert [event.type for event in events] == ["translation_stream_update"]
+        assert [event.source_text for event in events if event.type == "translation_final"] == [
+            "two "
+        ]
+        assert [entry.text for entry in harness.peer_runtime.translation_history] == [
+            "one unknown ",
+            "two ",
+            "three",
+        ]
         backend.completions[0].set_result(None)
         await turn_loop()
         finals = [event for event in events if event.type == "translation_final"]
-        assert [event.source_text for event in finals] == ["one unknown ", "two "]
-        assert finals[0].utterance_id == item.utterance_id
-        assert finals[1].utterance_id != item.utterance_id
-        assert [event.speaker_assignment.palette_index for event in finals] == [0, 1]
+        assert [event.source_text for event in finals] == ["two ", "one unknown "]
+        assert finals[1].utterance_id == item.utterance_id
+        assert finals[0].utterance_id != item.utterance_id
+        assert [event.speaker_assignment.palette_index for event in finals] == [1, 0]
         backend.completions[2].set_result(None)
         await idle(harness)
         finals = [event for event in events if event.type == "translation_final"]
-        assert [event.source_text for event in finals] == ["one unknown ", "two ", "three"]
+        assert [event.source_text for event in finals] == ["two ", "one unknown ", "three"]
         assert finals[-1].text == ""
         assert finals[-1].speaker_assignment.palette_index == 0
         assert (
@@ -429,7 +444,7 @@ async def test_native_newer_repair_settles_source_and_attribution_before_stale_r
 
 
 @pytest.mark.asyncio
-async def test_first_group_repair_publishes_before_ready_sibling(monkeypatch):
+async def test_ready_sibling_is_not_blocked_by_first_group_repair(monkeypatch):
     monkeypatch.setattr(
         "puripuly_heart.core.orchestrator.peer_caption.estimate_peer_translation_lines",
         lambda *_, **__: 2.0,
@@ -450,16 +465,20 @@ async def test_first_group_repair_publishes_before_ready_sibling(monkeypatch):
         await turn_loop()
         backend.completions[1].set_result(None)
         await turn_loop()
-        assert len(events) == 1
+        assert [event.source_text for event in events] == [first.text, "other speaker"]
+        assert [entry.text for entry in harness.peer_runtime.translation_history] == [
+            "The first part, and more ",
+            "other speaker",
+        ]
         backend.completions[0].set_result(None)
         await idle(harness)
         assert [event.source_text for event in events] == [
             first.text,
-            "The first part, and more ",
             "other speaker",
+            "The first part, and more ",
         ]
-        assert events[-2].utterance_id == first.utterance_id
-        assert events[-1].utterance_id not in (first.utterance_id, item.utterance_id)
+        assert events[-1].utterance_id == first.utterance_id
+        assert events[-2].utterance_id not in (first.utterance_id, item.utterance_id)
         assert [entry.text for entry in harness.peer_runtime.translation_history] == [
             "The first part, and more ",
             "other speaker",

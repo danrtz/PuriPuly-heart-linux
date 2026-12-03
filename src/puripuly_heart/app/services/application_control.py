@@ -8,7 +8,7 @@ import os
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
@@ -27,6 +27,7 @@ from puripuly_heart.app.ports.settings_view import (
     CustomSttEndpointEdit,
     CustomSttExtraEdit,
     CustomSttModelEdit,
+    CustomSttRealtimeProfileEdit,
     CustomVocabularySettingsIntent,
     DesktopAudioOutputSettingsIntent,
     DesktopOverlayBackgroundAlphaIntent,
@@ -43,16 +44,22 @@ from puripuly_heart.app.ports.settings_view import (
     OverlayPeerOriginalSettingsIntent,
     OverlayTargetSettingsIntent,
     OverlayTranslationSettingsIntent,
+    OverlayVrCompatibilitySettingsIntent,
     PeerExpectedLanguagesIntent,
     PeerSttProviderEdit,
     PeerVadHangoverIntent,
     PeerVadPreRollIntent,
     PeerVadSpeechThresholdIntent,
+    PhotoDeleteTranslatedSettingsIntent,
+    PhotoEnabledSettingsIntent,
+    PhotoRouteSettingsIntent,
+    PhotoStatusSnapshot,
     PromptApplyIntent,
     ProviderApplyIntent,
     QwenBeijingApiHostEdit,
     QwenRegionEdit,
     QwenSingaporeApiHostEdit,
+    ScribeSpeakerDiarizationEdit,
     SelfSttProviderEdit,
     SelfVadSettingsIntent,
     SonioxSpeakerDiarizationEdit,
@@ -68,6 +75,7 @@ from puripuly_heart.app.services.canonical_settings_persistence import canonical
 from puripuly_heart.app.services.capture.peer_capture_target_application import (
     PeerCaptureTargetUnavailable,
 )
+from puripuly_heart.app.services.managed.managed_auth import MANAGED_TRIAL_STATES
 from puripuly_heart.app.services.recognition_probe import (
     RECOGNITION_PROBE_METADATA,
     run_recognition_probe,
@@ -75,13 +83,15 @@ from puripuly_heart.app.services.recognition_probe import (
 from puripuly_heart.app.services.translation_probe import (
     TRANSLATION_PROBE_METADATA,
     run_translation_probe,
+    translation_probe_direction,
 )
 from puripuly_heart.config.provider_values import (
+    CUSTOM_STT_REALTIME_PROFILES,
     QwenRegion,
     STTProviderName,
     normalize_stt_provider,
 )
-from puripuly_heart.config.settings_vnext.schema import AppSettingsVNext
+from puripuly_heart.config.settings_vnext.schema import PHOTO_ROUTES, AppSettingsVNext, PhotoIntent
 from puripuly_heart.config.translation_values import (
     TranslationConnection,
     TranslationModel,
@@ -89,9 +99,13 @@ from puripuly_heart.config.translation_values import (
     supported_translation_connections,
 )
 from puripuly_heart.core.diagnostics import (
+    deserialize_diagnostics,
     diagnostic_operation,
+    exception_diagnostics,
     normalize_diagnostic,
+    project_diagnostic_record,
     sanitize_diagnostic_fields,
+    serialize_diagnostics,
 )
 from puripuly_heart.core.local_asr.local_asr_provider_runtime import ProviderRuntimeBuildRequest
 from puripuly_heart.core.local_translation.provisioning import (
@@ -110,7 +124,6 @@ from puripuly_heart.core.messages import (
 )
 
 if TYPE_CHECKING:
-    from puripuly_heart.app.ports.ui_application import TranslationEnablePreparation
     from puripuly_heart.app.services.ui_application import UiApplicationBoundary
 
 TERMINAL = frozenset(
@@ -159,6 +172,7 @@ COMMANDS = {
     "overlay.position.reset": "Reset desktop overlay position",
     "overlay.calibrate": "Begin, change, apply or cancel overlay calibration",
     "osc.discovery.retry": "Refresh or recover automatic OSC discovery without changing settings",
+    "accounts.managed.refresh": "Re-read the managed credential's allowance without a translation request",
 }
 QUERIES = {
     "app.status",
@@ -176,6 +190,7 @@ QUERIES = {
     "auth.status",
     "overlay.status",
     "osc.status",
+    "photo.status",
     "consent.peer_translation",
     "diagnostics.history",
     "diagnostics.health",
@@ -189,7 +204,7 @@ COMMAND_ARGUMENTS = {
         "accept_terms": "optional boolean (true only for peer enabled; defaults false)",
     },
     "translation.set": {"enabled": "boolean"},
-    "translation.probe": {},
+    "translation.probe": {"channel": ["self", "peer"]},
     "recognition.probe": {"channel": ["self", "peer"]},
     "text.submit": {"text": "non-empty string (protected content)"},
     "audio.test": {"enabled": "boolean"},
@@ -248,6 +263,7 @@ COMMAND_ARGUMENTS = {
     "gemma.cancel": {},
     "overlay.position.reset": {},
     "osc.discovery.retry": {},
+    "accounts.managed.refresh": {},
     "overlay.calibrate": {
         "action": ["begin", "change", "apply", "cancel"],
         "field": "required for change: anchor, offset_x, offset_y, distance, text_scale, background_alpha",
@@ -259,6 +275,9 @@ IMMEDIATE = {
     "locale": lambda v: LocaleSettingsIntent(v),
     "clipboard.enabled": lambda v: ClipboardSettingsIntent(v),
     "performance.high_priority.enabled": lambda v: HighPrioritySettingsIntent(v),
+    "photo.enabled": lambda v: PhotoEnabledSettingsIntent(v),
+    "photo.route": lambda v: PhotoRouteSettingsIntent(v),
+    "photo.delete_translated": lambda v: PhotoDeleteTranslatedSettingsIntent(v),
     "chatbox.source.enabled": lambda v: ChatboxSourceSettingsIntent(v),
     "chatbox.activation_notice.enabled": lambda v: ActivationNoticeSettingsIntent(v),
     "vrc_mic_intercept.enabled": lambda v: VrcMicInterceptSettingsIntent(v),
@@ -266,6 +285,7 @@ IMMEDIATE = {
     "overlay.translation.enabled": lambda v: OverlayTranslationSettingsIntent(v),
     "overlay.peer_original.enabled": lambda v: OverlayPeerOriginalSettingsIntent(v),
     "overlay.furigana.enabled": lambda v: OverlayFuriganaSettingsIntent(v),
+    "overlay.vr_compatibility_mode": lambda v: OverlayVrCompatibilitySettingsIntent(v),
     "overlay.background_alpha": lambda v: DesktopOverlayBackgroundAlphaIntent(v),
     "overlay.swap_caption_languages": lambda v: DesktopOverlaySwapCaptionLanguagesIntent(v),
     "overlay.desktop_size": lambda v: DesktopOverlaySizeIntent(v),
@@ -288,6 +308,8 @@ PROVIDER_EDITS = {
     "stt.custom.endpoint": CustomSttEndpointEdit,
     "stt.custom.model": CustomSttModelEdit,
     "stt.custom.extra_json": CustomSttExtraEdit,
+    "stt.custom.realtime_profile": CustomSttRealtimeProfileEdit,
+    "stt.elevenlabs_scribe.enable_speaker_diarization": ScribeSpeakerDiarizationEdit,
     "stt.soniox.enable_speaker_diarization": SonioxSpeakerDiarizationEdit,
     "prompts.system_prompt_override": SystemPromptEdit,
 }
@@ -318,13 +340,17 @@ BOOLEAN_FIELDS = frozenset(
     {
         "clipboard.enabled",
         "performance.high_priority.enabled",
+        "photo.enabled",
+        "photo.delete_translated",
         "chatbox.source.enabled",
         "chatbox.activation_notice.enabled",
         "vrc_mic_intercept.enabled",
         "overlay.translation.enabled",
         "overlay.peer_original.enabled",
         "overlay.furigana.enabled",
+        "overlay.vr_compatibility_mode",
         "overlay.swap_caption_languages",
+        "stt.elevenlabs_scribe.enable_speaker_diarization",
         "stt.soniox.enable_speaker_diarization",
         "telemetry.enabled",
     }
@@ -369,12 +395,11 @@ def _extension_ids(application: UiApplicationBoundary) -> tuple[str, ...]:
 
 
 _VERIFIABLE_SECRET_PROVIDERS = {
-    "google_api_key": "google",
     "openrouter_api_key": "openrouter",
     "openai_api_key": "openai",
     "deepseek_api_key": "deepseek",
     "deepgram_api_key": "deepgram",
-    "gemini_transcribe_api_key": "gemini_transcribe",
+    "gemini_api_key": "gemini",
     "elevenlabs_scribe_api_key": "elevenlabs_scribe",
     "soniox_api_key": "soniox",
     "alibaba_api_key_beijing": "alibaba_beijing",
@@ -403,12 +428,11 @@ def _effective_secret_presence(
     from puripuly_heart.config.alibaba_connection import alibaba_credential_sources
 
     env_vars = {
-        "google_api_key": "GOOGLE_API_KEY",
         "openrouter_api_key": "OPENROUTER_API_KEY",
         "openai_api_key": "OPENAI_API_KEY",
         "deepseek_api_key": "DEEPSEEK_API_KEY",
         "deepgram_api_key": "DEEPGRAM_API_KEY",
-        "gemini_transcribe_api_key": "GEMINI_API_KEY",
+        "gemini_api_key": "GEMINI_API_KEY",
         "elevenlabs_scribe_api_key": "ELEVENLABS_API_KEY",
         "soniox_api_key": "SONIOX_API_KEY",
     }
@@ -428,7 +452,30 @@ def _effective_secret_presence(
     return presence
 
 
-def _accounts_status(application: object) -> dict:
+def _photo_availability(photo: PhotoIntent | None, status: PhotoStatusSnapshot) -> dict:
+    if photo is None:
+        return {"availability": "unknown"}
+    connected = status.route
+    remaining = status.remaining
+    allowance = status.allowance
+    if not photo.enabled:
+        availability = "off"
+    elif connected is None:
+        availability = "not_connected"
+    elif connected != "managed":
+        availability = "ready"
+    elif remaining is None:
+        availability = "allowance_unknown"
+    else:
+        availability = "allowance_exhausted" if remaining == 0 else "ready"
+    result = {"enabled": photo.enabled, "route": photo.route, "availability": availability}
+    if connected == "managed" and remaining is not None:
+        result["remaining"] = remaining
+        result["allowance"] = allowance
+    return result
+
+
+def _accounts_status(application: object, retain: Callable[..., dict]) -> dict:
     chatgpt = {"available": False, "signed_in": None, "in_progress": None, "sign_in_required": None}
     account = getattr(application, "chatgpt_account_snapshot", None)
     if callable(account):
@@ -443,10 +490,24 @@ def _accounts_status(application: object) -> dict:
                     required() if callable(required) and type(snapshot.signed_in) is bool else None
                 ),
             )
+            if isinstance(getattr(snapshot, "diagnostics", None), ErrorDiagnostics):
+                chatgpt["diagnostics"] = retain(
+                    snapshot.diagnostics, disposition="degraded", severity="warning"
+                )
+                chatgpt["diagnostic_id"] = chatgpt["diagnostics"]["diagnostic_id"]
             if type(chatgpt["sign_in_required"]) is not bool:
                 chatgpt["sign_in_required"] = None
-        except Exception:
+        except Exception as exc:
             chatgpt["available"] = None
+            chatgpt["diagnostics"] = retain(
+                exception_diagnostics(
+                    exc,
+                    component="application_control",
+                    operation="accounts.status",
+                    code="application_operation_failed",
+                ),
+                disposition="unknown",
+            )
     managed = {}
     accessor = getattr(application, "managed_account_snapshot", None)
     if callable(accessor):
@@ -459,6 +520,8 @@ def _accounts_status(application: object) -> dict:
             }
             provider = source.get("provider")
             managed["provider"] = provider if provider in ("qq", "discord") else None
+            trial = source.get("trial")
+            managed["trial"] = trial if trial in MANAGED_TRIAL_STATES else "unknown"
             budget = source.get("budget")
             budget = budget if isinstance(budget, Mapping) else {}
             availability = budget.get("availability")
@@ -476,8 +539,40 @@ def _accounts_status(application: object) -> dict:
                 "remaining_percent": remaining if availability == "cached" else None,
                 "freshness": "unknown",
             }
-        except Exception:
-            managed = {}
+            diagnostics = source.get("diagnostics")
+            if isinstance(diagnostics, ErrorDiagnostics):
+                managed["diagnostics"] = retain(
+                    diagnostics, disposition="degraded", severity="warning"
+                )
+            elif isinstance(diagnostics, Mapping):
+                managed["diagnostics"] = project_diagnostic_record(diagnostics)
+            secondary = tuple(
+                item
+                for item in source.get("secondary_diagnostics", ())
+                if isinstance(item, ErrorDiagnostics)
+            )
+            if secondary:
+                managed["secondary_diagnostics"] = [
+                    retain(item, disposition="degraded", severity="warning")
+                    for item in secondary[:4]
+                ]
+                managed["secondary_omitted_count"] = source.get("secondary_omitted_count", 0) + max(
+                    0, len(secondary) - 4
+                )
+                managed["secondary_truncated"] = managed["secondary_omitted_count"] > 0
+        except Exception as exc:
+            managed = {
+                "availability": "unknown",
+                "diagnostics": retain(
+                    exception_diagnostics(
+                        exc,
+                        component="application_control",
+                        operation="accounts.status",
+                        code="application_operation_failed",
+                    ),
+                    disposition="unknown",
+                ),
+            }
     return {"chatgpt": chatgpt, "managed": managed}
 
 
@@ -487,40 +582,68 @@ def _known_secret(application: UiApplicationBoundary, name: str) -> str:
     return name
 
 
+_DIAGNOSTIC_COLLECTION_DISPOSITIONS = {
+    "secondary_diagnostics": "degraded",
+    "recovered_diagnostics": "recovered",
+    "recovery_diagnostics": "recovered",
+}
+
+
 def _json(
-    value: object, *, diagnostic_projector: Callable[[ErrorDiagnostics], dict] | None = None
+    value: object,
+    *,
+    diagnostic_projector: Callable[[ErrorDiagnostics, str], dict] | None = None,
+    diagnostic_disposition: str = "unknown",
 ) -> object:
     from dataclasses import fields, is_dataclass
     from enum import Enum
 
     if isinstance(value, ErrorDiagnostics):
         if diagnostic_projector is not None:
-            return diagnostic_projector(value)
-        return normalize_diagnostic(
-            value, instance_id=None, severity="error", disposition="unknown"
-        )
+            return diagnostic_projector(value, diagnostic_disposition)
+        return serialize_diagnostics(value)
     if isinstance(value, Enum):
         return value.value
     if is_dataclass(value):
         return {
-            item.name: _json(getattr(value, item.name), diagnostic_projector=diagnostic_projector)
+            item.name: _json(
+                getattr(value, item.name),
+                diagnostic_projector=diagnostic_projector,
+                diagnostic_disposition=_DIAGNOSTIC_COLLECTION_DISPOSITIONS.get(
+                    item.name, diagnostic_disposition
+                ),
+            )
             for item in fields(value)
         }
     if isinstance(value, Mapping):
         return {
-            str(k): _json(v, diagnostic_projector=diagnostic_projector) for k, v in value.items()
+            str(k): _json(
+                v,
+                diagnostic_projector=diagnostic_projector,
+                diagnostic_disposition=_DIAGNOSTIC_COLLECTION_DISPOSITIONS.get(
+                    str(k), diagnostic_disposition
+                ),
+            )
+            for k, v in value.items()
         }
     if isinstance(value, (tuple, list, set, frozenset)):
-        return [_json(v, diagnostic_projector=diagnostic_projector) for v in value]
+        return [
+            _json(
+                v,
+                diagnostic_projector=diagnostic_projector,
+                diagnostic_disposition=diagnostic_disposition,
+            )
+            for v in value
+        ]
     if isinstance(value, (str, bool, int, float)) or value is None:
         return value
     return str(value)
 
 
-def _private_settings_presence(canonical: object | None) -> dict[str, bool]:
-    if canonical is None:
+def _private_settings_presence(snapshot: dict | None) -> dict[str, bool]:
+    if snapshot is None:
         return {}
-    intent = canonical_snapshot_values(canonical)["intent"]
+    intent = snapshot["intent"]
     result = {}
     for name, descriptor in SETTINGS_PRESENTATION.items():
         if not descriptor.local_only:
@@ -623,7 +746,6 @@ class ApplicationControlOwner:
     localize: Callable[[str], str]
     gemma_selection: Callable[[AppSettingsVNext], ManagedGemmaTranslationSelection]
     instance_id: str | None = None
-    selection_committed: Callable[[AppSettingsVNext], None] | None = None
     recognition_probe_request: (
         Callable[[AppSettingsVNext, str], ProviderRuntimeBuildRequest] | None
     ) = None
@@ -823,8 +945,6 @@ class ApplicationControlOwner:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     def _publish_committed(self, canonical: object) -> None:
-        if self.selection_committed is not None:
-            self.selection_committed(canonical)
         fingerprint = hashlib.sha256(
             json.dumps(canonical_snapshot_values(canonical), sort_keys=True, default=str).encode()
         ).hexdigest()
@@ -889,6 +1009,9 @@ class ApplicationControlOwner:
                     "limit": "integer 1..100, default 50",
                 },
                 "diagnostics.health": {},
+                "photo.status": {
+                    "refresh": "optional boolean; true re-reads today's managed photo allowance"
+                },
             },
             "settings_fields": sorted(SETTINGS_FIELDS),
             "secret_keys": list(_secret_keys(self.application)),
@@ -909,8 +1032,8 @@ class ApplicationControlOwner:
     def _snapshot_json(self, value: object) -> object:
         return _json(
             value,
-            diagnostic_projector=lambda diagnostic: self._retain_diagnostic(
-                diagnostic, disposition="unknown"
+            diagnostic_projector=lambda diagnostic, disposition: self._retain_diagnostic(
+                diagnostic, disposition=disposition
             ),
         )
 
@@ -973,7 +1096,6 @@ class ApplicationControlOwner:
             CLOUD_FREE_TIER_STT_PROVIDERS,
             MAX_CUSTOM_VOCAB_TERMS,
             DeepSeekLLMModel,
-            GeminiLLMModel,
             LLMProviderName,
             LocalLLMBackend,
             OpenRouterCredentialSource,
@@ -1124,6 +1246,7 @@ class ApplicationControlOwner:
             "stt.provider": [item.value for item in STTProviderName],
             "peer_stt.provider": [item.value for item in STTProviderName],
             "stt.cloud_free_tier_providers": [item.value for item in CLOUD_FREE_TIER_STT_PROVIDERS],
+            "stt.custom.realtime_profile": list(CUSTOM_STT_REALTIME_PROFILES),
             "translation.model": [item.value for item in TranslationModel],
             "translation.connection": {
                 model.value: [
@@ -1146,6 +1269,7 @@ class ApplicationControlOwner:
             "audio.input_device": input_devices,
             "audio.output_device": output_devices,
             "overlay.target": list(OVERLAY_TARGETS),
+            "photo.route": list(PHOTO_ROUTES),
             "overlay.desktop_size": list(DESKTOP_FLET_SIZE_PRESET_ORDER),
             "osc.connection.mode": list(OSC_CONNECTION_MODES),
         }
@@ -1343,7 +1467,6 @@ class ApplicationControlOwner:
                 "openrouter_credential_sources": [
                     item.value for item in OpenRouterCredentialSource
                 ],
-                "gemini_llm_models": [item.value for item in GeminiLLMModel],
                 "deepseek_llm_models": [item.value for item in DeepSeekLLMModel],
                 "local_llm_backends": [item.value for item in LocalLLMBackend],
             },
@@ -1495,18 +1618,20 @@ class ApplicationControlOwner:
                 "events": self.events.delivery_health(),
                 "output": self._output_diagnostic_health(),
             }
-        if arguments:
+        if name == "photo.status":
+            if arguments.keys() - {"refresh"} or type(arguments.get("refresh", False)) is not bool:
+                raise InvalidArgumentsError("photo status accepts only a boolean refresh")
+        elif arguments:
             raise InvalidArgumentsError("query does not accept arguments")
         revision = self._current_revision()
         canonical = self.settings.committed_settings
         base = {"instance_id": self.instance_id, "revision": revision}
         if name == "settings.current":
+            snapshot = canonical_snapshot_values(canonical) if canonical is not None else None
             return {
                 **base,
-                "private_presence": _private_settings_presence(canonical),
-                "settings": (
-                    _redact(canonical_snapshot_values(canonical)) if canonical is not None else None
-                ),
+                "private_presence": _private_settings_presence(snapshot),
+                "settings": _redact(snapshot),
             }
         if name == "settings.choices":
             return await self._settings_choice_catalog(base, canonical)
@@ -1555,9 +1680,13 @@ class ApplicationControlOwner:
             assets = await self.application.refresh_model_assets()
             return {
                 **base,
-                "state": _json(getattr(owner, "snapshot", None)) if owner is not None else None,
-                "gemma": _json(gemma.snapshot) if gemma is not None else None,
-                "assets": [entry.to_dict() for entry in assets],
+                "state": (
+                    self._snapshot_json(getattr(owner, "snapshot", None))
+                    if owner is not None
+                    else None
+                ),
+                "gemma": self._snapshot_json(gemma.snapshot) if gemma is not None else None,
+                "assets": [self._snapshot_json(entry.to_dict()) for entry in assets],
             }
         if name == "overlay.status":
             output = self.application.output_status()
@@ -1575,8 +1704,16 @@ class ApplicationControlOwner:
                 "ports": self.application.effective_osc_ports(),
                 "output": _json(output["osc"]),
             }
+        if name == "photo.status":
+            status = await self.application.photo_status(refresh=arguments.get("refresh", False))
+            return {
+                **base,
+                **_photo_availability(
+                    canonical.intent.photo if canonical is not None else None, status
+                ),
+            }
         if name == "accounts.status":
-            return {**base, **_accounts_status(self.application)}
+            return {**base, **_accounts_status(self.application, self._retain_diagnostic)}
         if name == "auth.status":
             return {
                 **base,
@@ -1662,7 +1799,14 @@ class ApplicationControlOwner:
             "revision": self._current_revision(),
         }
         if command == "translation.probe":
-            receipt.update(TRANSLATION_PROBE_METADATA)
+            receipt.update(
+                TRANSLATION_PROBE_METADATA,
+                channel=(
+                    arguments.get("channel", "self")
+                    if arguments.get("channel", "self") in ("self", "peer")
+                    else None
+                ),
+            )
         if command == "recognition.probe":
             receipt.update(
                 RECOGNITION_PROBE_METADATA,
@@ -1773,28 +1917,62 @@ class ApplicationControlOwner:
         exception: BaseException | None = None,
         severity: str = "error",
     ) -> dict:
-        runtime_logging = getattr(self.application, "_runtime_logging", None)
-        if runtime_logging is not None:
-            return runtime_logging.emit_failure(
-                diagnostics,
-                disposition=disposition,
-                stage=stage,
-                exception=exception,
-                severity=severity,
-            )
-        return normalize_diagnostic(
+        diagnostic = normalize_diagnostic(
             diagnostics,
             instance_id=self.instance_id,
             severity=severity,
             disposition=disposition,
             stage=stage,
             exception=exception,
+            file_evidence="unavailable",
         )
+        runtime_logging = getattr(self.application, "_runtime_logging", None)
+        if runtime_logging is not None:
+            try:
+                return runtime_logging.emit_failure(
+                    diagnostics,
+                    disposition=disposition,
+                    stage=stage,
+                    exception=exception,
+                    severity=severity,
+                )
+            except Exception:
+                pass
+        return diagnostic
 
-    def _retain_audio_diagnosis(self, result: dict) -> None:
+    def _retain_audio_diagnosis(self, result: dict, operation_id: str, request_id: str) -> None:
         diagnosis = result["diagnosis"]
+
+        def retain_evidence(value: dict) -> None:
+            def retain(source: Mapping, disposition: str) -> dict:
+                diagnostic = deserialize_diagnostics(source)
+                return self._retain_diagnostic(
+                    replace(
+                        diagnostic,
+                        operation_id=diagnostic.operation_id or operation_id,
+                        request_id=diagnostic.request_id or request_id,
+                    ),
+                    disposition=disposition,
+                )
+
+            if isinstance(value.get("diagnostics"), Mapping):
+                value["diagnostics"] = retain(value["diagnostics"], "failed")
+                value["diagnostic_id"] = value["diagnostics"]["diagnostic_id"]
+            for key, disposition in (
+                ("secondary_diagnostics", "degraded"),
+                ("recovery_diagnostics", "recovered"),
+            ):
+                if isinstance(value.get(key), list):
+                    value[key] = [
+                        retain(item, disposition)
+                        for item in value[key]
+                        if isinstance(item, Mapping)
+                    ]
+
+        retain_evidence(diagnosis)
         summaries = []
         for candidate in diagnosis["candidates"]:
+            retain_evidence(candidate)
             route_id = hashlib.sha256(
                 json.dumps(
                     [
@@ -1875,7 +2053,10 @@ class ApplicationControlOwner:
                         "speech_threshold",
                     }
                 )
-                runtime_logging.emit_diagnostic(f"[Capture] {code} {tokens}")
+                try:
+                    runtime_logging.emit_diagnostic(f"[Capture] {code} {tokens}")
+                except Exception:
+                    pass
 
     def _notify_presentation(self, receipt: dict, primary: dict | None = None) -> None:
         try:
@@ -1949,17 +2130,6 @@ class ApplicationControlOwner:
         data["secondary_truncated"] = data["secondary_omitted_count"] > 0
         return data
 
-    def _fail_translation_preparation(self, operation: _Operation) -> None:
-        if not self._open or operation.interrupt_requested:
-            raise asyncio.CancelledError
-        state = self.application.state()
-        operation.receipt.update(
-            status="degraded",
-            reason="translation_preparation_failed",
-            translation_enabled=state.translation_enabled,
-            runtime_ready=state.translation_runtime_ready,
-        )
-
     async def _execute_owned(
         self, command: str, arguments: dict, expected_revision: int | None, operation_id: str
     ) -> None:
@@ -1971,20 +2141,6 @@ class ApplicationControlOwner:
             if operation.interrupt_requested:
                 raise asyncio.CancelledError
             operation.receipt["status"] = "running"
-            translation_enable = (
-                command == "translation.set"
-                and len(arguments) == 1
-                and arguments.get("enabled") is True
-            )
-            preparation = None
-            if translation_enable:
-                if not self._open:
-                    raise asyncio.CancelledError
-                preparation = await self.application.prepare_translation_enable()
-                if preparation is not None and not preparation.ready:
-                    self._fail_translation_preparation(operation)
-                    completed = True
-                    return
             changes = arguments.get("changes", arguments) if command == "settings.apply" else None
             safe_capture_off = command == "capture.set" and arguments.get("enabled") is False
             safe_locale = (
@@ -2015,115 +2171,114 @@ class ApplicationControlOwner:
                 acquired = True
             with self.results.capture(revision=self._current_revision) as captured:
                 deferred = None
-                while True:
-                    refresh_preparation = False
-                    mutation_lock = (
-                        self.runtime_toggle_lock(operation.runtime_toggle)
-                        if operation.runtime_toggle is not None
-                        else asyncio.Lock() if independent_stop else self._lock
-                    )
-                    async with mutation_lock:
-                        if not self._open and command != "app.stop":
-                            raise asyncio.CancelledError
-                        if not independent_stop and operation.runtime_toggle is None:
-                            self._lock_owner = asyncio.current_task()
-                        revision = self._current_revision()
-                        if expected_revision is not None and expected_revision != revision:
-                            operation.receipt.update(
-                                status="rejected",
-                                error={"code": "revision_conflict", "current_revision": revision},
-                            )
-                        elif operation.runtime_toggle is not None and (
-                            not self.runtime_toggle_is_current(operation.runtime_toggle)
-                        ):
-                            raise asyncio.CancelledError
-                        elif translation_enable and (
-                            self.application.translation_preparation_needs_refresh(preparation)
-                        ):
-                            refresh_preparation = True
-                        elif command == "models.install":
-                            _validate_command_args(
-                                command, arguments, locale_choices=self.locale_choices
-                            )
-                            if self.provisioning() is None:
-                                result = {
-                                    "status": "failed",
-                                    "error": {"code": "model_owner_unavailable"},
-                                }
-                            else:
-                                deferred = (
-                                    "install",
-                                    self._start_model_install(arguments, operation_id),
-                                )
-                        elif command == "audio.diagnose":
-                            _validate_command_args(
-                                command, arguments, locale_choices=self.locale_choices
-                            )
-                            deferred = ("audio_diagnose", None)
-                        elif command == "translation.probe":
-                            _validate_command_args(
-                                command, arguments, locale_choices=self.locale_choices
-                            )
-                            deferred = ("probe", None)
-                        elif command == "recognition.probe":
-                            _validate_command_args(
-                                command, arguments, locale_choices=self.locale_choices
-                            )
-                            deferred = ("recognition_probe", arguments["channel"])
-                        elif command == "text.submit":
-                            _validate_command_args(
-                                command, arguments, locale_choices=self.locale_choices
-                            )
-                            if (
-                                not isinstance(arguments["text"], str)
-                                or not arguments["text"].strip()
-                            ):
-                                raise InvalidArgumentsError("text must be non-empty")
-                            deferred = ("text", arguments["text"])
-                        elif operation.runtime_toggle is not None:
-                            result = await self.run_runtime_toggle(
-                                operation.runtime_toggle,
-                                lambda: (
-                                    self._dispatch(
-                                        command,
-                                        arguments,
-                                        operation_id=operation_id,
-                                        translation_preparation=preparation,
-                                    )
-                                    if preparation is not None
-                                    else self._dispatch(
-                                        command, arguments, operation_id=operation_id
-                                    )
-                                ),
-                            )
-                        elif preparation is not None:
-                            result = await self._dispatch(
-                                command,
-                                arguments,
-                                operation_id=operation_id,
-                                translation_preparation=preparation,
-                            )
+                mutation_lock = (
+                    self.runtime_toggle_lock(operation.runtime_toggle)
+                    if operation.runtime_toggle is not None
+                    else asyncio.Lock() if independent_stop else self._lock
+                )
+                async with mutation_lock:
+                    if not self._open and command != "app.stop":
+                        raise asyncio.CancelledError
+                    if not independent_stop and operation.runtime_toggle is None:
+                        self._lock_owner = asyncio.current_task()
+                    revision = self._current_revision()
+                    if expected_revision is not None and expected_revision != revision:
+                        operation.receipt.update(
+                            status="rejected",
+                            error={"code": "revision_conflict", "current_revision": revision},
+                        )
+                    elif operation.runtime_toggle is not None and (
+                        not self.runtime_toggle_is_current(operation.runtime_toggle)
+                    ):
+                        raise asyncio.CancelledError
+                    elif command == "models.install":
+                        _validate_command_args(
+                            command, arguments, locale_choices=self.locale_choices
+                        )
+                        if self.provisioning() is None:
+                            result = {
+                                "status": "failed",
+                                "error": {"code": "model_owner_unavailable"},
+                            }
                         else:
-                            result = await self._dispatch(
-                                command, arguments, operation_id=operation_id
+                            deferred = (
+                                "install",
+                                self._start_model_install(arguments, operation_id),
                             )
-                        if self._lock_owner is asyncio.current_task():
-                            self._lock_owner = None
-                    if not refresh_preparation:
-                        break
-                    if acquired:
-                        resource_lock.release()
-                        acquired = False
-                    preparation = await self.application.prepare_translation_enable(
-                        preparation.intent_revision if preparation is not None else None
-                    )
-                    if preparation is not None and not preparation.ready:
-                        self._fail_translation_preparation(operation)
-                        completed = True
-                        return
-                    if resource_lock is not None:
-                        await resource_lock.acquire()
-                        acquired = True
+                    elif command == "audio.diagnose":
+                        _validate_command_args(
+                            command, arguments, locale_choices=self.locale_choices
+                        )
+                        deferred = ("audio_diagnose", None)
+                    elif command == "translation.probe":
+                        _validate_command_args(
+                            command, arguments, locale_choices=self.locale_choices
+                        )
+                        channel = arguments.get("channel", "self")
+                        configuration = getattr(
+                            self.pipeline, "translation_runtime_configuration", None
+                        )
+                        if configuration is not None:
+                            languages = configuration.snapshot().value
+                            if channel == "peer":
+                                source_language = (
+                                    languages.peer_source_language or languages.source_language
+                                )
+                                target_languages = (
+                                    languages.peer_target_language or languages.target_language,
+                                )
+                            else:
+                                source_language = languages.source_language
+                                target_languages = languages.self_target_languages
+                        else:
+                            canonical = self.application.compatibility_settings()
+                            languages = canonical.intent.languages if canonical else None
+                            if channel == "peer":
+                                source_language = (
+                                    languages.effective_peer_source if languages else None
+                                )
+                                target_languages = (
+                                    (languages.effective_peer_target,) if languages else ()
+                                )
+                            else:
+                                source_language = languages.source_language if languages else None
+                                target_languages = (
+                                    tuple(
+                                        language
+                                        for language in (
+                                            languages.target_language,
+                                            languages.secondary_target_language,
+                                        )
+                                        if language
+                                    )
+                                    if languages
+                                    else ()
+                                )
+                        operation.receipt.update(
+                            translation_probe_direction(source_language, target_languages)
+                        )
+                        deferred = ("probe", (source_language, target_languages, channel))
+                    elif command == "recognition.probe":
+                        _validate_command_args(
+                            command, arguments, locale_choices=self.locale_choices
+                        )
+                        deferred = ("recognition_probe", arguments["channel"])
+                    elif command == "text.submit":
+                        _validate_command_args(
+                            command, arguments, locale_choices=self.locale_choices
+                        )
+                        if not isinstance(arguments["text"], str) or not arguments["text"].strip():
+                            raise InvalidArgumentsError("text must be non-empty")
+                        deferred = ("text", arguments["text"])
+                    elif operation.runtime_toggle is not None:
+                        result = await self.run_runtime_toggle(
+                            operation.runtime_toggle,
+                            lambda: self._dispatch(command, arguments, operation_id=operation_id),
+                        )
+                    else:
+                        result = await self._dispatch(command, arguments, operation_id=operation_id)
+                    if self._lock_owner is asyncio.current_task():
+                        self._lock_owner = None
                 if operation.receipt["status"] != "rejected":
                     if deferred is not None:
                         if not self._open:
@@ -2134,10 +2289,15 @@ class ApplicationControlOwner:
                             result = await self.application.diagnose_audio(
                                 admission_revision=operation.audio_test_revision
                             )
-                            self._retain_audio_diagnosis(result)
+                            self._retain_audio_diagnosis(
+                                result, operation_id, operation.receipt["request_id"]
+                            )
                         elif deferred[0] == "probe":
                             result = await run_translation_probe(
-                                lambda: getattr(self.pipeline, "llm_runtime", None)
+                                lambda: getattr(self.pipeline, "llm_runtime", None),
+                                source_language=deferred[1][0],
+                                target_languages=deferred[1][1],
+                                channel=deferred[1][2],
                             )
                         elif deferred[0] == "recognition_probe":
                             result = await run_recognition_probe(
@@ -2195,6 +2355,25 @@ class ApplicationControlOwner:
                             }
                     operation.receipt.update(status=status, revision=self._current_revision())
                     if isinstance(result, dict):
+                        result = _json(
+                            result,
+                            diagnostic_projector=lambda diagnostic, disposition: (
+                                self._retain_diagnostic(
+                                    replace(
+                                        diagnostic,
+                                        operation_id=diagnostic.operation_id or operation_id,
+                                        request_id=diagnostic.request_id
+                                        or operation.receipt["request_id"],
+                                    ),
+                                    disposition=disposition,
+                                )
+                            ),
+                            diagnostic_disposition=(
+                                status
+                                if status in {"failed", "degraded", "cancelled"}
+                                else "unknown"
+                            ),
+                        )
                         operation.receipt.update({k: v for k, v in result.items() if k != "status"})
                         if "status" in result and result["status"] != "applied":
                             operation.receipt["status"] = result["status"]
@@ -2219,7 +2398,7 @@ class ApplicationControlOwner:
                 operation.receipt.update(
                     {key: value for key, value in result.items() if key != "status"}
                 )
-                self._retain_audio_diagnosis(result)
+                self._retain_audio_diagnosis(result, operation_id, operation.receipt["request_id"])
         except PeerCaptureTargetUnavailable:
             operation.receipt.update(
                 status="action_required", error={"code": "capture_target_unavailable"}
@@ -2240,18 +2419,29 @@ class ApplicationControlOwner:
             )
             if owning_cause is not None:
                 operation.receipt["cause_diagnostics"] = owning_cause
-            diagnostics = ErrorDiagnostics(
-                component="application_control",
-                operation=command,
-                code="application_operation_failed",
-                category="unknown",
+            secondaries = tuple(
+                item
+                for item in getattr(exc, "secondary_diagnostics", ())
+                if isinstance(item, ErrorDiagnostics)
+            )
+            if secondaries:
+                operation.receipt["secondary_diagnostics"] = [
+                    self._retain_diagnostic(item, disposition="degraded")
+                    for item in secondaries[:4]
+                ]
+                operation.receipt["secondary_omitted_count"] = max(0, len(secondaries) - 4)
+                operation.receipt["secondary_truncated"] = len(secondaries) > 4
+            diagnostics = replace(
+                exception_diagnostics(
+                    exc,
+                    component="application_control",
+                    operation=command,
+                    code="application_operation_failed",
+                    category="unknown",
+                ),
                 visibility=(
                     "diagnostic_only" if owning_cause is not None else DIAGNOSTIC_VISIBILITY_BASIC
                 ),
-                content_policy=CONTENT_POLICY_METADATA_ONLY,
-                status_code=None,
-                retry_after_ms=None,
-                fields={},
                 operation_id=operation_id,
                 request_id=operation.receipt["request_id"],
                 cause_id=owning_cause["diagnostic_id"] if owning_cause is not None else None,
@@ -2306,6 +2496,29 @@ class ApplicationControlOwner:
                         transaction, operation.receipt["status"]
                     )
                 operation.receipt["revision"] = captured.committed_revision
+            if captured is not None and (
+                captured.secondary_diagnostics or captured.secondary_omitted_count
+            ):
+                if "transaction" in operation.receipt and captured.current is not None:
+                    operation.receipt["transaction"] = self._transaction_receipt(
+                        captured.current, operation.receipt["status"]
+                    )
+                else:
+                    retained = list(operation.receipt.get("secondary_diagnostics", ()))
+                    known_ids = {item["diagnostic_id"] for item in retained}
+                    retained.extend(
+                        self._retain_diagnostic(item, disposition="degraded")
+                        for item in captured.secondary_diagnostics
+                        if item.diagnostic_id not in known_ids
+                    )
+                    omitted = (
+                        operation.receipt.get("secondary_omitted_count", 0)
+                        + captured.secondary_omitted_count
+                        + max(0, len(retained) - 4)
+                    )
+                    operation.receipt["secondary_diagnostics"] = retained[:4]
+                    operation.receipt["secondary_omitted_count"] = omitted
+                    operation.receipt["secondary_truncated"] = omitted > 0
             if (
                 command in {"translation.probe", "recognition.probe", "audio.diagnose"}
                 and not self._open
@@ -2380,6 +2593,9 @@ class ApplicationControlOwner:
                 "status": "cancelled" if error.failure_code == "cancelled" else "failed",
                 "error": {"code": error.failure_code},
                 "asset": current.to_dict() if current is not None else None,
+                "diagnostics": error.failure_diagnostics,
+                "diagnostic_id": error.failure_diagnostics.diagnostic_id,
+                "secondary_diagnostics": list(error.secondary_diagnostics),
             }
         return {"status": "applied", "asset": entry.to_dict()}
 
@@ -2422,8 +2638,12 @@ class ApplicationControlOwner:
                 if result.cancelled
                 else "degraded" if result.failed_model_ids else "applied"
             ),
-            "models": _json(result.snapshot),
-            "failed_model_ids": list(result.failed_model_ids),
+            "models": result.snapshot,
+            **{
+                item.name: getattr(result, item.name)
+                for item in fields(result)
+                if item.name not in {"request", "snapshot", "cancelled"}
+            },
         }
 
     async def _dispatch(
@@ -2432,7 +2652,6 @@ class ApplicationControlOwner:
         args: dict,
         *,
         operation_id: str,
-        translation_preparation: TranslationEnablePreparation | None = None,
     ) -> object:
         app = self.application
         _validate_command_args(command, args, locale_choices=self.locale_choices)
@@ -2518,12 +2737,7 @@ class ApplicationControlOwner:
                     continue
         if command == "translation.set":
             enabled = _boolean(args, "enabled")
-            if translation_preparation is None:
-                await app.set_translation_enabled(enabled, allow_authorization=False)
-            else:
-                await app.set_translation_enabled(
-                    enabled, allow_authorization=False, preparation=translation_preparation
-                )
+            await app.set_translation_enabled(enabled, allow_authorization=False)
             state = app.state()
             matched = state.translation_enabled == enabled and (
                 not enabled or state.translation_runtime_ready is True
@@ -2587,7 +2801,16 @@ class ApplicationControlOwner:
                 raise PeerCaptureTargetUnavailable("audio target is unavailable")
             return await app.apply_loopback_capture_option(value)
         if command == "audio.retry":
+            components = getattr(self.pipeline, "current", None)
+            peer_capture = components.peer_capture if components is not None else None
+            if peer_capture is None or peer_capture.snapshot.retry_available is not True:
+                return {"status": "rejected", "reason": "no_faulted_process_capture"}
             return await app.retry_peer_process_capture()
+        if command == "accounts.managed.refresh":
+            refresh = getattr(app, "refresh_managed_account_usage", None)
+            if not callable(refresh):
+                return {"status": "failed", "error": {"code": "managed_account_unavailable"}}
+            return await refresh()
         if command == "settings.apply":
             return await self._apply_fields(args)
         if command == "provider.apply":
@@ -3037,7 +3260,7 @@ class ApplicationControlOwner:
             )
             or (
                 provider == "openrouter"
-                and connection == "openrouter"
+                and connection in {"openrouter", "openrouter_korea"}
                 and translation.openrouter_selected_source == "byok"
             )
         )
@@ -3513,6 +3736,9 @@ def _validate_command_args(command: str, args: dict, *, locale_choices: tuple[st
     ):
         raise InvalidArgumentsError("directory must be a non-empty string")
 
+    if command == "translation.probe" and "channel" in args:
+        if type(args["channel"]) is not str or args["channel"] not in {"self", "peer"}:
+            raise InvalidArgumentsError("channel must be self or peer")
     if command == "recognition.probe":
         if type(args["channel"]) is not str or args["channel"] not in {"self", "peer"}:
             raise InvalidArgumentsError("channel must be self or peer")
@@ -3742,6 +3968,8 @@ def _validate_settings_field(
     elif name == "stt.cloud_free_tier_providers":
         allowed = {item.value for item in CLOUD_FREE_TIER_STT_PROVIDERS}
         valid = bool(value) and len(value) == len(set(value)) and set(value) <= allowed
+    elif name == "stt.custom.realtime_profile":
+        valid = value in CUSTOM_STT_REALTIME_PROFILES
     elif name == "translation.model":
         valid = value in {item.value for item in TranslationModel}
     elif name == "translation.connection":
@@ -3766,6 +3994,8 @@ def _validate_settings_field(
         valid = value == "" or (parsed is not None and parsed[0] == name.split(".")[2])
     elif name == "overlay.target":
         valid = value in OVERLAY_TARGETS
+    elif name == "photo.route":
+        valid = value in PHOTO_ROUTES
     elif name == "overlay.desktop_size":
         valid = value in DESKTOP_FLET_SIZE_PRESET_ORDER
     elif name == "overlay.background_alpha":

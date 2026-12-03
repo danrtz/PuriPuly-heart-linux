@@ -93,10 +93,9 @@ class TranslationSelectionSnapshot:
 @dataclass(frozen=True, slots=True)
 class ProviderVerificationSnapshot:
     deepgram: bool
-    gemini_transcribe: bool
+    gemini: bool
     elevenlabs_scribe: bool
     soniox: bool
-    google: bool
     openrouter: bool
     openai: bool
     deepseek: bool
@@ -110,6 +109,7 @@ class ProviderSettingsSnapshot:
     peer_stt_provider: STTProviderName
     cloud_free_tier_providers: tuple[STTProviderName, ...]
     soniox_speaker_diarization_enabled: bool
+    scribe_speaker_diarization_enabled: bool
     llm_provider: LLMProviderName
     translation: TranslationSelectionSnapshot
     stt_gpu_device_id: str
@@ -122,6 +122,7 @@ class ProviderSettingsSnapshot:
     custom_stt_endpoint: str
     custom_stt_model: str
     custom_stt_extra_json: str
+    custom_stt_realtime_profile: str
     openrouter_llm_model: OpenRouterLLMModel
     openrouter_selected_source: OpenRouterCredentialSource
     openrouter_selection_alias: OpenRouterSelectionAlias | None
@@ -152,6 +153,9 @@ class GeneralSettingsSnapshot:
     telemetry_enabled: bool
     peer_expected_languages: tuple[str, ...]
     high_priority: bool = False
+    photo_enabled: bool = True
+    photo_route: str = "managed"
+    photo_delete_translated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +187,7 @@ class OverlaySettingsSnapshot:
     desktop_swap_caption_languages: bool
     calibration: OverlayCalibrationSnapshot
     japanese_furigana: bool = False
+    vr_compatibility_mode: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,6 +262,28 @@ class ClipboardSettingsIntent:
 
 
 @dataclass(frozen=True, slots=True)
+class PhotoEnabledSettingsIntent:
+    enabled: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PhotoRouteSettingsIntent:
+    route: str
+
+
+@dataclass(frozen=True, slots=True)
+class PhotoDeleteTranslatedSettingsIntent:
+    enabled: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PhotoStatusSnapshot:
+    route: str | None
+    remaining: int | None = None
+    allowance: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class PeerExpectedLanguagesIntent:
     languages: tuple[str, ...]
     recent_languages: tuple[str, ...] | None = None
@@ -271,6 +298,7 @@ class CustomVocabularySettingsIntent:
 @dataclass(frozen=True, slots=True)
 class OverlayTargetSettingsIntent:
     target: str
+    vr_compatibility_mode: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,6 +313,11 @@ class OverlayPeerOriginalSettingsIntent:
 
 @dataclass(frozen=True, slots=True)
 class OverlayFuriganaSettingsIntent:
+    enabled: bool
+
+
+@dataclass(frozen=True, slots=True)
+class OverlayVrCompatibilitySettingsIntent:
     enabled: bool
 
 
@@ -326,12 +359,16 @@ ImmediateSettingsIntent: TypeAlias = (
     | ActivationNoticeSettingsIntent
     | ClipboardSettingsIntent
     | HighPrioritySettingsIntent
+    | PhotoEnabledSettingsIntent
+    | PhotoRouteSettingsIntent
+    | PhotoDeleteTranslatedSettingsIntent
     | PeerExpectedLanguagesIntent
     | CustomVocabularySettingsIntent
     | OverlayTargetSettingsIntent
     | OverlayTranslationSettingsIntent
     | OverlayPeerOriginalSettingsIntent
     | OverlayFuriganaSettingsIntent
+    | OverlayVrCompatibilitySettingsIntent
     | DesktopOverlayBackgroundAlphaIntent
     | DesktopOverlaySwapCaptionLanguagesIntent
     | DesktopOverlaySizeIntent
@@ -352,6 +389,11 @@ class CloudFreeTierProvidersEdit:
 
 @dataclass(frozen=True, slots=True)
 class SonioxSpeakerDiarizationEdit:
+    enabled: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ScribeSpeakerDiarizationEdit:
     enabled: bool
 
 
@@ -427,6 +469,11 @@ class CustomSttExtraEdit:
 
 
 @dataclass(frozen=True, slots=True)
+class CustomSttRealtimeProfileEdit:
+    profile: str
+
+
+@dataclass(frozen=True, slots=True)
 class SystemPromptEdit:
     value: str
 
@@ -435,6 +482,7 @@ ProviderSettingsEdit: TypeAlias = (
     SelfSttProviderEdit
     | CloudFreeTierProvidersEdit
     | SonioxSpeakerDiarizationEdit
+    | ScribeSpeakerDiarizationEdit
     | PeerSttProviderEdit
     | SttGpuDeviceEdit
     | LlmGpuDeviceEdit
@@ -449,6 +497,7 @@ ProviderSettingsEdit: TypeAlias = (
     | CustomSttEndpointEdit
     | CustomSttModelEdit
     | CustomSttExtraEdit
+    | CustomSttRealtimeProfileEdit
     | SystemPromptEdit
 )
 
@@ -480,11 +529,13 @@ __all__ = [
     "AudioSettingsIntent",
     "ChatboxSourceSettingsIntent",
     "CloudFreeTierProvidersEdit",
+    "ScribeSpeakerDiarizationEdit",
     "SonioxSpeakerDiarizationEdit",
     "ClipboardSettingsIntent",
     "CustomSttEndpointEdit",
     "CustomSttExtraEdit",
     "CustomSttModelEdit",
+    "CustomSttRealtimeProfileEdit",
     "CustomVocabularySettingsIntent",
     "DesktopAudioOutputSettingsIntent",
     "DesktopOverlayBackgroundAlphaIntent",
@@ -508,11 +559,16 @@ __all__ = [
     "OverlaySettingsSnapshot",
     "OverlayTargetSettingsIntent",
     "OverlayTranslationSettingsIntent",
+    "OverlayVrCompatibilitySettingsIntent",
     "PeerExpectedLanguagesIntent",
     "PeerSttProviderEdit",
     "PeerVadHangoverIntent",
     "PeerVadPreRollIntent",
     "PeerVadSpeechThresholdIntent",
+    "PhotoDeleteTranslatedSettingsIntent",
+    "PhotoEnabledSettingsIntent",
+    "PhotoRouteSettingsIntent",
+    "PhotoStatusSnapshot",
     "PromptApplyIntent",
     "PromptSettingsSnapshot",
     "ProviderApplyIntent",

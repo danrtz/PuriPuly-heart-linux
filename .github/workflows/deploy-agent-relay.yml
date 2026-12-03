@@ -31,18 +31,20 @@ jobs:
     timeout-minutes: 30
     environment: production
     env:
-      NODE_VERSION: '22.23.4'
+      NODE_VERSION: '22.23.5'
       AGENT_RELAY_CANONICAL_WORKERS_DEV_URL: ${{ vars.AGENT_RELAY_CANONICAL_WORKERS_DEV_URL }}
       REVIEWED_COMMIT: ${{ inputs.reviewed_commit }}
       CONFIRM_PRODUCTION_DEPLOY: ${{ inputs.confirm_production_deploy }}
       AGENT_SERVICE_ENABLED: ${{ vars.AGENT_SERVICE_ENABLED }}
+      PHOTO_SERVICE_ENABLED: ${{ vars.PHOTO_SERVICE_ENABLED }}
+      PHOTO_POLICY: ${{ vars.PHOTO_POLICY }}
       SUPPORT_REPORTS_ENABLED: ${{ vars.SUPPORT_REPORTS_ENABLED }}
       APPLY_MIGRATIONS: ${{ inputs.apply_migrations }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       AGENT_USAGE_D1_DATABASE_ID_PRODUCTION: ${{ secrets.AGENT_USAGE_D1_DATABASE_ID_PRODUCTION }}
       BROKER_D1_DATABASE_ID_PRODUCTION: ${{ secrets.BROKER_D1_DATABASE_ID_PRODUCTION }}
-      RELAY_SCHEMA_QUERY: SELECT 'migration' AS kind, name, '' AS table_name FROM d1_migrations UNION ALL SELECT 'column', p.name, s.name FROM sqlite_schema AS s JOIN pragma_table_info(s.name) AS p WHERE s.type = 'table' AND s.name IN ('usage_daily', 'support_daily', 'prompt_turns', 'request_slots', 'protocol_daily');
+      RELAY_SCHEMA_QUERY: SELECT 'migration' AS kind, name, '' AS table_name FROM d1_migrations UNION ALL SELECT 'column', p.name, s.name FROM sqlite_schema AS s JOIN pragma_table_info(s.name) AS p WHERE s.type = 'table' AND s.name IN ('usage_daily', 'support_daily', 'prompt_turns', 'request_slots', 'protocol_daily', 'photo_admissions', 'terra_daily');
       WRANGLER_SEND_METRICS: 'false'
       CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV: 'false'
     steps:
@@ -59,13 +61,13 @@ jobs:
           run_install: false
 
       - name: Setup Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
 
       - name: Guard manual dev deployment and exact reviewed source
-        run: node agent-relay/operations/prepare-deployment.mjs guard
+        run: node services/agent-relay/operations/prepare-deployment.mjs guard
 
       - name: Select isolated temporary deployment directory
         run: |
@@ -79,11 +81,15 @@ jobs:
         timeout-minutes: 3
         env:
           PURI_TOKEN_SECRET_PRODUCTION: ${{ secrets.PURI_TOKEN_SECRET_PRODUCTION }}
-        run: node agent-relay/operations/prepare-deployment.mjs prepare "$DEPLOY_DIR"
+        run: node services/agent-relay/operations/prepare-deployment.mjs prepare "$DEPLOY_DIR"
+
+      - name: Verify production Cloudflare target and domain ownership
+        timeout-minutes: 2
+        run: node services/worker-deployment.mjs relay
 
       - name: Require initialized relay database
         timeout-minutes: 3
-        working-directory: agent-relay
+        working-directory: services/agent-relay
         run: |
           pnpm exec wrangler d1 execute AGENT_USAGE_DB --remote --config "$DEPLOY_DIR/wrangler.json" \
             --command "$RELAY_SCHEMA_QUERY" --json > "$DEPLOY_DIR/schema.json"
@@ -92,30 +98,30 @@ jobs:
       - name: Apply explicitly selected relay migrations
         if: inputs.apply_migrations
         timeout-minutes: 5
-        working-directory: agent-relay
+        working-directory: services/agent-relay
         run: pnpm exec wrangler d1 migrations apply AGENT_USAGE_DB --remote --config "$DEPLOY_DIR/wrangler.json"
 
       - name: Require deploy-ready relay schema
         timeout-minutes: 3
-        working-directory: agent-relay
+        working-directory: services/agent-relay
         run: |
           pnpm exec wrangler d1 execute AGENT_USAGE_DB --remote --config "$DEPLOY_DIR/wrangler.json" \
             --command "$RELAY_SCHEMA_QUERY" --json > "$DEPLOY_DIR/schema.json"
           node operations/prepare-deployment.mjs schema "$DEPLOY_DIR/schema.json"
 
-      - name: Deploy canonical workers.dev relay
+      - name: Deploy canonical relay worker
         timeout-minutes: 5
-        working-directory: agent-relay
+        working-directory: services/agent-relay
         run: >-
           pnpm exec wrangler deploy --keep-vars --config "$DEPLOY_DIR/wrangler.json"
           --experimental-provision=false --experimental-auto-create=false --no-autoconfig
           --tag "$GITHUB_SHA" --message "Reviewed source $GITHUB_SHA; run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT"
 
       - name: Smoke endpoint authentication and protocol rejection without model calls
-        timeout-minutes: 3
+        timeout-minutes: 5
         env:
           PURI_TOKEN_SECRET_PRODUCTION: ${{ secrets.PURI_TOKEN_SECRET_PRODUCTION }}
-        run: node agent-relay/operations/smoke-deployment.mjs
+        run: node services/agent-relay/operations/smoke-deployment.mjs
 
       - name: Remove ephemeral deployment files
         if: always()

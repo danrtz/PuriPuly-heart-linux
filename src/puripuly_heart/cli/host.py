@@ -2,14 +2,57 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import secrets
 import uuid
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from puripuly_heart.cli.transport import ControlServer
-from puripuly_heart.core.owned_thread import run_owned_thread_call
+from puripuly_heart.core.diagnostics import (
+    emit_failure,
+    exception_diagnostics,
+    serialize_diagnostics,
+)
+from puripuly_heart.core.messages import ErrorDiagnostics
+from puripuly_heart.core.owned_thread import run_owned_thread_call, wait_for_owned_future
+
+logger = logging.getLogger(__name__)
+
+
+def _record_failure(exception: BaseException, operation: str) -> ErrorDiagnostics:
+    diagnostics = getattr(exception, "failure_diagnostics", None)
+    if isinstance(diagnostics, ErrorDiagnostics):
+        return diagnostics
+    diagnostics = exception_diagnostics(
+        exception, component="control.host", operation=operation, code="control_host_failed"
+    )
+    exception.failure_diagnostics = diagnostics
+    emit_failure(
+        logger,
+        diagnostics,
+        severity="info" if isinstance(exception, asyncio.CancelledError) else "error",
+        disposition="cancelled" if isinstance(exception, asyncio.CancelledError) else "failed",
+    )
+    return diagnostics
+
+
+def _retain_secondary(primary: BaseException, secondary: BaseException, operation: str) -> None:
+    diagnostics = getattr(primary, "failure_diagnostics", None)
+    if not isinstance(diagnostics, ErrorDiagnostics):
+        diagnostics = _record_failure(primary, operation)
+    cleanup = getattr(secondary, "failure_diagnostics", None)
+    if not isinstance(cleanup, ErrorDiagnostics):
+        cleanup = exception_diagnostics(
+            secondary, component="control.host", operation=operation, code="control_host_failed"
+        )
+    cleanup = replace(cleanup, cause_id=diagnostics.diagnostic_id)
+    secondary.failure_diagnostics = cleanup
+    emit_failure(logger, cleanup, severity="warning", disposition="degraded")
+    primary.failure_diagnostics = replace(diagnostics, causes=(*diagnostics.causes, cleanup))
 
 
 class HostedApplication:
@@ -23,6 +66,7 @@ class HostedApplication:
         self.server = ControlServer(self.control, instance_id=self.instance_id, token=self.token)
         self._endpoint_lock = asyncio.Lock()
         self._closing = False
+        self._failed_start_cleanup: asyncio.Task[None] | None = None
         from puripuly_heart.app.services.application_shutdown import application_shutdown_callback
         from puripuly_heart.core.lifecycle import (
             SHUTDOWN_PHASE_CLOSE_LOGGING_DIAGNOSTICS,
@@ -50,19 +94,65 @@ class HostedApplication:
         self._closing = True
         self.server.freeze()
 
-    async def _close_endpoint(self) -> None:
+    async def _close_endpoint(self, *, release_lease: bool = True) -> None:
         self._freeze_ingress()
         async with self._endpoint_lock:
+            if release_lease and self._failed_start_cleanup is not None:
+                return
+            primary: BaseException | None = None
             try:
                 await self.server.close()
+            except BaseException as exc:
+                primary = exc
+                _record_failure(exc, "endpoint_close")
+                raise
             finally:
-                self.lease.close()
+                try:
+                    if not release_lease:
+                        self.lease.unpublish()
+                    elif self._failed_start_cleanup is None:
+                        self.lease.close()
+                except BaseException as exc:
+                    if primary is None:
+                        _record_failure(exc, "endpoint_close")
+                        raise
+                    _retain_secondary(primary, exc, "endpoint_close")
 
-    async def start(self) -> None:
+    async def _drain_failed_start(
+        self,
+        primary: BaseException,
+        report_failure: Callable[[BaseException], None] | None,
+    ) -> None:
+        try:
+            await self._close_endpoint(release_lease=False)
+        except BaseException as cleanup:
+            _retain_secondary(primary, cleanup, "endpoint_close")
+        if report_failure is not None:
+            try:
+                report_failure(primary)
+            except BaseException as cleanup:
+                _retain_secondary(primary, cleanup, "readiness")
+        try:
+            lifecycle = self.boundary.application_lifecycle()
+            lifecycle.set_primary_failure(primary.failure_diagnostics.diagnostic_id)
+            await lifecycle.shutdown()
+        except BaseException as cleanup:
+            _retain_secondary(primary, cleanup, "host_close")
+        finally:
+            try:
+                self.lease.close()
+            except BaseException as cleanup:
+                _retain_secondary(primary, cleanup, "endpoint_close")
+
+    async def start(self, *, report_failure: Callable[[BaseException], None] | None = None) -> None:
+        runtime_started = False
         try:
             if self._closing:
                 raise asyncio.CancelledError
             await self.boundary.start()
+            runtime_started = True
+            lifecycle = self.boundary.application_lifecycle()
+            lifecycle.set_cleanup_settlement_required(True)
             async with self._endpoint_lock:
                 if self._closing:
                     raise asyncio.CancelledError
@@ -76,8 +166,24 @@ class HostedApplication:
                 )
                 if self._closing:
                     raise asyncio.CancelledError
-        except BaseException:
-            await self._close_endpoint()
+                lifecycle.set_cleanup_settlement_required(False)
+        except BaseException as exc:
+            _record_failure(exc, "host_start")
+            if runtime_started:
+                self._freeze_ingress()
+                self._failed_start_cleanup = asyncio.create_task(
+                    self._drain_failed_start(exc, report_failure),
+                    name="control-host-startup-cleanup",
+                )
+                try:
+                    await wait_for_owned_future(self._failed_start_cleanup)
+                except asyncio.CancelledError:
+                    pass
+            else:
+                try:
+                    await self._close_endpoint()
+                except BaseException as cleanup:
+                    _retain_secondary(exc, cleanup, "endpoint_close")
             raise
 
     async def wait_for_stop(self) -> None:
@@ -87,12 +193,25 @@ class HostedApplication:
         await self.server.wait_for_idle()
 
     async def close(self) -> None:
+        if self._failed_start_cleanup is not None:
+            await wait_for_owned_future(self._failed_start_cleanup)
+            return
         self._freeze_ingress()
         self.control.freeze_ingress()
+        primary: BaseException | None = None
         try:
             await self.boundary.stop()
+        except BaseException as exc:
+            primary = exc
+            _record_failure(exc, "host_close")
+            raise
         finally:
-            await self._close_endpoint()
+            try:
+                await self._close_endpoint()
+            except BaseException as cleanup:
+                if primary is None:
+                    raise
+                _retain_secondary(primary, cleanup, "endpoint_close")
 
 
 async def run_headless(config_path: Path, *, ready_file: Path | None = None) -> int:
@@ -106,26 +225,53 @@ async def run_headless(config_path: Path, *, ready_file: Path | None = None) -> 
 
     lease = acquire(config_path)
     host: HostedApplication | None = None
+    primary: BaseException | None = None
+    failure_reported = False
+
+    def report_failure(exc: BaseException) -> None:
+        nonlocal failure_reported
+        diagnostics = _record_failure(exc, "host_start")
+        if ready_file is None or failure_reported:
+            return
+        failure_reported = True
+        try:
+            _write_ready(
+                ready_file,
+                {
+                    "state": "failed",
+                    "reason": type(exc).__name__,
+                    "diagnostics": serialize_diagnostics(diagnostics),
+                },
+            )
+        except BaseException as cleanup:
+            _retain_secondary(exc, cleanup, "readiness")
+
     try:
         boundary = compose_headless_application(config_path)
         host = HostedApplication(boundary, lease)
-        await host.start()
+        await host.start(report_failure=report_failure)
         if ready_file is not None:
             _write_ready(ready_file, {"state": "ready", "instance_id": host.instance_id})
         await host.wait_for_stop()
         return 0
     except BaseException as exc:
-        if ready_file is not None:
-            _write_ready(ready_file, {"state": "failed", "reason": type(exc).__name__})
+        primary = exc
+        report_failure(exc)
         raise
     finally:
-        if host is not None:
-            await host.close()
-        else:
-            lease.close()
+        try:
+            if host is not None:
+                await host.close()
+            else:
+                lease.close()
+        except BaseException as cleanup:
+            if primary is None:
+                _record_failure(cleanup, "host_close")
+                raise
+            _retain_secondary(primary, cleanup, "host_close")
 
 
-def _write_ready(path: Path, status: dict[str, str]) -> None:
+def _write_ready(path: Path, status: dict[str, object]) -> None:
     pending = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     pending.write_text(json.dumps(status), encoding="utf-8")
     pending.replace(path)
@@ -161,16 +307,22 @@ class GuiControlBoundary:
         await self._close_host()
 
 
-def gui_control_factory(factory: Any) -> Any:
+def gui_control_factory(factory: Any, lease: Any | None = None) -> Any:
+    pending = [] if lease is None else [lease]
+
     def compose(*, config_path: Path, **kwargs: Any) -> GuiControlBoundary:
         from puripuly_heart.core.control_instance import acquire
 
-        lease = acquire(config_path)
+        lease = pending.pop() if pending else acquire(config_path)
         try:
             boundary = factory(config_path=config_path, **kwargs)
             return GuiControlBoundary(boundary, lease)
-        except BaseException:
-            lease.close()
+        except BaseException as exc:
+            _record_failure(exc, "host_start")
+            try:
+                lease.close()
+            except BaseException as cleanup:
+                _retain_secondary(exc, cleanup, "endpoint_close")
             raise
 
     return compose

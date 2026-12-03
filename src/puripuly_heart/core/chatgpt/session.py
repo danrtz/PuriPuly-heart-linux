@@ -22,7 +22,7 @@ from puripuly_heart.core.chatgpt.oauth import (
     revoke_refresh_token,
     token_set_from_response,
 )
-from puripuly_heart.core.diagnostics import emit_failure, safe_exception_fields
+from puripuly_heart.core.diagnostics import emit_failure, exception_diagnostics
 from puripuly_heart.core.messages import ErrorDiagnostics
 from puripuly_heart.core.owned_thread import run_owned_thread_call
 from puripuly_heart.core.storage.secrets import SecretStore
@@ -41,36 +41,42 @@ def _session_diagnostics(
     owning = getattr(exception, "diagnostics", None)
     if isinstance(owning, ErrorDiagnostics):
         return replace(owning, fields={**owning.fields, **fields})
+    category = (
+        "network"
+        if code in {"refresh_network_error", "chatgpt_refresh_network_error"}
+        else (
+            "auth"
+            if isinstance(exception, ChatGptAuthError)
+            else (
+                "lifecycle"
+                if isinstance(exception, (TimeoutError, httpx.HTTPError))
+                else "transaction" if isinstance(exception, OSError) else "unknown"
+            )
+        )
+    )
+    if exception is not None:
+        diagnostic = exception_diagnostics(
+            exception,
+            component="chatgpt_session",
+            operation=phase,
+            code=code if code.startswith("chatgpt_") else f"chatgpt_{code}",
+            category=category,
+            fields={"phase": phase, **fields},
+        )
+        return replace(
+            diagnostic,
+            status_code=status_code if status_code is not None else diagnostic.status_code,
+        )
     return ErrorDiagnostics(
         component="chatgpt_session",
         operation=phase,
         code=code if code.startswith("chatgpt_") else f"chatgpt_{code}",
-        category=(
-            "network"
-            if code in {"refresh_network_error", "chatgpt_refresh_network_error"}
-            else (
-                "auth"
-                if isinstance(exception, ChatGptAuthError)
-                else (
-                    "timeout"
-                    if isinstance(exception, (TimeoutError, httpx.TimeoutException))
-                    else (
-                        "network"
-                        if isinstance(exception, httpx.HTTPError)
-                        else "transaction" if isinstance(exception, OSError) else "unknown"
-                    )
-                )
-            )
-        ),
+        category=category,
         visibility="basic",
         content_policy="metadata_only",
         status_code=status_code,
         retry_after_ms=None,
-        fields={
-            "phase": phase,
-            **fields,
-            **(safe_exception_fields(exception) if exception is not None else {}),
-        },
+        fields={"phase": phase, **fields},
     )
 
 
@@ -128,6 +134,7 @@ class ChatGptSession:
     )
     clock: Callable[[], float] = time.time
     refresh_margin_s: float = _REFRESH_MARGIN_S
+    status_changed: Callable[[], None] | None = None
     _tokens: ChatGptTokenSet | None = field(init=False, default=None, repr=False)
     _lock: asyncio.Lock | None = field(init=False, default=None, repr=False)
     _http: httpx.AsyncClient | None = field(init=False, default=None, repr=False)
@@ -163,6 +170,21 @@ class ChatGptSession:
             emit_failure(logger, diagnostics, severity="warning", disposition="degraded")
             return ChatGptSessionStatus(None, None, diagnostics)
 
+    def _notify_status_changed(self) -> None:
+        if self.status_changed is None:
+            return
+        try:
+            self.status_changed()
+        except Exception as exc:
+            emit_failure(
+                logger,
+                _session_diagnostics(
+                    "chatgpt_status_notification_failed", "status_notification", exc
+                ),
+                severity="warning",
+                disposition="degraded",
+            )
+
     def client_id(self) -> str | None:
         return self.secret_store().get(CHATGPT_CLIENT_ID_SECRET) or None
 
@@ -185,9 +207,12 @@ class ChatGptSession:
         tokens: ChatGptTokenSet,
         identity: ChatGptIdentity,
     ) -> None:
-        with self._credential_lock:
-            self._store_sign_in(client_id=client_id, tokens=tokens, identity=identity)
-            self._credential_epoch += 1
+        try:
+            with self._credential_lock:
+                self._store_sign_in(client_id=client_id, tokens=tokens, identity=identity)
+                self._credential_epoch += 1
+        finally:
+            self._notify_status_changed()
 
     def _store_sign_in(
         self,
@@ -311,11 +336,14 @@ class ChatGptSession:
                 )
 
         def remove() -> bool:
-            with self._credential_lock:
-                if epoch != self._credential_epoch:
-                    return False
-                store.delete(CHATGPT_REFRESH_TOKEN_SECRET)
-                return True
+            try:
+                with self._credential_lock:
+                    if epoch != self._credential_epoch:
+                        return False
+                    store.delete(CHATGPT_REFRESH_TOKEN_SECRET)
+                    return True
+            finally:
+                self._notify_status_changed()
 
         try:
             removed = await self._owned_credential_call(
@@ -421,15 +449,18 @@ class ChatGptSession:
             )
 
             def reject() -> bool:
-                with self._credential_lock:
-                    if epoch != self._credential_epoch:
-                        return False
-                    self._credential_epoch += 1
-                    self._retired = True
-                    self._tokens = None
-                    self._generation += 1
-                    store.delete(CHATGPT_REFRESH_TOKEN_SECRET)
-                    return True
+                try:
+                    with self._credential_lock:
+                        if epoch != self._credential_epoch:
+                            return False
+                        self._credential_epoch += 1
+                        self._retired = True
+                        self._tokens = None
+                        self._generation += 1
+                        store.delete(CHATGPT_REFRESH_TOKEN_SECRET)
+                        return True
+                finally:
+                    self._notify_status_changed()
 
             try:
                 removed = await self._owned_credential_call(
@@ -458,7 +489,12 @@ class ChatGptSession:
             exc.diagnostics = primary
             raise
         except httpx.HTTPError as exc:
-            raise ChatGptAuthError("refresh_network_error") from exc
+            raise ChatGptAuthError(
+                "refresh_network_error",
+                diagnostics=_session_diagnostics(
+                    "chatgpt_refresh_network_error", "refresh_request", exc
+                ),
+            ) from exc
         self._refresh_phase = "refresh_response"
         tokens = token_set_from_response(
             payload, previous_refresh_token=refresh_token, now=self.clock()

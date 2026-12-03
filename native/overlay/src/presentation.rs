@@ -84,6 +84,7 @@ pub enum ReadinessOutcome {
     TimedOut,
     Cancelled,
     Failed,
+    NativeFailed(crate::runtime_diagnostics::NativeFailure),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -394,7 +395,7 @@ impl PresentationDiagnostics {
             openvr_adapter_identity: AdapterIdentity::NotObservedStageOne,
             renderer_adapter_identity: AdapterIdentity::NotObservedStageOne,
             adapter_match: AdapterMatch::Unavailable,
-            retry_profile: "p05",
+            retry_profile: crate::manifest::QuietTailProfile::default().id(),
             observed_origin: Instant::now(),
             reason: "unspecified",
             handoff_mode: HandoffMode::Off,
@@ -553,7 +554,7 @@ impl PresentationDiagnostics {
                 ReadinessOutcome::Ready => PresentationOutcome::Ready,
                 ReadinessOutcome::TimedOut => PresentationOutcome::TimedOut,
                 ReadinessOutcome::Cancelled => PresentationOutcome::Cancelled,
-                ReadinessOutcome::Failed => PresentationOutcome::Failure,
+                ReadinessOutcome::Failed | ReadinessOutcome::NativeFailed(_) => PresentationOutcome::Failure,
             },
             backend,
             None,
@@ -866,7 +867,7 @@ mod tests {
         assert!(diagnostics
             .records()
             .iter()
-            .all(|record| record.retry_profile == "p05"));
+            .all(|record| record.retry_profile == "no_retry"));
         for _ in 0..200 {
             diagnostics.accept_logical_revision(
                 PresentationBackend::Test,

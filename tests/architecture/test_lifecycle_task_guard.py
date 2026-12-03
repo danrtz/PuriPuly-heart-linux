@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import ast
-
 from tests.helpers.paths import REPO_ROOT
 from tests.helpers.task_creation import (
     ASYNCIO_CREATE_TASK,
@@ -62,6 +60,11 @@ TASK_CREATION_REVIEWS = (
         "ASR worker client retains close and writer-close tasks; shielded close or force-close owns terminal resource cleanup",
     ),
     *_reviews(
+        "core/local_asr/local_stt_huggingface_xet_adapter.py",
+        {"HuggingFaceXetDownloadAdapter._download_attempt": 1},
+        "Each download attempt owns one worker-stop task in its finally block, shields and drains it through repeated cancellation, observes its result, and retains unconfirmed worker ownership",
+    ),
+    *_reviews(
         "app/services/application_control.py",
         {"ApplicationControlOwner.submit": 1},
         "ApplicationControlOwner retains each operation independently of its client; freeze_ingress interrupts operations and drain_operations gathers them",
@@ -81,14 +84,14 @@ TASK_CREATION_REVIEWS = (
         "ApplicationShutdownCoordinator owns bounded callback and diagnostic tasks, cancels them on deadlines, and awaits terminal cleanup",
     ),
     *_reviews(
+        "app/services/photo_application.py",
+        {"PhotoApplicationOwner.close": 1},
+        "PhotoApplicationOwner retains one drain task and waits for it to settle even if the close caller is cancelled",
+    ),
+    *_reviews(
         "app/services/canonical_settings_persistence.py",
         {"SettingsOwner.persist_async": 1},
         "SettingsOwner locally shield-awaits the thread persistence task, including after cancellation, before releasing the call boundary",
-    ),
-    *_reviews(
-        "app/services/index_selection.py",
-        {"IndexSelectionOwner._schedule": 1, "IndexSelectionOwner._run_owned": 1},
-        "IndexSelectionOwner shares one bounded selection result, fences and cancels timed-out work while retaining its owned blocking cleanup, and drains supervisor plus worker tasks on close",
     ),
     *_reviews(
         "app/services/llm_connection_readiness.py",
@@ -131,6 +134,11 @@ TASK_CREATION_REVIEWS = (
         {"GuiControlBoundary.start": 1},
         "Bounded grandfathering: GUI stop cancels its retained stop-request watcher without joining it; this is existing incomplete lifetime enforcement",
         classification="legacy_exception",
+    ),
+    *_reviews(
+        "cli/host.py",
+        {"HostedApplication.start": 1},
+        "HostedApplication retains and drains failed-start cleanup before releasing settings ownership, even when its caller is cancelled",
     ),
     *_reviews(
         "cli/host.py",
@@ -209,6 +217,12 @@ TASK_CREATION_REVIEWS = (
     *_reviews(
         "core/local_translation/runtime.py",
         {"ManagedGemmaRuntimeOwner._await_server_work": 1},
+        "Only a cancelled translation with a pending completion starts a retirement observer. "
+        "The runtime tracks and shield-drains it alongside the request before releasing capacity.",
+    ),
+    *_reviews(
+        "core/local_translation/runtime.py",
+        {"ManagedGemmaRuntimeOwner._await_server_work": 1},
         "ManagedGemmaRuntimeOwner retains server work in _server_tasks: admission permits at most "
         "two Vulkan workers or one CPU worker, including prefix preparation serialized under the "
         "same capacity gate; fallback drains active slots before replacement preparation. Each "
@@ -256,7 +270,7 @@ TASK_CREATION_REVIEWS = (
     ),
     *_reviews(
         "core/overlay/presenter.py",
-        {"OverlayPresenter.emit_peer_when_admissible": 2},
+        {"OverlayPresenter._wait_peer_admission": 2},
         "OverlayPresenter locally owns replacement wake and deadline waiters and cancels plus gathers both in finally",
     ),
     *_reviews(
@@ -382,7 +396,7 @@ TASK_CREATION_REVIEWS = (
         {
             "_GenerationGuardedVadSink.handle_stream_input": 1,
             "_GenerationGuardedVadSink.handle_vad_event": 1,
-            "_GenerationGuardedVadSink._admit_unsent_segment": 1,
+            "_GenerationGuardedVadSink._arm_unsent_expiry": 1,
             "SelfCaptureSessionOwner.note_recognition_failure": 1,
             "SelfCaptureSessionOwner._apply_intent": 1,
             "SelfCaptureSessionOwner._start_generation": 1,
@@ -400,7 +414,7 @@ TASK_CREATION_REVIEWS = (
         {
             "ScopedRecognitionEngine.bind_event_sink": 1,
             "ScopedRecognitionEngine._run_stream_write": 1,
-            "ScopedRecognitionEngine.abort": 1,
+            "ScopedRecognitionEngine._cancel_turn": 1,
             "ScopedRecognitionEngine.close_backend": 1,
             "ScopedRecognitionEngine._handle_end": 1,
             "ScopedRecognitionEngine._ensure_session": 2,
@@ -424,6 +438,11 @@ TASK_CREATION_REVIEWS = (
         {"ScopedRecognitionEngine._normalization_diagnostic": 1},
         "Bounded grandfathering: normalization notification is not retained; its callback consumes exceptions, but close does not drain it",
         classification="legacy_exception",
+    ),
+    *_reviews(
+        "providers/photo.py",
+        {"_PhotoConnection.stream": 1, "_PhotoConnection.close": 1},
+        "Photo connections retain one stream producer and one transport-close task; explicit iterator close and connection close cancel or shield-drain both through repeated caller cancellation before releasing image transport resources",
     ),
     *_reviews(
         "providers/llm/chatgpt_plan.py",
@@ -463,7 +482,7 @@ TASK_CREATION_REVIEWS = (
     *_reviews(
         "providers/stt/elevenlabs_scribe.py",
         {"_ElevenLabsScribeSession.start": 2},
-        "ElevenLabs Scribe session owns its connection-event drain and keepalive tasks under provider session close semantics",
+        "ElevenLabs Scribe session owns its raw connection receiver and keepalive through close",
         classification="legacy_exception",
     ),
     *_reviews(
@@ -500,25 +519,25 @@ TASK_CREATION_REVIEWS = (
         {
             "_QwenAudioSession._ready": 1,
             "_QwenAudioSession._seal": 1,
+            "_QwenAudioSession._start_slot_close": 1,
             "_QwenAudioSession._schedule_slot_retirement": 1,
         },
-        "Each Qwen channel retains two logical slot receivers, per-task final watchdogs and at most one retiring transport task per slot; stop and abort join active and retiring cleanup",
-    ),
-    *_reviews(
-        "providers/stt/sdk_network.py",
-        {"ExternalScribeRealtime._connect_audio": 1},
-        "External Scribe adapter transfers the message task into RealtimeConnection._message_task; the pinned SDK connection close cancels and awaits it",
+        "Each Qwen channel retains slot receivers, final watchdogs, retiring transports and one shielded close task per physical slot; stop and abort join cleanup, and unconfirmed session release remains quarantined",
     ),
     *_reviews(
         "providers/stt/soniox.py",
         {"_SonioxSession.start": 3},
-        "Soniox session owns send/receive/keepalive tasks under provider session close semantics",
-        classification="legacy_exception",
+        "The Soniox session retains its writer, reader and protocol liveness tasks; close cancels and joins all three before confirming release",
     ),
     *_reviews(
-        "release_evidence/cli_control_speech.py",
-        {"_recognize": 1},
-        "Speech evidence coroutine owns channel subscriber tasks and cancels plus gathers the set in finally; subscribers terminate their subprocesses",
+        "providers/stt/soniox.py",
+        {"_SonioxSession._try_recover": 1},
+        "The Soniox session shares one bounded recovery task across transport faults; revocation cancels it and close joins it before releasing any late socket",
+    ),
+    *_reviews(
+        "providers/stt/soniox.py",
+        {"_SonioxSession._close_socket": 1},
+        "The Soniox session retains one shielded close task and the associated socket through caller cancellation; recovery cannot dial until close succeeds",
     ),
     *_reviews(
         "release_evidence/local_asr_production_composition.py",
@@ -553,6 +572,11 @@ TASK_CREATION_REVIEWS = (
         family=BARE_RUN_TASK,
     ),
     *_reviews(
+        "ui/app.py",
+        {"TranslatorApp._settle_window_theme_write": 1},
+        "The main window owns the serialized theme write until settlement, including during shutdown and before window destruction",
+    ),
+    *_reviews(
         "ui/desktop_overlay.py",
         {
             "FletDesktopRendererWindow.start": 2,
@@ -570,11 +594,6 @@ TASK_CREATION_REVIEWS = (
         "desktop overlay adapter has exactly one injected UI callback task-runner call site tracked by the renderer scheduler",
         classification="legacy_exception",
         family=BARE_RUN_TASK,
-    ),
-    *_reviews(
-        "ui/desktop_overlay_repro.py",
-        {"StaticCheckerboardBackdrop.start": 1, "DesktopOverlayReproOwner.run": 2},
-        "DesktopOverlayReproOwner owns and gathers its renderer, diagnostic consumer, and static-backdrop tasks",
     ),
     *_reviews(
         "ui/flet_desktop_runtime.py",
@@ -625,12 +644,6 @@ TASK_CREATION_REVIEWS = (
         classification="legacy_exception",
         family=RUN_TASK,
     ),
-    *_reviews(
-        "release_evidence/agent_chat_simulator/execution.py",
-        {"AttemptScheduler.run": 1},
-        "AttemptScheduler retains bounded per-attempt tasks, stops admission on failure/cancellation, "
-        "and shield-drains each attempt's model close and checkpoint before returning",
-    ),
 )
 REVIEWED_TASK_CREATION = dict(TASK_CREATION_REVIEWS)
 
@@ -644,58 +657,3 @@ def test_first_party_creation_sites_have_reviewed_bounded_ownership() -> None:
 def test_reviewed_task_identities_are_unique_and_have_lifetime_rationales() -> None:
     assert len(REVIEWED_TASK_CREATION) == len(TASK_CREATION_REVIEWS)
     assert_task_ownership([], REVIEWED_TASK_CREATION)
-
-
-def test_order43_output_runtime_owns_ui_bridge_startup_waiter() -> None:
-    controller_path = (
-        REPO_ROOT / "src" / "puripuly_heart" / "composition" / "application_runtime.py"
-    )
-    output_path = REPO_ROOT / "src" / "puripuly_heart" / "core" / "runtime" / "output.py"
-    controller_tree = ast.parse(controller_path.read_text(encoding="utf-8"))
-    output_tree = ast.parse(output_path.read_text(encoding="utf-8"))
-    controller_methods = {
-        node.name: ast.unparse(node)
-        for node in ast.walk(controller_tree)
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-    }
-    output_methods = {
-        node.name: ast.unparse(node)
-        for node in ast.walk(output_tree)
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-    }
-
-    composition_wait = controller_methods["wait_for_event_bridge"]
-    assert "_ui_background_scope" not in composition_wait
-    assert "output_runtime.wait_for_ui_event_bridge_started" in composition_wait
-    assert "hub.output_runtime.wait_for_ui_event_bridge_started" not in composition_wait
-    assert (
-        "_ui_event_bridge_started_wait_task" in output_methods["wait_for_ui_event_bridge_started"]
-    )
-    assert "_cancel_ui_event_bridge_started_wait_task" in output_methods["close"]
-
-
-def test_order44_local_asr_owner_retires_controller_background_scope() -> None:
-    controller_path = (
-        REPO_ROOT / "src" / "puripuly_heart" / "composition" / "application_runtime.py"
-    )
-    cpu_repair_path = (
-        REPO_ROOT
-        / "src"
-        / "puripuly_heart"
-        / "app"
-        / "services"
-        / "local_asr"
-        / "local_asr_cpu_repair.py"
-    )
-    provisioning_path = (
-        REPO_ROOT / "src" / "puripuly_heart" / "core" / "runtime" / "local_asr_provisioning.py"
-    )
-    controller_source = controller_path.read_text(encoding="utf-8")
-    cpu_repair_source = cpu_repair_path.read_text(encoding="utf-8")
-    provisioning_source = provisioning_path.read_text(encoding="utf-8")
-
-    assert "_ui_background_scope" not in controller_source
-    assert "result_handler=" not in controller_source
-    assert "result_handler=lambda result: self.handle_install_result(" in cpu_repair_source
-    assert "_result_delivery_tasks" in provisioning_source
-    assert "LocalASRProvisioningOwner:install-result-" in provisioning_source

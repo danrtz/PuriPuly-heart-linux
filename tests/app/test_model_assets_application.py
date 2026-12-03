@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -11,7 +13,11 @@ from puripuly_heart.core.local_asr.local_stt_assets import (
     GIGAAM_MODEL_ID,
     GRANITE_MODEL_ID,
     LOCAL_QWEN_GPU_MODEL_ID,
+    InstalledLocalSTTManifest,
+    load_local_stt_asset_manifest,
 )
+from puripuly_heart.core.local_asr.local_stt_runtime_installer import LocalSTTRuntimeInstallError
+from puripuly_heart.core.model_asset_diagnostics import model_asset_failure_diagnostics
 
 GEMMA_ID = "gemma-test"
 CHOICES = (
@@ -38,7 +44,14 @@ class FakeProvisioning:
         self.active_backend = None
         self.release = asyncio.Event()
         self.started = asyncio.Event()
-        self.result = SimpleNamespace(cancelled=False, failed_model_ids=(), failure_codes=())
+        self.result = SimpleNamespace(
+            cancelled=False,
+            failed_model_ids=(),
+            failure_codes=(),
+            failure_diagnostics=None,
+            recovery_diagnostics=(),
+            secondary_diagnostics=(),
+        )
         self.snapshot = SimpleNamespace(
             activity_for=lambda backend: object() if backend == self.active_backend else None
         )
@@ -52,7 +65,14 @@ class FakeProvisioning:
 
     async def cancel_install(self, backend, *, origin=None):
         self.cancelled.append((backend, origin))
-        self.result = SimpleNamespace(cancelled=True, failed_model_ids=(), failure_codes=())
+        self.result = SimpleNamespace(
+            cancelled=True,
+            failed_model_ids=(),
+            failure_codes=(),
+            failure_diagnostics=None,
+            recovery_diagnostics=(),
+            secondary_diagnostics=(),
+        )
         self.release.set()
 
     async def delete_model(self, model_id):
@@ -65,13 +85,14 @@ class FakeGemma:
         self.deleted = []
         self.status = "missing"
 
-    def install_status(self, model_id):
-        return self.status
+    def install_state(self, model_id):
+        return SimpleNamespace(status=self.status, failure_diagnostics=None)
 
     async def install_assets(self, **kwargs):
         self.installs.append(kwargs)
         kwargs["on_status"](SimpleNamespace(downloaded_bytes=3, total_bytes=4))
         self.status = "ready"
+        return SimpleNamespace(recovery_diagnostics=(), secondary_diagnostics=())
 
     async def delete_assets(self, model_id):
         self.deleted.append(model_id)
@@ -113,6 +134,60 @@ async def test_entries_report_disk_integrity_without_touching_owners(tmp_path) -
 
 
 @pytest.mark.asyncio
+async def test_refresh_reinspects_replacement_install_and_clears_diagnostics(
+    tmp_path: Path,
+) -> None:
+    model_root = tmp_path / "private-model-root"
+    model_root.mkdir()
+    service, _provisioning, _gemma = _service(model_root)
+    manifest = load_local_stt_asset_manifest(GRANITE_MODEL_ID)
+    chosen_source, source = next(iter(manifest.sources.items()))
+    installed = InstalledLocalSTTManifest(
+        manifest_version=manifest.installed_manifest_version,
+        model_id=manifest.model_id,
+        engine=manifest.engine,
+        install_dirname=manifest.install_dirname,
+        selected_source=chosen_source,
+        selected_revision=source.revision,
+    )
+    install_dir = model_root / manifest.install_dirname
+    replacement_dir = tmp_path / "replacement"
+    for root in (install_dir, replacement_dir):
+        root.mkdir()
+        (root / manifest.installed_manifest_filename).write_text(
+            json.dumps(installed.to_dict()), encoding="utf-8"
+        )
+        for asset in manifest.files:
+            path = root / asset.relative_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"model")
+
+    await service.refresh()
+    assert service.entry(GRANITE_MODEL_ID).status == "installed"
+
+    asset_path = replacement_dir / manifest.files[0].relative_path
+    asset_path.unlink()
+    asset_path.mkdir()
+    install_dir.rename(tmp_path / "old-install")
+    replacement_dir.rename(install_dir)
+
+    await service.refresh()
+    entry = service.entry(GRANITE_MODEL_ID)
+    assert entry.status == "invalid"
+    assert [item.code for item in entry.secondary_diagnostics] == ["local_asr.invalid_assets"]
+    assert model_root.name not in json.dumps(entry.to_dict())
+
+    asset_path = install_dir / manifest.files[0].relative_path
+    asset_path.rmdir()
+    asset_path.write_bytes(b"repaired model")
+
+    await service.refresh()
+    entry = service.entry(GRANITE_MODEL_ID)
+    assert entry.status == "installed"
+    assert entry.secondary_diagnostics == ()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model_id", "backend"),
     (
@@ -149,10 +224,16 @@ async def test_asr_download_reports_progress_for_the_selected_model_without_chan
 async def test_failure_is_recorded_on_the_entry_and_cleared_by_the_next_attempt(tmp_path) -> None:
     service, provisioning, _gemma = _service(tmp_path)
     provisioning.release.set()
+    diagnostics = model_asset_failure_diagnostics(
+        LocalSTTRuntimeInstallError("private", failure_code="connection_failed")
+    )
     provisioning.result = SimpleNamespace(
         cancelled=False,
         failed_model_ids=(GRANITE_MODEL_ID,),
         failure_codes=("connection_failed",),
+        failure_diagnostics=diagnostics,
+        recovery_diagnostics=(),
+        secondary_diagnostics=(),
     )
 
     with pytest.raises(ModelAssetsError) as caught:
@@ -160,9 +241,19 @@ async def test_failure_is_recorded_on_the_entry_and_cleared_by_the_next_attempt(
 
     assert caught.value.failure_code == "connection_failed"
     assert service.entry(GRANITE_MODEL_ID).failure_code == "connection_failed"
-    provisioning.result = SimpleNamespace(cancelled=False, failed_model_ids=(), failure_codes=())
+    assert caught.value.failure_diagnostics is diagnostics
+    assert service.entry(GRANITE_MODEL_ID).failure_diagnostics is diagnostics
+    provisioning.result = SimpleNamespace(
+        cancelled=False,
+        failed_model_ids=(),
+        failure_codes=(),
+        failure_diagnostics=None,
+        recovery_diagnostics=(),
+        secondary_diagnostics=(),
+    )
     await service.download(GRANITE_MODEL_ID)
     assert service.entry(GRANITE_MODEL_ID).failure_code is None
+    assert service.entry(GRANITE_MODEL_ID).failure_diagnostics is None
 
 
 @pytest.mark.asyncio

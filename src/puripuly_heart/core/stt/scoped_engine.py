@@ -9,7 +9,7 @@ from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import numpy as np
 
@@ -20,7 +20,7 @@ from puripuly_heart.core.audio.ownership import (
     OwnedStreamInput,
     OwnedVadEvent,
 )
-from puripuly_heart.core.diagnostics import emit_failure
+from puripuly_heart.core.diagnostics import DIAGNOSTIC_CAUSE_MAX_COUNT, emit_failure
 from puripuly_heart.core.messages import ErrorDiagnostics
 from puripuly_heart.core.network_diagnostics import (
     classify_transport_error,
@@ -28,7 +28,10 @@ from puripuly_heart.core.network_diagnostics import (
 )
 from puripuly_heart.core.stt.backend import (
     PermanentSTTScopedSessionError,
+    STTChannelAvailability,
+    STTFinalSpeakerEvidence,
     STTIndependentRecognitionSession,
+    STTNativeSegmentRef,
     STTProviderEpochEnded,
     STTProviderInputTerminal,
     STTProviderTurnEvent,
@@ -36,13 +39,20 @@ from puripuly_heart.core.stt.backend import (
     STTProviderTurnRequest,
     STTProviderTurnTerminal,
     STTProviderTurnUpdate,
+    STTRecognitionPreviewDeadline,
     STTRecognitionUnit,
     STTRecognitionUnitTerminal,
     STTScopedTurnSession,
     STTScopedWriteFailure,
+    STTWriteInterruptibleSession,
     scoped_event_for_delivery,
 )
-from puripuly_heart.core.stt.diagnostics import recognition_cause, recognition_failure_diagnostics
+from puripuly_heart.core.stt.diagnostics import (
+    recognition_cause,
+    recognition_failure_diagnostics,
+    retryable_transport_failure,
+)
+from puripuly_heart.core.stt.rolling import RollingAmbiguousPaymentError
 from puripuly_heart.core.stt.scoped_event_buffer import STTProviderEventBuffer
 from puripuly_heart.core.stt.scoped_normalizer import (
     STTNormalizationDiagnostic,
@@ -53,6 +63,30 @@ from puripuly_heart.core.vad.gating import SpeechChunk, SpeechEnd, SpeechStart
 from puripuly_heart.domain.recognition import RecognitionStreamIdentity
 
 logger = logging.getLogger(__name__)
+
+_GEMINI_PEER_PREVIEW_GRACE_S = 0.6
+_GEMINI_PEER_END_PAUSE_MS = 500
+
+_CLOUD_TURN_PROVIDERS = frozenset(
+    {
+        "soniox",
+        "deepgram",
+        "elevenlabs_scribe",
+        "qwen_audio",
+        "custom",
+        "custom_offline",
+        "custom_realtime",
+        "rolling_free",
+    }
+)
+_FINAL_TIMEOUT_CAUSES = frozenset(
+    {
+        "provider_final_timeout",
+        "final_timeout",
+        "qwen_final_timeout",
+        "deepgram_finalize_ack_missing",
+    }
+)
 
 
 def _log_recognition_terminal(
@@ -67,6 +101,7 @@ def _log_recognition_terminal(
     context_bytes: int,
     final_wait_ms: int | None,
     final_timeout_ms: int | None,
+    unit_suffix: str = "",
 ) -> None:
     with contextlib.suppress(Exception):
         logger.info(
@@ -74,7 +109,7 @@ def _log_recognition_terminal(
             "outcome=%s cause=%s text_authority=%s successful_payloads=%d "
             "successful_samples=%d successful_bytes=%d content_bytes=%d context_bytes=%d "
             "activation_generation=%d final_wait_ms=%s final_timeout_ms=%s "
-            "failure_retryable=%d recovery_pending=%d",
+            "failure_retryable=%d recovery_pending=%d%s",
             channel,
             identity.segment.segment_id,
             provider_id,
@@ -92,7 +127,8 @@ def _log_recognition_terminal(
             final_wait_ms if final_wait_ms is not None else "none",
             final_timeout_ms if final_timeout_ms is not None else "none",
             int(getattr(terminal, "failure_retryable", False)),
-            int(terminal.recovery_pending),
+            int(terminal.channel_availability is STTChannelAvailability.RECOVERING),
+            unit_suffix,
         )
 
 
@@ -113,7 +149,7 @@ STTWatchdogResolver = Callable[[AudioSegmentSettingsSnapshot], "STTRecognitionWa
 class STTRecognitionWatchdogs:
     readiness_timeout_s: float = 30.0
     write_timeout_s: float = 5.0
-    final_timeout_s: float = 20.0
+    final_timeout_s: float = 12.0
     drain_timeout_s: float = 1.5
     idle_timeout_s: float = 60.0
     max_session_age_s: float | None = None
@@ -171,6 +207,7 @@ class _ActiveTurn:
     normalizer: STTScopedTurnNormalizer
     watchdogs: STTRecognitionWatchdogs
     authority_generation: int
+    failure_version: int
     terminal_ready: asyncio.Future[STTProviderTurnTerminal | STTProviderInputTerminal]
     retention_profile: STTRetentionProfile | None
     payload_sequence: int = 0
@@ -190,6 +227,21 @@ class _ActiveTurn:
     final_wait_started_at_s: float | None = None
     independent_recognition: bool = False
     pending_update: STTProviderTurnUpdate | None = None
+    seal_reason: str | None = None
+    source_frontier: int | None = None
+    admitted_rolling_frontier: int = 0
+
+
+@dataclass(slots=True)
+class _RecognitionUnitState:
+    partials: int = 0
+    finals: int = 0
+    open_unit_id: UUID | None = None
+    open_unit_at_s: float | None = None
+    open_unit_receipts: int = 0
+    sealed_at_s: float | None = None
+    seal_reason: str | None = None
+    preview_expires_at_s: float | None = None
 
 
 @dataclass(slots=True)
@@ -201,6 +253,20 @@ class _StreamRecovery:
     pending: bool = True
     require_speech: bool = False
     resume_pre_roll: bool = False
+    allow_rolling_turn_fallback: bool = False
+
+
+@dataclass(slots=True)
+class _RollingFailedAudio:
+    scope: tuple[int, int, tuple[object, ...]]
+    frontiers: dict[str, int] = field(default_factory=dict)
+
+    @staticmethod
+    def scope_for(
+        identity: STTProviderTurnIdentity | RecognitionStreamIdentity,
+    ) -> tuple[int, int, tuple[object, ...]]:
+        source = identity.segment if isinstance(identity, STTProviderTurnIdentity) else identity
+        return (source.activation_generation, source.capture_epoch, identity.settings_scope)
 
 
 @dataclass(slots=True)
@@ -225,6 +291,7 @@ class ScopedRecognitionEngine:
     session_lifetime_enabled: bool = True
     probe_session_factory: STTProbeSessionFactory | None = None
     probe_settings: AudioSegmentSettingsSnapshot | None = None
+    provider_activation: object | None = field(init=False, default=None, repr=False)
     probe_sessions: list[STTScopedTurnSession] = field(init=False, default_factory=list, repr=False)
     exclusive_provider_ids: frozenset[str] = frozenset(
         {
@@ -246,6 +313,9 @@ class ScopedRecognitionEngine:
         init=False, default=None, repr=False
     )
     _last_receipt_sequence: int = field(init=False, default=0, repr=False)
+    _unit_state: _RecognitionUnitState = field(
+        init=False, default_factory=_RecognitionUnitState, repr=False
+    )
     _estimated_speech_scope: tuple[object, ...] | None = field(init=False, default=None, repr=False)
     _estimated_last_speech_at: float | None = field(init=False, default=None, repr=False)
     _recognition_authorities: OrderedDict[RecognitionStreamIdentity, int] = field(
@@ -279,6 +349,7 @@ class ScopedRecognitionEngine:
     _session_max_age_s: float | None = field(init=False, default=None, repr=False)
     _session_initial_readiness_pending: bool = field(init=False, default=False, repr=False)
     _quarantined_session: STTScopedTurnSession | None = field(init=False, default=None, repr=False)
+    _rolling_failed_audio: _RollingFailedAudio | None = field(init=False, default=None, repr=False)
     _delivery_generation: int = field(init=False, default=0, repr=False)
     _input_lock: asyncio.Lock = field(init=False, repr=False)
     _turn_resolved: asyncio.Event = field(init=False, repr=False)
@@ -308,11 +379,19 @@ class ScopedRecognitionEngine:
         default_factory=deque,
         repr=False,
     )
+    _speaker_commits: OrderedDict[STTProviderTurnIdentity, tuple[STTNativeSegmentRef, str]] = field(
+        init=False, default_factory=OrderedDict, repr=False
+    )
     _terminal_failure_notified: bool = field(init=False, default=False, repr=False)
     _episode_failures: int = field(init=False, default=0, repr=False)
     _episode_cause: ErrorDiagnostics | None = field(init=False, default=None, repr=False)
+    secondary_diagnostics: tuple[ErrorDiagnostics, ...] = field(init=False, default=(), repr=False)
     _recovery_backoff_pending: bool = field(init=False, default=False, repr=False)
     _connection_retry_at_s: float | None = field(init=False, default=None, repr=False)
+    _failure_version: int = field(init=False, default=0, repr=False)
+    _counted_resource_failures: OrderedDict[str, int] = field(
+        init=False, default_factory=OrderedDict, repr=False
+    )
     _closed: bool = field(init=False, default=False, repr=False)
     _closing: bool = field(init=False, default=False, repr=False)
     _deferred_event_sink: STTScopedTurnEventSink | None = field(
@@ -328,6 +407,9 @@ class ScopedRecognitionEngine:
     )
     _event_dispatching: bool = field(init=False, default=False, repr=False)
     _event_delivery_failed: bool = field(init=False, default=False, repr=False)
+    _epoch_providers: OrderedDict[str, object] = field(
+        init=False, default_factory=OrderedDict, repr=False
+    )
     _event_drained: asyncio.Event = field(init=False, repr=False)
     _backend_closed: bool = field(init=False, default=False, repr=False)
     _backend_close_task: asyncio.Task[None] | None = field(
@@ -471,6 +553,22 @@ class ScopedRecognitionEngine:
                         return
                     session = self._session
                     if (
+                        recovery.allow_rolling_turn_fallback
+                        and owned.settings.provider_id == "rolling_free"
+                        and authority_generation == self._authority_generation
+                        and self._recovery_matches(recovery, owned)
+                        and self._provider_epoch_id is not None
+                        and session is not None
+                        and (
+                            not isinstance(session, STTIndependentRecognitionSession)
+                            or not session.independent_recognition_units
+                        )
+                    ):
+                        self._remember_rolling_failed_audio(
+                            recovery.stream, recovery.source_frontier
+                        )
+                        return
+                    if (
                         authority_generation != self._authority_generation
                         or not self._recovery_matches(recovery, owned)
                         or not isinstance(session, STTIndependentRecognitionSession)
@@ -481,7 +579,11 @@ class ScopedRecognitionEngine:
                         self._retire_current_session(watchdogs)
                         self._stream_recovery = None
                         return
-                    stream = replace(recovery.stream, provider_epoch_id=self._provider_epoch_id)
+                    stream = replace(
+                        recovery.stream,
+                        provider_epoch_id=self._provider_epoch_id,
+                        recognizer_id=self._recognizer_id(session),
+                    )
                     if not await self._run_stream_write(
                         session,
                         session.begin_stream(stream),
@@ -620,9 +722,6 @@ class ScopedRecognitionEngine:
                 watchdogs.write_timeout_s,
                 recovery=candidate,
             )
-            if written:
-                self._episode_failures = 0
-                self._terminal_failure_notified = False
             return written
         finally:
             if budget is not None:
@@ -648,18 +747,38 @@ class ScopedRecognitionEngine:
         recovery = self._stream_recovery
         if recovery is None or not ranges:
             return samples, ranges
-        frontier = recovery.source_frontier
+        skipped, remaining = self._source_after_frontier(ranges, recovery.source_frontier)
+        return samples[skipped:], remaining
+
+    @staticmethod
+    def _source_after_frontier(
+        ranges: tuple[AudioCaptureSpan, ...], frontier: int
+    ) -> tuple[int, tuple[AudioCaptureSpan, ...]]:
         skipped = 0
         remaining: list[AudioCaptureSpan] = []
         for span in ranges:
             start, end = span.normalized_start_sample, span.normalized_end_sample
             if start is None or end is None:
-                return samples, ranges
+                return 0, ranges
             left = min(end, max(start, frontier))
             skipped += left - start
             if left < end:
                 remaining.append(span if left == start else span.slice_normalized(left, end))
-        return samples[skipped:], tuple(remaining)
+        return skipped, tuple(remaining)
+
+    def _remember_rolling_failed_audio(
+        self,
+        identity: STTProviderTurnIdentity | RecognitionStreamIdentity,
+        frontier: int,
+    ) -> None:
+        member = identity.recognizer_id
+        if member is None or not frontier:
+            return
+        scope = _RollingFailedAudio.scope_for(identity)
+        failed_audio = self._rolling_failed_audio
+        if failed_audio is None or failed_audio.scope != scope:
+            failed_audio = self._rolling_failed_audio = _RollingFailedAudio(scope)
+        failed_audio.frontiers[member] = max(failed_audio.frontiers.get(member, 0), frontier)
 
     def _register_recognition_stream(
         self, stream: RecognitionStreamIdentity, settings: AudioSegmentSettingsSnapshot
@@ -669,6 +788,7 @@ class ScopedRecognitionEngine:
             self._estimated_last_speech_at = None
             self._recognition_stream = stream
             self._last_receipt_sequence = 0
+            self._unit_state = _RecognitionUnitState()
         recovery = self._stream_recovery
         frontier = (
             recovery.source_frontier
@@ -740,7 +860,7 @@ class ScopedRecognitionEngine:
         if failure is None:
             return session is self._session and not self._closed
         diagnostics = self._failure_diagnostics(exception, failure, "send")
-        self._episode_cause = self._episode_cause or diagnostics
+        self._retain_episode_cause(diagnostics)
         emit_failure(logger, diagnostics, severity="warning", disposition="degraded", stage="send")
         generation = self._authority_generation
         failures = self._episode_failures
@@ -757,7 +877,10 @@ class ScopedRecognitionEngine:
             ):
                 recovery.authority_generation = self._authority_generation
                 recovery.pending = True
-                recovery.require_speech = False
+                recovery.allow_rolling_turn_fallback = (
+                    recovery.settings.provider_id == "rolling_free"
+                )
+                recovery.require_speech = recovery.allow_rolling_turn_fallback
                 recovery.resume_pre_roll = False
                 self._stream_recovery = recovery
                 self._recovery_backoff_pending = True
@@ -903,10 +1026,13 @@ class ScopedRecognitionEngine:
             "source_discontinuity",
         }:
             self._episode_cause = None
-            if self._connection_retry_at_s is not None:
-                self._episode_failures = 0
-                self._connection_retry_at_s = None
+            self._episode_failures = 0
+            self._connection_retry_at_s = None
+            self._recovery_backoff_pending = False
+            self._terminal_failure_notified = False
+            self._counted_resource_failures.clear()
         self._stream_recovery = None
+        self._rolling_failed_audio = None
         self._recognition_authorities.clear()
         self._estimated_speech_scope = None
         self._estimated_last_speech_at = None
@@ -914,27 +1040,41 @@ class ScopedRecognitionEngine:
             turns = tuple(self._turns.values())
             session = self._session
             for turn in turns:
-                turn.local_sealed = True
-                terminal = STTProviderTurnTerminal(
-                    identity=turn.identity,
-                    outcome="cancelled",
-                    text_authority="none",
-                    failure_reason=reason,
-                    epoch_disposition="retire",
-                    failure_diagnostics=failure_diagnostics,
+                self._cancel_turn(
+                    turn, session, reason=reason, failure_diagnostics=failure_diagnostics
                 )
-                if turn.terminal_ready.done():
-                    turn.terminal_ready = asyncio.get_running_loop().create_future()
-                turn.terminal_ready.set_result(terminal)
-                if session is not None:
-                    task = asyncio.create_task(
-                        session.abort_turn(turn.identity, reason=reason),
-                        name=f"scoped-stt-abort:{turn.identity.provider_turn_id}",
-                    )
-                    self._operation_tasks.setdefault(id(session), set()).add(task)
             await self._drain_completed_turns()
             if not turns:
                 self._retire_current_session()
+
+    def _cancel_turn(
+        self,
+        turn: _ActiveTurn,
+        session: STTScopedTurnSession | None,
+        *,
+        reason: str,
+        failure_diagnostics: ErrorDiagnostics | None = None,
+    ) -> None:
+        turn.local_sealed = True
+        turn.write_failed = True
+        turn.pending_update = None
+        terminal = STTProviderTurnTerminal(
+            identity=turn.identity,
+            outcome="cancelled",
+            text_authority="none",
+            failure_reason=reason,
+            epoch_disposition="retire",
+            failure_diagnostics=failure_diagnostics,
+        )
+        if turn.terminal_ready.done():
+            turn.terminal_ready = asyncio.get_running_loop().create_future()
+        turn.terminal_ready.set_result(terminal)
+        if session is not None:
+            task = asyncio.create_task(
+                session.abort_turn(turn.identity, reason=reason),
+                name=f"scoped-stt-abort:{turn.identity.provider_turn_id}",
+            )
+            self._operation_tasks.setdefault(id(session), set()).add(task)
 
     async def warmup(
         self,
@@ -1085,11 +1225,35 @@ class ScopedRecognitionEngine:
             provider_epoch_id=epoch_id,
             provider_turn_id=uuid4().hex,
             settings_scope=self._settings_scope(settings),
+            recognizer_id=self._recognizer_id(session),
         )
         loop = asyncio.get_running_loop()
         independent = isinstance(session, STTIndependentRecognitionSession) and (
             session.independent_recognition_units
         )
+        recovery = self._stream_recovery
+        source_frontier = None
+        if (
+            not independent
+            and recovery is not None
+            and recovery.allow_rolling_turn_fallback
+            and settings.provider_id == "rolling_free"
+            and recovery.authority_generation == authority_generation
+            and recovery.stream.activation_generation == identity.segment.activation_generation
+            and recovery.stream.capture_epoch == identity.segment.capture_epoch
+            and recovery.settings == settings
+        ):
+            recovery.pending = False
+            source_frontier = recovery.source_frontier
+            if session is not None:
+                self._remember_rolling_failed_audio(recovery.stream, recovery.source_frontier)
+        if (failed_audio := self._rolling_failed_audio) is not None:
+            if failed_audio.scope == failed_audio.scope_for(identity):
+                for member, frontier in failed_audio.frontiers.items():
+                    if member != identity.recognizer_id:
+                        source_frontier = max(source_frontier or 0, frontier)
+            else:
+                self._rolling_failed_audio = None
         turn = _ActiveTurn(
             identity=identity,
             settings=settings,
@@ -1106,15 +1270,17 @@ class ScopedRecognitionEngine:
             watchdogs=watchdogs,
             terminal_ready=loop.create_future(),
             authority_generation=authority_generation,
+            failure_version=self._failure_version,
             retention_budget=(owned.retention.budget if owned.retention is not None else None),
             independent_recognition=independent,
+            source_frontier=source_frontier,
         )
         self._turn = turn
         self._turns[identity] = turn
         self._turn_order.append(identity)
         self._turn_resolved.clear()
         if open_failure is not None or session is None or self._provider_epoch_id is None:
-            turn.readiness_failure_counted = settings.provider_id == "qwen_audio"
+            turn.readiness_failure_counted = True
             self._set_turn_failure(
                 turn,
                 "provider_not_ready",
@@ -1137,6 +1303,9 @@ class ScopedRecognitionEngine:
                     identity=identity,
                     settings=settings,
                     channel=self.channel,
+                    recognition_fence_clock=(
+                        self.monotonic_clock if self._is_gemini_peer_turn(identity) else None
+                    ),
                 )
             ),
         ):
@@ -1152,8 +1321,13 @@ class ScopedRecognitionEngine:
                 identity.segment.capture_epoch,
                 identity.provider_epoch_id,
                 identity.settings_scope,
+                identity.recognizer_id,
             )
             self._register_recognition_stream(stream, settings)
+            if source_frontier is not None and self._stream_recovery is not None:
+                self._stream_recovery.source_frontier = max(
+                    self._stream_recovery.source_frontier, source_frontier
+                )
             if startup_last_speech_at is not None:
                 self._estimated_speech_scope = speech_scope
                 self._estimated_last_speech_at = startup_last_speech_at
@@ -1195,22 +1369,36 @@ class ScopedRecognitionEngine:
             return
         if owned.segment.state != "sealed" or owned.segment.sealed_at_monotonic_s is None:
             raise RuntimeError("recognition terminality requires a locally sealed segment")
+        if event.reason == "source_discontinuity":
+            self._cancel_turn(turn, self._session, reason=event.reason)
+            await self._drain_completed_turns()
+            return
         turn.local_sealed = True
+        turn.seal_reason = event.reason
         session = self._session
         if (
             not turn.write_failed
             and session is not None
             and self._has_write_authority(session, turn)
         ):
+            gemini_peer = turn.independent_recognition and self._is_gemini_peer_turn(turn.identity)
+            observed_pause_ms = event.trailing_silence_ms
+            if gemini_peer and owned.segment.delivery_pause_s is not None:
+                observed_pause_ms = int(owned.segment.delivery_pause_s * 1000)
+            content_ranges = owned.segment.content_ranges
+            if turn.source_frontier is not None:
+                _, content_ranges = self._source_after_frontier(
+                    content_ranges, turn.source_frontier
+                )
             sent = await self._run_write(
                 session,
                 turn,
                 "seal",
                 session.seal_turn(
                     turn.identity,
-                    sealed_content_ranges=owned.segment.content_ranges,
+                    sealed_content_ranges=content_ranges,
                     seal_reason=str(event.reason),
-                    observed_trailing_silence_ms=event.trailing_silence_ms,
+                    observed_trailing_silence_ms=observed_pause_ms,
                 ),
             )
             if turn.independent_recognition:
@@ -1240,6 +1428,38 @@ class ScopedRecognitionEngine:
             self._set_turn_failure(turn, "provider_turn_failed_before_terminal")
         await self._drain_completed_turns()
 
+    def _is_gemini_peer_turn(self, identity: STTProviderTurnIdentity) -> bool:
+        return (
+            self.channel == "peer"
+            and (identity.recognizer_id or identity.settings_scope[0]) == "gemini_transcribe"
+        )
+
+    @staticmethod
+    def _qualifying_preview_end(reason: str, pause_ms: int | None) -> bool:
+        return (
+            reason in {"silence", "delivery_pause"}
+            and pause_ms is not None
+            and pause_ms >= _GEMINI_PEER_END_PAUSE_MS
+        )
+
+    async def _apply_peer_preview_end(self, written_at_s: float) -> None:
+        stream = self._recognition_stream
+        state = self._unit_state
+        open_unit_id = state.open_unit_id
+        if stream is None or open_unit_id is None:
+            return
+        if state.preview_expires_at_s is None:
+            state.preview_expires_at_s = written_at_s + _GEMINI_PEER_PREVIEW_GRACE_S
+            await self._emit(
+                STTRecognitionPreviewDeadline(stream, open_unit_id, state.preview_expires_at_s)
+            )
+        elif written_at_s >= state.preview_expires_at_s:
+            async with self._input_lock:
+                if self._recognition_stream == stream:
+                    await self._end_current_session(
+                        reason="gemini_preview_stalled", require_speech=True
+                    )
+
     async def _send_payload(
         self,
         turn: _ActiveTurn,
@@ -1251,6 +1471,11 @@ class ScopedRecognitionEngine:
     ) -> None:
         if turn.write_failed or not self._has_write_authority(session, turn):
             return
+        if turn.source_frontier is not None:
+            skipped, source_ranges = self._source_after_frontier(
+                source_ranges, turn.source_frontier
+            )
+            samples = samples[skipped:]
         if turn.independent_recognition and self._stream_recovery is not None:
             recovery = self._stream_recovery
             if (
@@ -1329,6 +1554,12 @@ class ScopedRecognitionEngine:
             turn.retained_bytes,
         )
         turn.payload_sequence += 1
+        if not turn.independent_recognition and turn.settings.provider_id == "rolling_free":
+            for span in source_ranges:
+                if span.normalized_end_sample is not None:
+                    turn.admitted_rolling_frontier = max(
+                        turn.admitted_rolling_frontier, span.normalized_end_sample
+                    )
         try:
             operation = session.send_turn_audio(
                 turn.identity,
@@ -1418,8 +1649,13 @@ class ScopedRecognitionEngine:
         authority_generation: int,
     ) -> None:
         scope = self._settings_scope(settings)
-        if self.accepted_settings_scope is not None and scope != self.accepted_settings_scope:
+        if (
+            self.accepted_settings_scope is not None
+            and settings.provider_configuration_scope != self.accepted_settings_scope
+        ):
             raise PermanentSTTScopedSessionError("provider_configuration_scope_mismatch")
+        if self._terminal_failure_notified:
+            raise PermanentSTTScopedSessionError("provider_recovery_exhausted")
         if self._connection_retry_at_s is not None:
             if self.monotonic_clock() < self._connection_retry_at_s:
                 return
@@ -1478,22 +1714,33 @@ class ScopedRecognitionEngine:
                 self._schedule_late_factory_reclaim(task, watchdogs)
                 last_error = TimeoutError("provider_readiness_timeout")
                 if settings.provider_id in self.exclusive_provider_ids:
+                    self._retain_episode_cause(
+                        recognition_failure_diagnostics(
+                            last_error,
+                            provider=settings.provider_id,
+                            channel=self.channel,
+                            operation="readiness",
+                            reason="provider_readiness_timeout",
+                        )
+                    )
                     break
             else:
                 self._factory_tasks.discard(task)
                 try:
                     session = task.result()
                 except PermanentSTTScopedSessionError as exc:
-                    self._episode_cause = recognition_failure_diagnostics(
+                    diagnostics = recognition_failure_diagnostics(
                         exc,
                         provider=settings.provider_id,
                         channel=self.channel,
                         operation="readiness",
                         reason="provider_not_ready",
                     )
-                    self._episode_cause = replace(
-                        self._episode_cause,
-                        fields={**self._episode_cause.fields, "provider_epoch_id": epoch_id},
+                    self._retain_episode_cause(
+                        replace(
+                            diagnostics,
+                            fields={**diagnostics.fields, "provider_epoch_id": epoch_id},
+                        )
                     )
                     self._episode_failures = (
                         self._episode_failures + 1
@@ -1504,11 +1751,19 @@ class ScopedRecognitionEngine:
                 except Exception as exc:
                     self._episode_failures += 1
                     last_error = exc
+                    if self._generic_turn_recovery(
+                        settings
+                    ) and not self._retryable_connection_error(exc, settings.provider_id):
+                        self._episode_failures = watchdogs.connect_attempts
+                        raise
                 else:
                     self._session = session
                     self._session_initial_readiness_pending = settings.provider_id == "qwen_audio"
                     self._provider_epoch_id = epoch_id
                     self._session_scope = scope
+                    self._epoch_providers[epoch_id] = scope[0]
+                    while len(self._epoch_providers) > 64:
+                        self._epoch_providers.popitem(last=False)
                     self._session_opened_at_s = self.monotonic_clock()
                     self._session_watchdogs = watchdogs
                     provider_max_age = getattr(session, "max_session_age_s", None)
@@ -1529,21 +1784,23 @@ class ScopedRecognitionEngine:
                     )
                     self._schedule_lifetime_check()
                     return
-            if self._episode_cause is None and last_error is not None:
-                self._episode_cause = recognition_failure_diagnostics(
+            if last_error is not None:
+                diagnostics = recognition_failure_diagnostics(
                     last_error,
                     provider=settings.provider_id,
                     channel=self.channel,
                     operation="readiness",
                     reason="provider_not_ready",
                 )
-                self._episode_cause = replace(
-                    self._episode_cause,
-                    fields={**self._episode_cause.fields, "provider_epoch_id": epoch_id},
+                self._retain_episode_cause(
+                    replace(
+                        diagnostics,
+                        fields={**diagnostics.fields, "provider_epoch_id": epoch_id},
+                    )
                 )
                 emit_failure(
                     logger,
-                    self._episode_cause,
+                    diagnostics,
                     severity="warning",
                     disposition="degraded",
                     stage="readiness",
@@ -1560,9 +1817,13 @@ class ScopedRecognitionEngine:
             settings, watchdogs, last_error
         ):
             return
-        raise RuntimeError("provider_recovery_exhausted") from last_error
+        failure = RuntimeError("provider_recovery_exhausted")
+        failure.failure_diagnostics = self._episode_cause
+        raise failure from last_error
 
     def _retryable_connection_error(self, error: BaseException, provider_id: str) -> bool:
+        if provider_id == "rolling_free" and isinstance(error, RollingAmbiguousPaymentError):
+            return True
         diagnostics = recognition_failure_diagnostics(
             error,
             provider=provider_id,
@@ -1578,12 +1839,14 @@ class ScopedRecognitionEngine:
             for cause in transport_exception_chain(error)
         )
         explicit_retryable = getattr(error, "readiness_retryable", None)
-        if provider_id == "qwen_audio" and type(explicit_retryable) is bool:
+        if provider_id in {"qwen_audio", "soniox"} and type(explicit_retryable) is bool:
             return (
                 not configuration_failure
                 and classify_transport_error(error) not in {"tls", "proxy"}
                 and explicit_retryable
             )
+        if self._generic_turn_recovery(provider_id):
+            return not configuration_failure and retryable_transport_failure(error)
         return not configuration_failure and (
             diagnostics.category in {"timeout", "service_unavailable", "rate_limit"}
             or (diagnostics.category == "network" and classify_transport_error(error) == "network")
@@ -1596,6 +1859,8 @@ class ScopedRecognitionEngine:
         error: BaseException,
     ) -> bool:
         cooldown_s = watchdogs.connect_recovery_cooldown_s
+        if cooldown_s is None and isinstance(error, RollingAmbiguousPaymentError):
+            cooldown_s = watchdogs.connect_retry_max_s
         if cooldown_s is None or not self._retryable_connection_error(error, settings.provider_id):
             return False
         diagnostics = recognition_failure_diagnostics(
@@ -1682,23 +1947,23 @@ class ScopedRecognitionEngine:
             if not retry_safe:
                 self._quarantined_session = session
             self._episode_failures = attempt + 1
-            if first_cause is None:
-                first_cause = recognition_failure_diagnostics(
-                    last_error,
-                    provider=turn.settings.provider_id,
-                    channel=self.channel,
-                    operation="readiness",
-                    reason="provider_not_ready",
-                    identity=turn.identity,
-                )
-                emit_failure(
-                    logger,
-                    first_cause,
-                    severity="warning",
-                    disposition="degraded",
-                    stage="readiness",
-                )
-            self._episode_cause = first_cause
+            diagnostics = recognition_failure_diagnostics(
+                last_error,
+                provider=turn.settings.provider_id,
+                channel=self.channel,
+                operation="readiness",
+                reason="provider_not_ready",
+                identity=turn.identity,
+            )
+            self._retain_episode_cause(diagnostics)
+            first_cause = self._episode_cause
+            emit_failure(
+                logger,
+                diagnostics,
+                severity="warning",
+                disposition="degraded",
+                stage="readiness",
+            )
             if not self._retryable_connection_error(last_error, turn.settings.provider_id):
                 break
             if not retry_safe:
@@ -1727,6 +1992,59 @@ class ScopedRecognitionEngine:
             self._notify_terminal_failure(last_error)
         return False
 
+    def _admit_recognition_unit(self, unit: STTRecognitionUnit, epoch_id: str) -> bool:
+        stats = self._unit_state
+        now = self.monotonic_clock()
+        if stats.open_unit_id != unit.identity.unit_id:
+            stats.open_unit_id = unit.identity.unit_id
+            stats.open_unit_at_s = now
+            stats.open_unit_receipts = 0
+            stats.sealed_at_s = None
+            stats.seal_reason = None
+            stats.preview_expires_at_s = None
+        stats.open_unit_receipts += 1
+        if not unit.is_final:
+            stats.partials += 1
+            return stats.preview_expires_at_s is None or now < stats.preview_expires_at_s
+        stats.finals += 1
+        if stats.sealed_at_s is not None and stats.open_unit_at_s is not None:
+            with contextlib.suppress(Exception):
+                logger.info(
+                    "[Recognition] unit_final channel=%s provider=%s epoch=%s "
+                    "seal_reason=%s after_seal_ms=%d unit_ms=%d unit_receipts=%d",
+                    self.channel,
+                    self._session_scope[0] if self._session_scope is not None else "none",
+                    epoch_id,
+                    stats.seal_reason,
+                    max(0, int((now - stats.sealed_at_s) * 1000)),
+                    max(0, int((now - stats.open_unit_at_s) * 1000)),
+                    stats.open_unit_receipts,
+                )
+        stats.open_unit_id = None
+        stats.open_unit_at_s = None
+        stats.open_unit_receipts = 0
+        stats.sealed_at_s = None
+        stats.seal_reason = None
+        stats.preview_expires_at_s = None
+        return True
+
+    def _seal_recognition_units(self, seal_reason: str) -> str:
+        stats = self._unit_state
+        now = self.monotonic_clock()
+        opened_at_s = stats.open_unit_at_s
+        suffix = f" unit_partials={stats.partials} unit_finals={stats.finals} " + (
+            f"open_unit_ms={max(0, int((now - opened_at_s) * 1000))} "
+            f"open_unit_receipts={stats.open_unit_receipts}"
+            if opened_at_s is not None
+            else "open_unit_ms=none open_unit_receipts=0"
+        )
+        stats.partials = 0
+        stats.finals = 0
+        if opened_at_s is not None:
+            stats.sealed_at_s = now
+            stats.seal_reason = seal_reason
+        return suffix
+
     async def _consume_session_events(
         self,
         session: STTScopedTurnSession,
@@ -1750,6 +2068,8 @@ class ScopedRecognitionEngine:
                     ):
                         continue
                     self._last_receipt_sequence = event.identity.receipt_sequence
+                    if not self._admit_recognition_unit(event, epoch_id):
+                        continue
                     stream = event.identity.stream
                     if event.text.strip():
                         self._last_native_speech_at_s = self.monotonic_clock()
@@ -1772,6 +2092,9 @@ class ScopedRecognitionEngine:
                     if not event.is_final:
                         await self._emit(event)
                         continue
+                    self._episode_failures = 0
+                    self._recovery_backoff_pending = False
+                    self._episode_cause = None
                     await self._emit(
                         STTRecognitionUnitTerminal(event, "final" if event.text else "empty")
                     )
@@ -1784,6 +2107,9 @@ class ScopedRecognitionEngine:
                         and session.independent_recognition_units
                         and session.accepts_stream_input
                     ):
+                        if epoch_id != self._provider_epoch_id:
+                            await self._emit(event)
+                            return
                         async with self._input_lock:
                             if epoch_id == self._provider_epoch_id:
                                 await self._end_current_session(
@@ -1815,7 +2141,7 @@ class ScopedRecognitionEngine:
                             event.reason or "provider_epoch_ended",
                             "receive",
                         )
-                        self._episode_cause = self._episode_cause or native
+                        self._retain_episode_cause(native)
                         emit_failure(
                             logger,
                             native,
@@ -1827,7 +2153,7 @@ class ScopedRecognitionEngine:
                         idle_failure
                         and self._session_watchdogs is not None
                         and self._session_scope is not None
-                        and self._session_scope[0] == "soniox"
+                        and self._generic_turn_recovery(str(self._session_scope[0]))
                     ):
                         if event.failure_retryable:
                             self._episode_failures += 1
@@ -1864,22 +2190,47 @@ class ScopedRecognitionEngine:
                             if epoch_id == self._provider_epoch_id and not self._turns:
                                 self._retire_current_session()
                     return
+                if isinstance(event, STTFinalSpeakerEvidence):
+                    await self._accept_speaker_evidence(event, epoch_id)
+                    continue
                 turn = self._turns.get(event.identity)
+                if isinstance(event, STTProviderInputTerminal):
+                    if (
+                        turn is not None
+                        and turn.independent_recognition
+                        and not turn.terminal_ready.done()
+                    ):
+                        turn.terminal_ready.set_result(event)
+                        await self._drain_completed_turns()
+                    fence = event.audio_fence
+                    if (
+                        fence is not None
+                        and epoch_id == self._provider_epoch_id == event.identity.provider_epoch_id
+                        and event.outcome == "submitted"
+                        and self._is_gemini_peer_turn(event.identity)
+                        and self._qualifying_preview_end(
+                            fence.reason, fence.observed_trailing_silence_ms
+                        )
+                    ):
+                        await self._apply_peer_preview_end(fence.written_at_s)
+                    continue
                 if turn is None:
                     continue
-                if isinstance(event, STTProviderInputTerminal):
-                    if not turn.independent_recognition or turn.terminal_ready.done():
-                        continue
-                    turn.terminal_ready.set_result(event)
-                    await self._drain_completed_turns()
-                    continue
                 if isinstance(event, STTProviderTurnUpdate):
+                    if turn.write_failed:
+                        continue
                     if (
                         turn.settings.provider_id == "qwen_audio"
                         and self._turn_order
                         and self._turn_order[0] != turn.identity
                     ):
-                        turn.pending_update = event
+                        pending = turn.pending_update
+                        if (
+                            not event.non_retracting_empty
+                            or pending is None
+                            or pending.non_retracting_empty
+                        ):
+                            turn.pending_update = event
                         continue
                     try:
                         normalized = turn.normalizer.apply_update(event)
@@ -1908,6 +2259,7 @@ class ScopedRecognitionEngine:
                         )
                     if terminal.epoch_disposition == "retire":
                         self._session_retirement_requested = True
+                    self._account_resource_failure(turn, terminal)
                     turn.terminal_ready.set_result(terminal)
                     await self._drain_completed_turns()
             if (
@@ -1956,10 +2308,10 @@ class ScopedRecognitionEngine:
                     and epoch_id == self._provider_epoch_id
                     and authority_generation == self._authority_generation
                     and self._session_scope is not None
-                    and self._session_scope[0] == "soniox"
+                    and self._generic_turn_recovery(str(self._session_scope[0]))
                     and self._session_watchdogs is not None
                 ):
-                    if isinstance(exc, OSError):
+                    if retryable_transport_failure(exc):
                         self._episode_failures += 1
                         if self._episode_failures < self._session_watchdogs.connect_attempts:
                             self._recovery_backoff_pending = True
@@ -1982,13 +2334,13 @@ class ScopedRecognitionEngine:
                         "provider_event_stream_failed",
                         exception=exc,
                         operation="receive",
-                        failure_retryable=isinstance(exc, OSError),
+                        failure_retryable=retryable_transport_failure(exc),
                     )
                 await self._drain_completed_turns()
                 if (
                     not self._turns
                     and self._session_scope is not None
-                    and self._session_scope[0] == "soniox"
+                    and self._generic_turn_recovery(str(self._session_scope[0]))
                 ):
                     async with self._input_lock:
                         if epoch_id == self._provider_epoch_id and not self._turns:
@@ -2005,6 +2357,7 @@ class ScopedRecognitionEngine:
         self._set_turn_failure(
             turn,
             "provider_final_timeout",
+            allow_provisional=True,
             failure_retryable=True,
         )
 
@@ -2058,7 +2411,8 @@ class ScopedRecognitionEngine:
                 if turn.settings.provider_id == "soniox" or turn.independent_recognition:
                     task.cancel()
                 turn.write_failed = True
-                self._retire_current_session(turn.watchdogs)
+                if not turn.independent_recognition:
+                    self._retire_current_session(turn.watchdogs)
             return False
         operations.discard(task)
         if not operations:
@@ -2069,7 +2423,8 @@ class ScopedRecognitionEngine:
             if self._has_write_authority(session, turn):
                 recovered = False
                 if (
-                    turn.settings.provider_id == "soniox"
+                    self._generic_turn_recovery(turn.settings)
+                    and not turn.independent_recognition
                     and isinstance(exc, STTScopedWriteFailure)
                     and exc.terminal.identity == turn.identity
                 ):
@@ -2087,10 +2442,11 @@ class ScopedRecognitionEngine:
                         f"provider_{operation}_failed",
                         exception=exc,
                         operation=operation,
-                        failure_retryable=isinstance(exc, OSError),
+                        failure_retryable=retryable_transport_failure(exc),
                     )
                 turn.write_failed = True
-                self._retire_current_session(turn.watchdogs)
+                if not turn.independent_recognition:
+                    self._retire_current_session(turn.watchdogs)
             return False
         return self._has_write_authority(session, turn)
 
@@ -2167,7 +2523,7 @@ class ScopedRecognitionEngine:
             terminal = turn.normalizer.failure_terminal(
                 reason=reason,
                 allow_provisional=allow_provisional,
-                failure_retryable=failure_retryable and turn.settings.provider_id == "soniox",
+                failure_retryable=failure_retryable and self._generic_turn_recovery(turn.settings),
             )
         except STTNormalizationError:
             terminal = STTProviderTurnTerminal(
@@ -2176,13 +2532,71 @@ class ScopedRecognitionEngine:
                 text_authority="none",
                 failure_reason=reason,
                 epoch_disposition="retire",
-                failure_retryable=failure_retryable and turn.settings.provider_id == "soniox",
+                failure_retryable=failure_retryable and self._generic_turn_recovery(turn.settings),
             )
+        terminal = replace(
+            terminal,
+            failure_resource_id=getattr(exception, "failure_resource_id", None),
+        )
+        if reason in {"provider_session_lifetime_exceeded", "provider_idle_timeout"}:
+            terminal = replace(terminal, channel_availability=STTChannelAvailability.CONTINUE)
+        self._account_resource_failure(turn, terminal)
         turn.terminal_ready.set_result(
             replace(
                 terminal,
-                recovery_pending=recovery_pending,
+                channel_availability=(
+                    STTChannelAvailability.RECOVERING
+                    if recovery_pending
+                    else terminal.channel_availability
+                ),
                 failure_diagnostics=diagnostics,
+            )
+        )
+
+    async def _accept_speaker_evidence(self, event: STTFinalSpeakerEvidence, epoch_id: str) -> None:
+        if (
+            self.channel != "peer"
+            or epoch_id != self._provider_epoch_id
+            or event.provider_epoch_id != epoch_id
+            or self._session_retirement_requested
+            or (event.is_current is not None and not event.is_current())
+        ):
+            return
+        revisions = tuple(
+            item
+            for item in event.revisions
+            if item.identity.provider_epoch_id == epoch_id
+            and self._speaker_commits.get(item.identity)
+            == (item.native_segment, "".join(run.text for run in item.final_speaker_runs))
+            and all(
+                run.session_scope == item.native_segment.provider_session_id
+                and run.source == "elevenlabs_scribe"
+                for run in item.final_speaker_runs
+            )
+        )
+        merge = event.speaker_merge
+        if merge is not None and not any(
+            identity.provider_epoch_id == epoch_id
+            and segment.provider_session_id == merge.provider_session_id
+            for identity, (segment, _text) in self._speaker_commits.items()
+        ):
+            merge = None
+        if not revisions and merge is None:
+            return
+        generation = self._delivery_generation
+        upstream = event.is_current
+        await self._emit(
+            replace(
+                event,
+                revisions=revisions,
+                speaker_merge=merge,
+                is_current=lambda: (
+                    generation == self._delivery_generation
+                    and epoch_id == self._provider_epoch_id
+                    and not self._session_retirement_requested
+                    and not self._closed
+                    and (upstream is None or upstream())
+                ),
             )
         )
 
@@ -2245,7 +2659,7 @@ class ScopedRecognitionEngine:
                 self.channel,
                 terminal.failure_reason,
                 terminal.epoch_disposition,
-                terminal.recovery_pending,
+                terminal.channel_availability,
                 terminal.failure_diagnostics,
                 independent_recognition=True,
             )
@@ -2290,11 +2704,18 @@ class ScopedRecognitionEngine:
                     epoch_disposition="retire",
                 )
             )
-        older_than_pending_recovery = self._connection_retry_at_s is not None and any(
-            pending.terminal_ready.done() and pending.terminal_ready.result().recovery_pending
+        older_than_pending_recovery = turn.failure_version != self._failure_version or any(
+            pending.terminal_ready.done()
+            and pending.terminal_ready.result().channel_availability
+            is STTChannelAvailability.RECOVERING
             for pending in self._turns.values()
         )
-        if terminal.outcome in ("final", "empty", "submitted") and not older_than_pending_recovery:
+        if (
+            terminal.outcome in ("final", "empty")
+            and not older_than_pending_recovery
+            and turn.authority_generation == self._authority_generation
+            and not self._terminal_failure_notified
+        ):
             if self._episode_cause is not None:
                 recovered = recognition_failure_diagnostics(
                     None,
@@ -2319,26 +2740,59 @@ class ScopedRecognitionEngine:
             self._terminal_failure_notified = False
             self._connection_retry_at_s = None
         elif (
-            terminal.outcome not in ("final", "empty", "submitted")
-            and not (terminal.recovery_pending and self._connection_retry_at_s is not None)
+            terminal.outcome not in ("final", "empty", "submitted", "cancelled")
+            and not turn.independent_recognition
             and not (
-                turn.independent_recognition
-                and self._stream_recovery is not None
-                and self._stream_recovery.pending
+                terminal.channel_availability is STTChannelAvailability.RECOVERING
+                and self._connection_retry_at_s is not None
             )
         ):
-            if not turn.readiness_failure_counted:
-                self._episode_failures += 1
-            if turn.settings.provider_id == "soniox" and terminal.outcome in ("failed", "degraded"):
-                if not terminal.failure_retryable:
+            if (
+                self._utterance_final_timeout(turn.settings, terminal)
+                and terminal.channel_availability is STTChannelAvailability.UNAVAILABLE
+                and turn.authority_generation == self._authority_generation
+                and not self._closed
+                and not self._terminal_failure_notified
+            ):
+                terminal = replace(
+                    terminal,
+                    epoch_disposition="retire",
+                    channel_availability=STTChannelAvailability.RECOVERING,
+                )
+            elif (
+                self._generic_turn_recovery(turn.settings)
+                and terminal.channel_availability is STTChannelAvailability.UNAVAILABLE
+                and terminal.outcome in ("failed", "degraded", "expired")
+            ):
+                self._account_resource_failure(turn, terminal)
+                if not getattr(terminal, "failure_retryable", False):
                     self._episode_failures = turn.watchdogs.connect_attempts
-                elif (
+                recovering = (
                     self._episode_failures < turn.watchdogs.connect_attempts
                     and turn.authority_generation == self._authority_generation
                     and not self._closed
-                ):
-                    terminal = replace(terminal, recovery_pending=True)
-                    self._recovery_backoff_pending = True
+                    and not self._terminal_failure_notified
+                )
+                terminal = replace(
+                    terminal,
+                    channel_availability=(
+                        STTChannelAvailability.RECOVERING
+                        if recovering
+                        else STTChannelAvailability.UNAVAILABLE
+                    ),
+                )
+                self._recovery_backoff_pending = recovering
+            elif not turn.readiness_failure_counted and not self._generic_turn_recovery(
+                turn.settings
+            ):
+                self._episode_failures += 1
+        if (
+            isinstance(terminal, STTProviderTurnTerminal)
+            and terminal.outcome in {"failed", "degraded", "expired"}
+            and terminal.channel_availability is STTChannelAvailability.RECOVERING
+            and turn.admitted_rolling_frontier
+        ):
+            self._remember_rolling_failed_audio(turn.identity, turn.admitted_rolling_frontier)
         if should_emit and terminal.outcome in ("failed", "degraded"):
             self._failed_terminal_turn_ids.add(key)
         if (
@@ -2360,6 +2814,15 @@ class ScopedRecognitionEngine:
                 turn.watchdogs,
                 reason=terminal.failure_reason or "provider_session_lifetime_exceeded",
                 resume_stream=True,
+                failed=(
+                    terminal.outcome in {"failed", "expired"}
+                    and terminal.failure_reason
+                    not in {
+                        "gemini_go_away",
+                        "provider_session_lifetime_exceeded",
+                        "provider_idle_timeout",
+                    }
+                ),
             )
         if (
             turn.independent_recognition
@@ -2367,7 +2830,7 @@ class ScopedRecognitionEngine:
             and self._stream_recovery is not None
             and self._stream_recovery.pending
         ):
-            terminal = replace(terminal, recovery_pending=True)
+            terminal = replace(terminal, channel_availability=STTChannelAvailability.RECOVERING)
         if should_emit:
             if terminal.outcome in {"failed", "degraded", "expired"} or (
                 terminal.outcome == "cancelled"
@@ -2386,7 +2849,7 @@ class ScopedRecognitionEngine:
                     identity=turn.identity,
                 )
                 first_cause = self._episode_cause
-                self._episode_cause = first_cause or diagnostics
+                self._retain_episode_cause(diagnostics)
                 diagnostics = replace(
                     diagnostics,
                     cause_id=(
@@ -2398,7 +2861,10 @@ class ScopedRecognitionEngine:
                     fields={
                         **diagnostics.fields,
                         "outcome": terminal.outcome,
-                        "recovery_pending": terminal.recovery_pending,
+                        "recovery_pending": (
+                            terminal.channel_availability is STTChannelAvailability.RECOVERING
+                        ),
+                        "channel_availability": terminal.channel_availability.value,
                         "attempts": self._episode_failures,
                     },
                 )
@@ -2411,7 +2877,8 @@ class ScopedRecognitionEngine:
                         if terminal.failure_reason == "stream_input_ownership_changed"
                         else (
                             "warning"
-                            if terminal.recovery_pending or terminal.outcome == "cancelled"
+                            if terminal.channel_availability is STTChannelAvailability.RECOVERING
+                            or terminal.outcome == "cancelled"
                             else "error"
                         )
                     ),
@@ -2443,18 +2910,91 @@ class ScopedRecognitionEngine:
                     else None
                 ),
                 int(turn.watchdogs.final_timeout_s * 1000),
+                (
+                    self._seal_recognition_units(turn.seal_reason)
+                    if terminal.outcome == "submitted"
+                    and turn.seal_reason is not None
+                    and turn.identity.provider_epoch_id == self._provider_epoch_id
+                    else ""
+                ),
             )
+            if (
+                self.channel == "peer"
+                and isinstance(terminal, STTProviderTurnTerminal)
+                and terminal.outcome == "final"
+                and terminal.text_authority == "authoritative"
+                and terminal.native_segment is not None
+                and terminal.identity.provider_epoch_id == self._provider_epoch_id
+                and (terminal.is_current is None or terminal.is_current())
+            ):
+                self._speaker_commits[terminal.identity] = (terminal.native_segment, terminal.text)
+                if len(self._speaker_commits) > 32:
+                    self._speaker_commits.popitem(last=False)
             await self._emit(terminal)
             if (
-                turn.settings.provider_id == "soniox"
-                and terminal.outcome in ("failed", "degraded")
-                and not terminal.recovery_pending
+                terminal.channel_availability is STTChannelAvailability.UNAVAILABLE
+                and terminal.outcome in ("failed", "degraded", "expired")
                 and turn.authority_generation == self._authority_generation
             ):
                 self._notify_terminal_failure(terminal.failure_diagnostics)
         if self._session_retirement_requested and not self._turns:
             self._retire_current_session(turn.watchdogs)
         self._schedule_lifetime_check()
+
+    @staticmethod
+    def _generic_turn_recovery(settings: AudioSegmentSettingsSnapshot | str) -> bool:
+        provider_id = settings if isinstance(settings, str) else settings.provider_id
+        return provider_id in {
+            "soniox",
+            "deepgram",
+            "elevenlabs_scribe",
+            "custom",
+            "custom_offline",
+            "custom_realtime",
+            "rolling_free",
+            "local_cpu_auto",
+            "local_granite",
+            "local_gigaam",
+            "local_fun_asr_nano",
+            "local_fun_asr_mlt_nano",
+            "local_parakeet_ja",
+            "local_qwen_gpu",
+        }
+
+    @staticmethod
+    def _utterance_final_timeout(
+        settings: AudioSegmentSettingsSnapshot | str,
+        terminal: STTProviderTurnTerminal | STTProviderInputTerminal,
+    ) -> bool:
+        provider_id = settings if isinstance(settings, str) else settings.provider_id
+        return (
+            provider_id in _CLOUD_TURN_PROVIDERS
+            and isinstance(terminal, STTProviderTurnTerminal)
+            and terminal.outcome in ("failed", "degraded")
+            and (terminal.failure_reason or "").partition(":")[0] in _FINAL_TIMEOUT_CAUSES
+        )
+
+    def _account_resource_failure(
+        self, turn: _ActiveTurn, terminal: STTProviderTurnTerminal
+    ) -> None:
+        if (
+            terminal.outcome not in {"failed", "degraded", "expired"}
+            or terminal.channel_availability is not STTChannelAvailability.UNAVAILABLE
+            or turn.independent_recognition
+            or not self._generic_turn_recovery(turn.settings)
+            or self._utterance_final_timeout(turn.settings, terminal)
+            or turn.authority_generation != self._authority_generation
+        ):
+            return
+        resource_id = terminal.failure_resource_id or turn.identity.provider_epoch_id
+        if resource_id in self._counted_resource_failures:
+            return
+        self._failure_version += 1
+        self._counted_resource_failures[resource_id] = self._failure_version
+        while len(self._counted_resource_failures) > 4096:
+            self._counted_resource_failures.popitem(last=False)
+        if not turn.readiness_failure_counted:
+            self._episode_failures += 1
 
     def _can_start_turn(self, settings: AudioSegmentSettingsSnapshot) -> bool:
         if self._turn is not None:
@@ -2534,8 +3074,16 @@ class ScopedRecognitionEngine:
         ):
             recovery.pending = True
             recovery.require_speech = require_speech
+            recovery.allow_rolling_turn_fallback = (
+                recovery.settings.provider_id == "rolling_free"
+                and (failed or reason == "gemini_preview_stalled")
+            )
+            if failed and recovery.allow_rolling_turn_fallback:
+                recovery.require_speech = True
             recovery.resume_pre_roll = (
-                reason == "provider_idle_timeout" and require_speech and not failed
+                reason in {"provider_idle_timeout", "gemini_preview_stalled"}
+                and require_speech
+                and not failed
             )
             if failed:
                 self._episode_failures += 1
@@ -2554,7 +3102,7 @@ class ScopedRecognitionEngine:
                 recognition_cause(reason),
                 (
                     "speech"
-                    if recovery is not None and require_speech
+                    if recovery is not None and recovery.require_speech
                     else ("next_frame" if recovery is not None else "none")
                 ),
             )
@@ -2565,6 +3113,7 @@ class ScopedRecognitionEngine:
         self._session_initial_readiness_pending = False
         self._recognition_stream = None
         self._last_receipt_sequence = 0
+        self._unit_state = _RecognitionUnitState()
         self._session_consumer = None
         self._session_opened_at_s = None
         self._session_scope = None
@@ -2642,6 +3191,7 @@ class ScopedRecognitionEngine:
         *,
         reason: str = "provider_session_lifetime_exceeded",
         resume_stream: bool = True,
+        require_speech: bool = False,
         failed: bool = False,
         failure_diagnostics: ErrorDiagnostics | None = None,
     ) -> None:
@@ -2650,7 +3200,7 @@ class ScopedRecognitionEngine:
             return
         if failed:
             failure_diagnostics = self._failure_diagnostics(failure_diagnostics, reason, "receive")
-            self._episode_cause = self._episode_cause or failure_diagnostics
+            self._retain_episode_cause(failure_diagnostics)
             emit_failure(
                 logger,
                 failure_diagnostics,
@@ -2674,7 +3224,7 @@ class ScopedRecognitionEngine:
                         text_authority="none",
                         failure_reason=reason,
                         epoch_disposition="retire",
-                        failure_retryable=turn.settings.provider_id == "soniox",
+                        failure_retryable=self._generic_turn_recovery(turn.settings),
                         failure_diagnostics=failure_diagnostics,
                     )
                 )
@@ -2685,7 +3235,12 @@ class ScopedRecognitionEngine:
             turn.write_failed = True
         for task in self._operation_tasks.get(id(session), ()):
             task.cancel()
-        self._retire_current_session(reason=reason, resume_stream=resume_stream, failed=failed)
+        self._retire_current_session(
+            reason=reason,
+            resume_stream=resume_stream,
+            require_speech=require_speech,
+            failed=failed,
+        )
         for turn in turns:
             await self._finish_failed_turn_immediately(turn)
 
@@ -2753,11 +3308,26 @@ class ScopedRecognitionEngine:
             task.cancel()
 
     async def _emit(self, event: STTProviderTurnEvent) -> None:
-        if (
-            isinstance(event, STTProviderTurnUpdate | STTProviderTurnTerminal)
-            and event.identity.settings_scope
-            and event.identity.settings_scope[0] in {"qwen_audio", "soniox"}
-            and not (isinstance(event, STTProviderTurnTerminal) and event.outcome == "cancelled")
+        if isinstance(event, STTProviderEpochEnded):
+            recovering = not self._terminal_failure_notified and (
+                self._recovery_backoff_pending
+                or (self._stream_recovery is not None and self._stream_recovery.pending)
+                or self._connection_retry_at_s is not None
+            )
+            event = replace(
+                event,
+                channel_availability=(
+                    STTChannelAvailability.RECOVERING
+                    if recovering
+                    else (
+                        STTChannelAvailability.CONTINUE
+                        if event.orderly
+                        else STTChannelAvailability.UNAVAILABLE
+                    )
+                ),
+            )
+        if isinstance(event, STTProviderTurnUpdate | STTProviderTurnTerminal) and not (
+            isinstance(event, STTProviderTurnTerminal) and event.outcome == "cancelled"
         ):
             generation = self._delivery_generation
             event = replace(event, is_current=lambda: generation == self._delivery_generation)
@@ -2797,13 +3367,15 @@ class ScopedRecognitionEngine:
         self._event_drained.clear()
         accepted = self._event_buffer.put(event, preserve_observations=soniox)
         if not accepted and isinstance(
-            event, (STTRecognitionUnitTerminal, STTProviderInputTerminal)
+            event,
+            STTRecognitionUnitTerminal | STTProviderInputTerminal | STTRecognitionPreviewDeadline,
         ):
-            epoch_id = (
-                event.unit.identity.stream.provider_epoch_id
-                if isinstance(event, STTRecognitionUnitTerminal)
-                else event.identity.provider_epoch_id
-            )
+            if isinstance(event, STTRecognitionUnitTerminal):
+                epoch_id = event.unit.identity.stream.provider_epoch_id
+            elif isinstance(event, STTRecognitionPreviewDeadline):
+                epoch_id = event.stream.provider_epoch_id
+            else:
+                epoch_id = event.identity.provider_epoch_id
             if epoch_id == self._provider_epoch_id:
                 for turn in self._turns.values():
                     if turn.identity.provider_epoch_id == epoch_id:
@@ -2843,18 +3415,21 @@ class ScopedRecognitionEngine:
                     ),
                 )
                 emit_failure(logger, diagnostics, stage="event_loop")
-                self._event_delivery_failed = True
-                self._event_buffer.wake_admission()
                 failed_soniox = (
                     isinstance(event, STTProviderTurnUpdate | STTProviderTurnTerminal)
                     and bool(event.identity.settings_scope)
                     and event.identity.settings_scope[0] == "soniox"
                 )
+                soniox_session = (
+                    self._session_scope is not None and self._session_scope[0] == "soniox"
+                )
+                if not (failed_soniox or soniox_session or self._event_provider(event) == "soniox"):
+                    continue
+                self._event_delivery_failed = True
+                self._event_buffer.wake_admission()
                 if failed_soniox:
                     self._event_buffer.discard_updates(epoch_id=event.identity.provider_epoch_id)
-                if (self._session_scope is not None and self._session_scope[0] == "soniox") or (
-                    failed_soniox and self._session_scope is None
-                ):
+                if soniox_session or (failed_soniox and self._session_scope is None):
                     self._revoke_soniox_admission()
                     await self.abort(
                         reason="provider_event_delivery_failed", failure_diagnostics=diagnostics
@@ -2884,6 +3459,10 @@ class ScopedRecognitionEngine:
     ) -> None:
         operations = tuple(self._operation_tasks.pop(id(session), ()))
         if operations:
+            if isinstance(session, STTWriteInterruptibleSession) and any(
+                not operation.done() for operation in operations
+            ):
+                session.interrupt_pending_writes()
             await asyncio.gather(*operations, return_exceptions=True)
         await self._bounded_cleanup_call(session.stop(), watchdogs.drain_timeout_s)
         if retiring_epoch_id is not None:
@@ -2899,7 +3478,7 @@ class ScopedRecognitionEngine:
         closed = await self._bounded_cleanup_call(session.close(), watchdogs.drain_timeout_s)
         if closed and self._quarantined_session is session:
             self._quarantined_session = None
-        elif not closed and not getattr(session, "readiness_retry_safe", True):
+        elif not closed:
             self._quarantined_session = session
         if consumer is not None and not consumer.done():
             consumer.cancel()
@@ -2950,7 +3529,7 @@ class ScopedRecognitionEngine:
         self._record_cleanup_failure(TimeoutError(), "provider_cleanup_timeout")
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-        return False
+        return not task.cancelled() and task.exception() is None
 
     def _schedule_late_factory_reclaim(
         self,
@@ -2960,7 +3539,24 @@ class ScopedRecognitionEngine:
         async def reclaim() -> None:
             try:
                 session = await task
-            except BaseException:
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                secondary = self._failure_diagnostics(exc, "provider_begin_failed", "readiness")
+                secondary = replace(
+                    secondary,
+                    cause_id=self._episode_cause.diagnostic_id if self._episode_cause else None,
+                    causes=(
+                        *secondary.causes,
+                        *((self._episode_cause,) if self._episode_cause else ()),
+                    ),
+                )
+                self.secondary_diagnostics = (*self.secondary_diagnostics, secondary)[
+                    -DIAGNOSTIC_CAUSE_MAX_COUNT:
+                ]
+                emit_failure(
+                    logger, secondary, severity="warning", disposition="degraded", stage="readiness"
+                )
                 return
             finally:
                 self._factory_tasks.discard(task)
@@ -3012,6 +3608,10 @@ class ScopedRecognitionEngine:
                 diagnostics,
                 cause_id=self._episode_cause.diagnostic_id if self._episode_cause else None,
                 fields={**diagnostics.fields, "cleanup_confirmed": False},
+                causes=(
+                    *diagnostics.causes,
+                    *((self._episode_cause,) if self._episode_cause else ()),
+                ),
             ),
             severity="warning",
             disposition="degraded",
@@ -3054,6 +3654,22 @@ class ScopedRecognitionEngine:
             },
         )
 
+    def _retain_episode_cause(self, diagnostics: ErrorDiagnostics) -> None:
+        first = self._episode_cause
+        if first is None:
+            self._episode_cause = diagnostics
+            return
+        if diagnostics.diagnostic_id == first.diagnostic_id or any(
+            cause.diagnostic_id == diagnostics.diagnostic_id for cause in first.causes
+        ):
+            return
+        self._episode_cause = replace(
+            first,
+            causes=(*first.causes, diagnostics)[:DIAGNOSTIC_CAUSE_MAX_COUNT],
+            causes_truncated=first.causes_truncated
+            or len(first.causes) >= DIAGNOSTIC_CAUSE_MAX_COUNT,
+        )
+
     def _notify_terminal_failure(self, failure: Exception | ErrorDiagnostics | None) -> None:
         if self._terminal_failure_notified:
             return
@@ -3064,6 +3680,14 @@ class ScopedRecognitionEngine:
         )
         first_cause = self._episode_cause or diagnostics
         self._episode_cause = first_cause
+        first_cause = replace(
+            first_cause,
+            fields={
+                **first_cause.fields,
+                "channel_availability": STTChannelAvailability.UNAVAILABLE.value,
+                "recovery_pending": False,
+            },
+        )
         emit_failure(logger, diagnostics, stage=diagnostics.operation)
         exhausted = self._failure_diagnostics(None, "provider_recovery_exhausted", "recovery")
         emit_failure(
@@ -3083,16 +3707,22 @@ class ScopedRecognitionEngine:
                 operation_id=diagnostics.operation_id,
                 request_id=diagnostics.request_id,
                 fields={
+                    **first_cause.fields,
+                    **diagnostics.fields,
                     **exhausted.fields,
-                    **{
-                        key: value
-                        for key, value in diagnostics.fields.items()
-                        if key
-                        in {"provider", "provider_epoch_id", "provider_turn_id", "capture_epoch"}
-                    },
                     "attempts": self._episode_failures,
                     "outcome": "failed",
+                    "channel_availability": STTChannelAvailability.UNAVAILABLE.value,
+                    "recovery_pending": False,
                 },
+                causes=(
+                    first_cause,
+                    *(
+                        (diagnostics,)
+                        if diagnostics.diagnostic_id != first_cause.diagnostic_id
+                        else ()
+                    ),
+                ),
             ),
             stage="recovery",
         )
@@ -3132,6 +3762,14 @@ class ScopedRecognitionEngine:
                 reason="provider_event_delivery_failed",
                 identity=identity,
             )
+        diagnostics = replace(
+            diagnostics,
+            cause_id=self._episode_cause.diagnostic_id if self._episode_cause else None,
+            causes=(*diagnostics.causes, *((self._episode_cause,) if self._episode_cause else ())),
+        )
+        self.secondary_diagnostics = (*self.secondary_diagnostics, diagnostics)[
+            -DIAGNOSTIC_CAUSE_MAX_COUNT:
+        ]
         emit_failure(
             logger,
             replace(
@@ -3150,18 +3788,34 @@ class ScopedRecognitionEngine:
             result = self.diagnostic_sink(diagnostic)
         except Exception as exc:
             self._record_delivery_failure(exc)
-            raise
+            return
         if inspect.isawaitable(result):
             task = asyncio.create_task(result)
+            self._notification_tasks.add(task)
             task.add_done_callback(self._notification_done)
+
+    def _event_provider(self, event: object) -> object | None:
+        if isinstance(event, STTRecognitionUnitTerminal):
+            event = event.unit
+        if isinstance(event, STTRecognitionUnit):
+            scope = event.identity.stream.settings_scope
+            return scope[0] if scope else None
+        if isinstance(event, STTProviderEpochEnded):
+            return self._epoch_providers.get(event.provider_epoch_id)
+        identity = getattr(event, "identity", None)
+        scope = getattr(identity, "settings_scope", ())
+        if scope:
+            return scope[0]
+        return self._epoch_providers.get(getattr(identity, "provider_epoch_id", None))
+
+    @staticmethod
+    def _recognizer_id(session: object | None) -> str | None:
+        recognizer_id = getattr(session, "recognizer_id", None)
+        return recognizer_id if isinstance(recognizer_id, str) else None
 
     @staticmethod
     def _settings_scope(settings: AudioSegmentSettingsSnapshot) -> tuple[object, ...]:
-        return (
-            settings.provider_id,
-            settings.provider_signature,
-            settings.runtime_signature,
-        )
+        return settings.recognition_scope
 
     @staticmethod
     def _consume_task_result(task: asyncio.Future[object]) -> None:

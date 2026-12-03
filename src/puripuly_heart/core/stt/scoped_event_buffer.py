@@ -3,13 +3,17 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from collections.abc import AsyncIterator, Callable
+from dataclasses import replace
+from typing import TypeGuard
 
 from puripuly_heart.core.stt.backend import (
+    STTFinalSpeakerEvidence,
     STTProviderEpochEnded,
     STTProviderInputTerminal,
     STTProviderTurnEvent,
     STTProviderTurnTerminal,
     STTProviderTurnUpdate,
+    STTRecognitionPreviewDeadline,
     STTRecognitionUnit,
     STTRecognitionUnitTerminal,
 )
@@ -74,6 +78,30 @@ class STTProviderEventBuffer:
     def wake_admission(self) -> None:
         self._space.set()
 
+    def fold_speaker_evidence(
+        self, event: STTFinalSpeakerEvidence
+    ) -> STTFinalSpeakerEvidence | None:
+        revisions = {item.identity: item for item in event.revisions}
+        for index, queued in enumerate(self._events):
+            if not isinstance(queued, STTProviderTurnTerminal):
+                continue
+            item = revisions.get(queued.identity)
+            if item is None or queued.native_segment != item.native_segment:
+                continue
+            if queued.text != "".join(run.text for run in item.final_speaker_runs):
+                continue
+            amended = replace(queued, final_speaker_runs=item.final_speaker_runs)
+            size = (
+                self._recognition_bytes + _recognition_bytes(amended) - _recognition_bytes(queued)
+            )
+            if size <= self.MAX_RECOGNITION_BYTES:
+                self._events[index] = amended
+                self._recognition_bytes = size
+                revisions.pop(queued.identity)
+        if not revisions and event.speaker_merge is None:
+            return None
+        return replace(event, revisions=tuple(revisions.values()))
+
     def put(self, event: STTProviderTurnEvent, *, preserve_observations: bool = False) -> bool:
         if self._closed:
             raise STTProviderEventBufferClosed("provider event buffer is closed")
@@ -81,21 +109,36 @@ class STTProviderEventBuffer:
         if epoch_id in self._retired_epochs:
             return False
         size = _recognition_bytes(event)
+        non_retracting_empty = (
+            isinstance(event, STTProviderTurnUpdate) and event.non_retracting_empty
+        )
         if size + self._recognition_bytes > self.MAX_RECOGNITION_BYTES:
+            if isinstance(event, STTFinalSpeakerEvidence) or non_retracting_empty:
+                return False
             self._fail_epoch(epoch_id)
             return False
         if not preserve_observations and _is_provisional_snapshot(event):
             self._remove_matching_provisional_snapshots(event)
-        if not preserve_observations and len(self._events) >= self._max_events:
+        if (
+            not preserve_observations
+            and not non_retracting_empty
+            and len(self._events) >= self._max_events
+        ):
             self._discard_provisional_snapshots_until_room()
         if len(self._events) >= self._max_events:
-            if isinstance(event, STTProviderTurnUpdate) and event.stability == "provisional":
+            if isinstance(event, STTFinalSpeakerEvidence) or (
+                isinstance(event, STTProviderTurnUpdate) and event.stability == "provisional"
+            ):
                 return False
             if isinstance(event, (STTProviderTurnUpdate, STTProviderTurnTerminal)):
                 self._fail_scoped_turn(event)
                 return False
             if isinstance(
-                event, (STTProviderInputTerminal, STTRecognitionUnit, STTRecognitionUnitTerminal)
+                event,
+                STTProviderInputTerminal
+                | STTRecognitionPreviewDeadline
+                | STTRecognitionUnit
+                | STTRecognitionUnitTerminal,
             ):
                 self._fail_epoch(epoch_id)
                 return False
@@ -136,24 +179,30 @@ class STTProviderEventBuffer:
                 return
 
     def _remove_matching_provisional_snapshots(self, incoming: STTProviderTurnUpdate) -> None:
-        self._events = deque(
-            event
-            for event in self._events
-            if not (_is_provisional_snapshot(event) and event.identity == incoming.identity)
-        )
-        self._recognition_bytes = sum(_recognition_bytes(event) for event in self._events)
+        for _ in range(len(self._events)):
+            event = self._events.popleft()
+            if (
+                _is_provisional_snapshot(event)
+                and event.identity == incoming.identity
+                and (not incoming.non_retracting_empty or event.non_retracting_empty)
+            ):
+                self._recognition_bytes -= _recognition_bytes(event)
+            else:
+                self._events.append(event)
 
     def _discard_provisional_snapshots_until_room(self) -> None:
-        retained: deque[STTProviderTurnEvent] = deque()
-        removed = False
-        while self._events:
-            event = self._events.popleft()
-            if not removed and _is_provisional_snapshot(event):
-                removed = True
+        discard = None
+        for index, event in enumerate(self._events):
+            if not _is_provisional_snapshot(event):
                 continue
-            retained.append(event)
-        self._events = retained
-        self._recognition_bytes = sum(_recognition_bytes(event) for event in self._events)
+            if event.non_retracting_empty:
+                discard = index
+                break
+            if discard is None:
+                discard = index
+        if discard is not None:
+            self._recognition_bytes -= _recognition_bytes(self._events[discard])
+            del self._events[discard]
 
     def _fail_scoped_turn(
         self,
@@ -183,7 +232,8 @@ class STTProviderEventBuffer:
             queued
             for queued in self._events
             if not (
-                _event_epoch_id(queued) == epoch_id and isinstance(queued, STTProviderTurnUpdate)
+                _event_epoch_id(queued) == epoch_id
+                and isinstance(queued, STTProviderTurnUpdate | STTFinalSpeakerEvidence)
             )
         )
         if len(retained) >= self._max_events + 1:
@@ -205,7 +255,7 @@ class STTProviderEventBuffer:
             self._retired_epochs.discard(self._retired_epoch_order.popleft())
 
 
-def _is_provisional_snapshot(event: STTProviderTurnEvent) -> bool:
+def _is_provisional_snapshot(event: STTProviderTurnEvent) -> TypeGuard[STTProviderTurnUpdate]:
     return (
         isinstance(event, STTProviderTurnUpdate)
         and event.stability == "provisional"
@@ -214,8 +264,10 @@ def _is_provisional_snapshot(event: STTProviderTurnEvent) -> bool:
 
 
 def _event_epoch_id(event: STTProviderTurnEvent) -> str:
-    if isinstance(event, STTProviderEpochEnded):
+    if isinstance(event, STTProviderEpochEnded | STTFinalSpeakerEvidence):
         return event.provider_epoch_id
+    if isinstance(event, STTRecognitionPreviewDeadline):
+        return event.stream.provider_epoch_id
     if isinstance(event, STTRecognitionUnitTerminal):
         return event.unit.identity.stream.provider_epoch_id
     if isinstance(event, STTRecognitionUnit):
@@ -228,6 +280,12 @@ def _recognition_bytes(event: STTProviderTurnEvent) -> int:
         return event.unit.retained_bytes
     if isinstance(event, STTRecognitionUnit):
         return event.retained_bytes
+    if isinstance(event, STTFinalSpeakerEvidence):
+        return sum(
+            128 + len(run.text.encode("utf-8")) + len((run.speaker_id or "").encode("utf-8"))
+            for revision in event.revisions
+            for run in revision.final_speaker_runs
+        )
     if isinstance(event, (STTProviderTurnUpdate, STTProviderTurnTerminal)):
         size = len(event.text.encode("utf-8"))
         size += sum(

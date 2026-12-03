@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import flet as ft
 
 from puripuly_heart.ui.motion import close_modal, show_modal
+from puripuly_heart.ui.scroll_controls import PuriScrollView
 from puripuly_heart.ui.theme import (
     COLOR_NEUTRAL_DARK,
     COLOR_ON_BACKGROUND,
@@ -207,8 +208,7 @@ def open_warm_document_dialog(
 
     dialog = ft.AlertDialog(
         modal=modal,
-        scrollable=True,
-        content=modal_content,
+        content=PuriScrollView(content=modal_content),
         content_padding=0,
         bgcolor=ft.Colors.TRANSPARENT,
         on_dismiss=None if on_dismiss is None else lambda _: on_dismiss(),

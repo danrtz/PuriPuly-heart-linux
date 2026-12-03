@@ -7,7 +7,9 @@ import logging
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Protocol
+from uuid import UUID
 
+from puripuly_heart.core.conversation_history import ConversationHistory
 from puripuly_heart.core.diagnostic_validation import (
     DIAGNOSTIC_REDACTION_MARKER,
     DIAGNOSTIC_SINK_DASHBOARD,
@@ -17,14 +19,14 @@ from puripuly_heart.core.diagnostic_validation import (
     redact_text_for_sink,
     redact_user_message_ref_for_sink,
 )
-from puripuly_heart.core.diagnostics import emit_failure
+from puripuly_heart.core.diagnostics import emit_failure, exception_diagnostics
 from puripuly_heart.core.error_messages import sanitize_legacy_raw_user_visible_error_text
 from puripuly_heart.core.messages import ErrorDiagnostics, UserErrorReport, UserMessageRef
 from puripuly_heart.core.openrouter.managed_openrouter_release import (
     ManagedOpenRouterUserFacingError,
 )
 from puripuly_heart.domain.events import SelfTurnPresentation, STTSessionState, UIEvent
-from puripuly_heart.domain.models import OSCMessage, Translation
+from puripuly_heart.domain.models import OSCMessage, Transcript, Translation
 from puripuly_heart.ui.event_mapping import map_ui_event
 from puripuly_heart.ui.event_projection import (
     EventProjectionContext,
@@ -48,6 +50,7 @@ class DashboardEventDestination(Protocol):
         *,
         language_code: str | None = None,
         debug_prefix: str | None = None,
+        utterance_id: UUID | None = None,
     ) -> bool | None: ...
 
     def publish_translation(
@@ -56,6 +59,7 @@ class DashboardEventDestination(Protocol):
         *,
         language_code: str | None = None,
         debug_prefix: str | None = None,
+        utterance_id: UUID | None = None,
     ) -> bool | None: ...
 
     def publish_self_turn(self, snapshot: SelfTurnPresentation) -> bool | None: ...
@@ -105,6 +109,7 @@ class AppDashboardEventDestination:
         *,
         language_code: str | None = None,
         debug_prefix: str | None = None,
+        utterance_id: UUID | None = None,
     ) -> bool:
         dashboard = self._dashboard
         if dashboard is None:
@@ -113,6 +118,7 @@ class AppDashboardEventDestination:
             text,
             language_code=language_code,
             debug_prefix=debug_prefix,
+            utterance_id=utterance_id,
         )
         return True
 
@@ -122,6 +128,7 @@ class AppDashboardEventDestination:
         *,
         language_code: str | None = None,
         debug_prefix: str | None = None,
+        utterance_id: UUID | None = None,
     ) -> bool:
         dashboard = self._dashboard
         if dashboard is None:
@@ -130,6 +137,7 @@ class AppDashboardEventDestination:
             text,
             language_code=language_code,
             debug_prefix=debug_prefix,
+            utterance_id=utterance_id,
         )
         return True
 
@@ -149,10 +157,10 @@ class AppHistoryEventDestination:
     def __init__(
         self,
         append_history_entry: object | None,
-        conversation_view: object | None = None,
+        conversation_history: ConversationHistory | None = None,
     ) -> None:
         self._append_history_entry = append_history_entry
-        self._conversation_view = conversation_view
+        self._conversation_history = conversation_history
 
     def append_entry(
         self,
@@ -168,12 +176,12 @@ class AppHistoryEventDestination:
             )
 
     def publish_self_turn(self, snapshot: SelfTurnPresentation, *, source: str) -> None:
-        if self._conversation_view is not None:
-            self._conversation_view.update_self_turn(snapshot, source=source)
+        if self._conversation_history is not None:
+            self._conversation_history.update_self_turn(snapshot, source=source)
 
     def publish_peer_caption(self, history: HistoryProjection) -> None:
-        if self._conversation_view is not None:
-            self._conversation_view.append_conversation_record(
+        if self._conversation_history is not None:
+            self._conversation_history.append_conversation_record(
                 source=history.source,
                 channel="peer",
                 utterance_id=str(history.utterance_id),
@@ -308,7 +316,6 @@ class UIEventBridge:
         history_destination: HistoryEventDestination,
         error_destination: ErrorEventDestination | None = None,
         get_language_codes: object | None = None,
-        get_peer_language_codes: object | None = None,
         is_translation_enabled: object | None = None,
         get_stt_state: object | None = None,
         clear_managed_auth_pending: object | None = None,
@@ -319,7 +326,6 @@ class UIEventBridge:
         self.event_queue = event_queue
         self.runtime_logging = runtime_logging
         self._get_language_codes_callback = get_language_codes
-        self._get_peer_language_codes_callback = get_peer_language_codes
         self._is_translation_enabled_callback = is_translation_enabled
         self._github_star_translation_success_callback = on_github_star_translation_success
         self._overlay_state_changed_callback = on_overlay_state_changed
@@ -335,6 +341,7 @@ class UIEventBridge:
         self._running = False
         self._closed = False
         self._started = asyncio.Event()
+        self.presentation_observer_failure: ErrorDiagnostics | None = None
 
     def _get_language_codes(self) -> tuple[str | None, str | None]:
         if callable(self._get_language_codes_callback):
@@ -347,15 +354,19 @@ class UIEventBridge:
             return bool(self._is_translation_enabled_callback())
         return False
 
-    def _projection_context(self, channel: str = "self") -> EventProjectionContext:
-        if channel == "peer" and callable(self._get_peer_language_codes_callback):
-            source_lang, target_lang = self._get_peer_language_codes_callback()
-        else:
-            source_lang, target_lang = self._get_language_codes()
+    def _projection_context(
+        self, event: UIEvent, *, include_translation_enabled: bool = False
+    ) -> EventProjectionContext:
+        if event.channel == "peer":
+            if isinstance(event.payload, Transcript):
+                return EventProjectionContext(source_language=event.transcript_language)
+            if isinstance(event.payload, Translation):
+                return EventProjectionContext(target_language=event.payload.target_language)
+        source_lang, target_lang = self._get_language_codes()
         return EventProjectionContext(
             source_language=source_lang,
             target_language=target_lang,
-            translation_enabled=self._translation_enabled(),
+            translation_enabled=include_translation_enabled and self._translation_enabled(),
         )
 
     def _emit_dashboard_translation_applied_diagnostic(
@@ -459,7 +470,7 @@ class UIEventBridge:
             return
 
         if mapped.kind == "self_turn":
-            projection = self.projection_service.project(mapped, self._projection_context())
+            projection = self.projection_service.project(mapped, EventProjectionContext())
             snapshot = projection.self_turn
             if snapshot is None:
                 return
@@ -477,9 +488,7 @@ class UIEventBridge:
             return
 
         if mapped.kind == "transcript":
-            projection = self.projection_service.project(
-                mapped, self._projection_context(getattr(mapped.payload, "channel", "self"))
-            )
+            projection = self.projection_service.project(mapped, self._projection_context(event))
             if projection.transcript is None:
                 return
             transcript_projection = projection.transcript
@@ -489,6 +498,7 @@ class UIEventBridge:
                         transcript_projection.text,
                         language_code=transcript_projection.language_code,
                         debug_prefix=transcript_projection.debug_prefix,
+                        utterance_id=transcript_projection.utterance_id,
                     )
                 except Exception as exc:
                     self._record_output_failure(event, "dashboard", exc)
@@ -508,9 +518,7 @@ class UIEventBridge:
             return
 
         if mapped.kind == "translation":
-            projection = self.projection_service.project(
-                mapped, self._projection_context(getattr(mapped.payload, "channel", "self"))
-            )
+            projection = self.projection_service.project(mapped, self._projection_context(event))
             if projection.translation is None:
                 return
             translation_projection = projection.translation
@@ -521,6 +529,7 @@ class UIEventBridge:
                         translation_projection.text,
                         language_code=translation_projection.language_code,
                         debug_prefix=translation_projection.debug_prefix,
+                        utterance_id=translation_projection.utterance_id,
                     )
                 except Exception as exc:
                     dashboard_published = False
@@ -548,7 +557,7 @@ class UIEventBridge:
 
         if mapped.kind == "osc" and isinstance(mapped.payload, OSCMessage):
             projection = self.projection_service.project(
-                mapped, self._projection_context(getattr(mapped.payload, "channel", "self"))
+                mapped, self._projection_context(event, include_translation_enabled=True)
             )
             self.history_destination.append_entry(
                 "VRChat",
@@ -583,5 +592,26 @@ class UIEventBridge:
             return
         try:
             self._error_presented_callback(text, payload.diagnostics.diagnostic_id)
-        except Exception:
-            logger.error("A user interface operation failed.")
+        except Exception as exc:
+            original = payload.diagnostics
+            diagnostics = replace(
+                exception_diagnostics(
+                    exc,
+                    component="ui_application",
+                    operation="error_presented",
+                    code="ui_boundary_failed",
+                ),
+                cause_id=original.diagnostic_id,
+                operation_id=original.operation_id,
+                request_id=original.request_id,
+                turn_id=original.turn_id,
+                channel=original.channel,
+            )
+            self.presentation_observer_failure = diagnostics
+            emit_failure(
+                logger,
+                diagnostics,
+                severity="warning",
+                disposition="degraded",
+                stage="error_presented",
+            )

@@ -10,11 +10,11 @@ import pytest
 from puripuly_heart.app.services.agent_chat.context import AgentActivity, collect_agent_context
 from puripuly_heart.app.services.agent_chat.execution import (
     CLI_ONLY_COMMANDS,
-    CLI_ONLY_QUERIES,
+    app_actions,
     check_inventory,
     private_fields,
+    project_capture_channel,
     project_query,
-    request_schemas,
     safe_receipt,
     validate,
 )
@@ -90,22 +90,49 @@ def tools_for(control):
 
 
 async def execute(tools, action, **arguments):
-    return await tools.execute("control_app", {"request": {"action": action, **arguments}})
+    selected = next(
+        (
+            item
+            for item in app_actions()
+            if item.binding.get("command") == action
+            or item.binding.get("query") == action.removeprefix("query.")
+        ),
+        None,
+    )
+    if selected is None:
+        return await tools.execute("manage_proposal", {"action": action, **arguments})
+    supplied = {key: value for key, value in arguments.items() if key not in selected.binding}
+    return await tools.execute(selected.tool, {selected.key: selected.value, **supplied})
 
 
 def test_inventory_classifies_every_cli_capability_and_exposes_only_the_chat_subset(catalog):
     check_inventory()
-    actions = {item["properties"]["action"]["enum"][0] for item in request_schemas(catalog)}
-    assert actions == {
+    actions = app_actions()
+    commands = {item.binding["command"] for item in actions if "command" in item.binding}
+    assert commands == {
+        "capture.set",
+        "translation.set",
         "overlay.set",
         "audio.retry",
         "models.retry",
+        "accounts.managed.refresh",
+        "recognition.probe",
+        "translation.probe",
+        "audio.diagnose",
+        "osc.discovery.retry",
         "secrets.delete",
         "auth.logout",
         "overlay.position.reset",
-        *("query." + name for name in QUERIES - CLI_ONLY_QUERIES),
     }
-    assert actions.isdisjoint(CLI_ONLY_COMMANDS)
+    assert commands.isdisjoint(CLI_ONLY_COMMANDS)
+    assert {item.value for item in actions if item.tool == "probe_app"} == {
+        "recognition.self",
+        "recognition.peer",
+        "translation.self",
+        "translation.peer",
+        "microphone",
+        "managed_access",
+    }
     assert private_fields().isdisjoint(SETTINGS_FIELDS)
 
 
@@ -136,7 +163,11 @@ async def test_cli_only_and_malformed_requests_are_rejected_without_side_effects
     control = ExecutionControl(catalog)
     tools, actions, events = tools_for(control)
     try:
-        result = await tools.execute("control_app", {"request": request_})
+        result = await execute(
+            tools,
+            request_["action"],
+            **{key: value for key, value in request_.items() if key != "action"},
+        )
         assert result["status"] == "rejected"
         assert tools.confirmation is None
         assert not control.submissions and not actions and not events
@@ -163,6 +194,58 @@ async def test_direct_actions_run_without_a_card_and_report_the_terminal_result(
         assert result["status"] == "applied" and result["receipt"]["terminal"] is True
         assert control.submissions == [
             {"command": action, "arguments": arguments, "revision": None}
+        ]
+        assert tools.confirmation is None and not events
+    finally:
+        await tools.close()
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        (
+            {"kind": "named_output_device", "device_name": "Speakers (Private Device)"},
+            "named_output_device",
+        ),
+        ({"kind": "process", "process": {"executable_identity": "C:/Private/App.exe"}}, "process"),
+        ({"kind": "invented"}, None),
+        (None, None),
+    ],
+)
+def test_peer_capture_projection_shows_target_kind_and_retry_applicability_only(target, expected):
+    projected = project_capture_channel(
+        {
+            "effective_active": False,
+            "capture": {
+                "state": "faulted",
+                "retry_available": True,
+                "capture_target": target,
+            },
+        }
+    )
+    assert projected["capture"]["retry_available"] is True
+    assert projected["capture"].get("target_kind") == expected
+    assert "Private" not in json.dumps(projected)
+
+
+@pytest.mark.asyncio
+async def test_managed_access_probe_reports_usability_without_a_card(catalog):
+    control = ExecutionControl(catalog)
+    control.terminal_status = "failed"
+    original_wait = control.wait
+
+    async def wait(identity, timeout=None):
+        control.operations[identity].update(managed_access="unusable")
+        return await original_wait(identity, timeout)
+
+    control.wait = wait
+    tools, _, events = tools_for(control)
+    try:
+        result = await tools.execute("probe_app", {"target": "managed_access"})
+        assert result["status"] == "failed"
+        assert result["receipt"]["managed_access"] == "unusable"
+        assert control.submissions == [
+            {"command": "accounts.managed.refresh", "arguments": {}, "revision": None}
         ]
         assert tools.confirmation is None and not events
     finally:
@@ -259,7 +342,7 @@ async def test_private_settings_are_outside_model_authority(catalog):
             for action in ("settings.edit", "settings.inspect"):
                 assert (await execute(owner._tools, action, field=field))["status"] == "rejected"
             rejected = await owner._tools.execute(
-                "change_settings", {"changes": {field: "PRIVATE-EDIT"}}
+                "manage_proposal", {"action": "settings", "changes": {field: "PRIVATE-EDIT"}}
             )
             assert rejected["status"] == "rejected"
         context = await collect_agent_context(
@@ -282,7 +365,7 @@ async def test_private_settings_are_outside_model_authority(catalog):
             not private_fields() & view[module].get("settings", {}).keys()
             for module in view["modules"]
         )
-        current = await execute(owner._tools, "query.settings.current")
+        current = project_settings(await control.query("settings.current", {}))
         surfaces = json.dumps(
             [
                 context,
@@ -386,34 +469,49 @@ async def test_production_tools_apply_notice_and_speaker_with_terminal_effective
         owner = app.agent_chat()
         context = await collect_agent_context(control, activity=AgentActivity())
         owner._tools.observe_context(context)
+        speaker_changes = {
+            "stt.elevenlabs_scribe.enable_speaker_diarization": True,
+            "stt.soniox.enable_speaker_diarization": True,
+        }
         offered = await owner._tools.execute(
-            "change_settings",
+            "manage_proposal",
             {
-                "changes": {
-                    "chatbox.activation_notice.enabled": False,
-                    "stt.soniox.enable_speaker_diarization": False,
-                }
+                "action": "settings",
+                "changes": {**speaker_changes, "chatbox.activation_notice.enabled": False},
             },
         )
         assert offered["status"] == "needs_confirmation"
+        assert offered["confirmation"]["changes"] == speaker_changes
+        before = (await control.query("settings.current", {}))["settings"]["intent"]
+        assert before["stt"]["elevenlabs_scribe"]["enable_speaker_diarization"] is False
+        assert before["stt"]["soniox"]["enable_speaker_diarization"] is False
         completed = await owner.confirm(offered["confirmation"]["id"], True)
         assert completed["status"] == "applied" and completed["receipt"]["terminal"] is True
         current = (await control.query("settings.current", {}))["settings"]["intent"]
+        assert current["stt"]["elevenlabs_scribe"]["enable_speaker_diarization"] is True
+        assert current["stt"]["soniox"]["enable_speaker_diarization"] is True
+        notice = completed["confirmation"]
+        completed = await owner.confirm(notice["id"], True)
+        assert completed["status"] == "applied" and completed["receipt"]["terminal"] is True
+        current = (await control.query("settings.current", {}))["settings"]["intent"]
         assert current["osc"]["activation_notice_enabled"] is False
-        assert current["stt"]["soniox"]["enable_speaker_diarization"] is False
-        provider = await execute(owner._tools, "query.providers.status")
-        assert provider["status"] == "observed"
-        assert not provider["result"]["channels"]["self"]["effective_active"]
+        provider = await control.query("providers.status", {})
+        assert not provider["channels"]["self"]["effective_active"]
     finally:
         await app.stop()
     saved = json.loads(path.read_text(encoding="utf-8"))["intent"]
     assert saved["osc"]["activation_notice_enabled"] is False
-    assert saved["stt"]["soniox"]["enable_speaker_diarization"] is False
+    assert saved["stt"]["elevenlabs_scribe"]["enable_speaker_diarization"] is True
+    assert saved["stt"]["soniox"]["enable_speaker_diarization"] is True
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored_key",
+    ["deepgram_api_key", "gemini_api_key"],
+)
 async def test_production_key_deletion_card_removes_the_stored_key_across_restart(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, stored_key
 ):
     from puripuly_heart.app.services import application_audio_devices
     from puripuly_heart.composition import application_runtime
@@ -456,9 +554,7 @@ async def test_production_key_deletion_card_removes_the_stored_key_across_restar
         await app.start()
         try:
             app.control().bind_instance("synthetic-restarted-instance")
-            return (await app.control().query("secrets.presence", {}))["presence"][
-                "deepgram_api_key"
-            ]
+            return (await app.control().query("secrets.presence", {}))["presence"][stored_key]
         finally:
             await app.stop()
 
@@ -469,23 +565,31 @@ async def test_production_key_deletion_card_removes_the_stored_key_across_restar
         control.bind_instance("synthetic-key-deletion")
         stored = await control.submit(
             "secrets.set",
-            {"name": "deepgram_api_key", "value": "synthetic-deepgram-value"},
+            {"name": stored_key, "value": "synthetic-isolated-key-value"},
             request_id="synthetic-store",
         )
         if not stored.get("terminal"):
             stored = await control.wait(stored["operation_id"])
         assert stored["status"] == "applied"
         owner = app.agent_chat()
-        offered = await execute(owner._tools, "secrets.delete", name="deepgram_api_key")
+        arguments = {"action": "secrets.delete", "name": stored_key}
+        offered = await owner._execute_call(
+            {
+                "type": "function_call",
+                "name": "manage_proposal",
+                "call_id": "synthetic-delete",
+                "arguments": json.dumps(arguments),
+            },
+            arguments,
+            owner._generation,
+        )
         assert offered["status"] == "needs_confirmation"
-        assert owner.snapshot.confirmation_previous == {"secrets.deepgram_api_key": True}
-        assert (await control.query("secrets.presence", {}))["presence"]["deepgram_api_key"] is True
+        assert owner.snapshot.confirmation_previous == {f"secrets.{stored_key}": True}
+        assert (await control.query("secrets.presence", {}))["presence"][stored_key] is True
         completed = await owner.confirm(offered["confirmation"]["id"], True)
         assert completed["status"] == "applied" and completed["receipt"]["terminal"] is True
-        assert (await control.query("secrets.presence", {}))["presence"][
-            "deepgram_api_key"
-        ] is False
-        assert "synthetic-deepgram-value" not in json.dumps([completed, owner.report_archive])
+        assert (await control.query("secrets.presence", {}))["presence"][stored_key] is False
+        assert "synthetic-isolated-key-value" not in json.dumps([completed, owner.report_archive])
     finally:
         await app.stop()
     assert await presence() is False
@@ -527,7 +631,7 @@ async def test_private_presence_is_actual_boolean_metadata():
 
 
 def test_request_schema_rejects_private_targets(catalog):
-    schema = {"anyOf": request_schemas(catalog)}
+    schema = {"anyOf": [action.schema(catalog) for action in app_actions()]}
     for request in (
         {"action": "audio.target.set", "value": r"process:exe:C:\PRIVATE-FOLDER\app.exe"},
         {"action": "secrets.delete", "name": "invented-secret"},

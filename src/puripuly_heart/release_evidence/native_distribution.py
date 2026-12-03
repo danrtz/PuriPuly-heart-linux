@@ -22,6 +22,11 @@ from typing import Any
 
 from packaging.requirements import Requirement
 
+from puripuly_heart.release_evidence.native_packaging_pruning import (
+    ONNX_CAPI_RELATIVE_DIR,
+    ONNX_PRELOAD_DLLS,
+    prune_runtime_dependencies,
+)
 from puripuly_heart.release_evidence.native_pe import stage_vc_runtime
 
 _LAYOUT_SCHEMA = "puripuly-heart/native-artifact-layout/v1"
@@ -121,6 +126,10 @@ class NativeArtifactLayout:
             raise ValueError("native Python executable must be python.exe")
         if values["stdlib_archive"] != "python314.zip":
             raise ValueError("native standard library archive must be python314.zip")
+        if values["local_sherpa_runtime_root"] != str(ONNX_CAPI_RELATIVE_DIR):
+            raise ValueError(
+                "native sherpa preload must use the canonical ONNX Runtime capi directory"
+            )
         if values["python_archive"] != str(
             PurePosixPath(values["application_root"]) / "python.zip"
         ):
@@ -202,14 +211,22 @@ def _python_runtime_members(package_path: Path) -> dict[str, bytes]:
 
 
 def prepare_python_inputs(spec_path: Path, input_root: Path, cache_root: Path) -> dict[str, Any]:
-    spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    version = spec["versions"]["python"]
-    package_name = f"python.{version}.nupkg"
-    package_path = input_root / package_name
+    versions = json.loads(spec_path.read_text(encoding="utf-8"))["versions"]
+    version = versions["python"]
+    build_release = versions["python_build_release"]
+    manifest_path = input_root / f"manifest-{build_release}.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    short_version = version.rpartition(".")[0]
+    runtime = manifest["pythons"][short_version]
+    if (
+        runtime["full_version"] != version
+        or runtime["standalone_release_date"] != versions["python_dist_release"]
+        or manifest["dart_bridge_version"] != versions["dart_bridge"]
+    ):
+        raise ValueError(f"{manifest_path.name} does not match the pinned CPython and Dart bridge")
+    package_path = input_root / f"python.{version}.nupkg"
     members = _python_runtime_members(package_path)
-    runtime_dir = (
-        cache_root / "python-build" / f"v{version}-{spec['versions']['python_build_release']}"
-    )
+    runtime_dir = cache_root / "python-build" / f"v{version}-{build_release}"
     runtime_dir.mkdir(parents=True, exist_ok=True)
     runtime_path = runtime_dir / f"python-windows-for-dart-{version}.zip"
     with zipfile.ZipFile(runtime_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -217,27 +234,40 @@ def prepare_python_inputs(spec_path: Path, input_root: Path, cache_root: Path) -
             info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             archive.writestr(info, data)
-    manifest_name = f"manifest-{spec['versions']['python_build_release']}.json"
-    manifest = json.loads((input_root / manifest_name).read_text(encoding="utf-8"))
-    manifest["pythons"]["3.14"]["full_version"] = version
-    manifest["pythons"]["3.14"]["standalone_release_date"] = spec["versions"]["python_dist_release"]
-    manifest_path = cache_root / "python-build" / "puripuly-python-manifest.json"
-    _write_json(manifest_path, manifest)
     return {
         "runtime_archive": str(runtime_path),
         "manifest": str(manifest_path),
     }
 
 
-def filter_requirements(source: Path, destination: Path) -> list[str]:
-    excluded = {"flet-desktop", "soxr"}
+def _locked_scroll_wheel(repo_root: Path) -> dict[str, str]:
+    lock = tomllib.loads((repo_root / "uv.lock").read_text(encoding="utf-8"))
+    (package,) = (entry for entry in lock["package"] if entry["name"] == "puri-scroll")
+    relative = _safe_relative(package["source"]["path"])
+    wheel_path = repo_root.resolve().joinpath(*relative.parts)
+    (wheel,) = package["wheels"]
+    digest = _sha256(wheel_path)
+    if wheel["filename"] != relative.name or wheel["hash"] != f"sha256:{digest}":
+        raise ValueError(f"puri-scroll wheel differs from uv.lock: {relative}")
+    return {
+        "puri_scroll": package["version"],
+        "wheel_path": relative.as_posix(),
+        "wheel_sha256": digest,
+    }
+
+
+def filter_requirements(
+    source: Path, destination: Path, repo_root: Path, *, for_flet_fixture: bool = False
+) -> dict[str, str]:
+    wheel = _locked_scroll_wheel(repo_root)
+    excluded = set() if for_flet_fixture else {"flet-desktop", "soxr"}
     lines = source.read_text(encoding="utf-8").splitlines()
     preamble: list[str] = []
     requirements: list[list[str]] = []
     current: list[str] | None = None
     for line in lines:
         starts_requirement = bool(
-            line and not line[0].isspace() and not line.startswith(("#", "--")) and "==" in line
+            line and not line[0].isspace() and not line.startswith(("#", "--"))
         )
         if starts_requirement:
             current = [line]
@@ -247,9 +277,30 @@ def filter_requirements(source: Path, destination: Path) -> list[str]:
         else:
             current.append(line)
     kept = list(preamble)
+    if for_flet_fixture:
+        kept.append("--only-binary :all:")
     removed: list[str] = []
+    wheel_count = 0
     for block in requirements:
-        requirement = Requirement(block[0].rstrip().removesuffix("\\").strip())
+        row = block[0].rstrip()
+        reference = row.removesuffix("\\").strip()
+        continuation = " \\" if row.endswith("\\") else ""
+        if reference.endswith(".whl"):
+            wheel_path = _safe_relative(reference.removeprefix("./"))
+            digest = f"--hash=sha256:{wheel['wheel_sha256']}"
+            hashes = [
+                line.strip().removesuffix("\\").rstrip()
+                for line in block[1:]
+                if line.lstrip().startswith("--hash=")
+            ]
+            if wheel_path.as_posix() != wheel["wheel_path"] or hashes != [digest]:
+                raise ValueError("requirements did not preserve the locked puri-scroll wheel hash")
+            uri = repo_root.resolve().joinpath(*wheel_path.parts).as_uri()
+            block[0] = f"puri-scroll @ {uri}{continuation}"
+            kept.extend(block)
+            wheel_count += 1
+            continue
+        requirement = Requirement(reference)
         name = _canonical_name(requirement.name)
         if name in excluded:
             removed.append(name)
@@ -257,14 +308,15 @@ def filter_requirements(source: Path, destination: Path) -> list[str]:
         if requirement.marker is not None:
             if not requirement.marker.evaluate(_NATIVE_MARKER_ENVIRONMENT):
                 continue
-            continuation = " \\" if block[0].rstrip().endswith("\\") else ""
             block[0] = str(requirement).split(";", 1)[0].rstrip() + continuation
         kept.extend(block)
     if sorted(removed) != sorted(excluded):
         raise ValueError(f"requirements did not contain exactly the native exclusions: {removed}")
+    if wheel_count != 1:
+        raise ValueError("requirements did not contain exactly one locked puri-scroll wheel")
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text("\n".join(kept).rstrip() + "\n", encoding="utf-8", newline="\n")
-    return removed
+    return wheel
 
 
 def stage_product_metadata(site_packages: Path, pyproject_path: Path) -> dict[str, str]:
@@ -391,8 +443,10 @@ def validate_target(target_root: Path, layout_path: Path, soxr_manifest: Path) -
         target_root / "app/puripuly_heart/data/fonts/NotoSansCJK-Medium.ttc",
         target_root / "site-packages/soxr/soxr.dll",
         target_root.joinpath("site-packages", *_SOUNDDEVICE_STANDARD_DLL.parts),
-        target_root / "_runtime/local_qwen/onnxruntime.dll",
-        target_root / "_runtime/local_qwen/onnxruntime_providers_shared.dll",
+        *(
+            layout.resolve(target_root, "local_sherpa_runtime_root") / name
+            for name in ONNX_PRELOAD_DLLS
+        ),
         *(
             target_root / name
             for name in (
@@ -419,7 +473,7 @@ def validate_target(target_root: Path, layout_path: Path, soxr_manifest: Path) -
         "soxr": verify_soxr_packaging(
             target_root, Path(__file__).resolve().parents[3], soxr_manifest
         ),
-        "llama": verify_package(target_root),
+        "llama": verify_package(target_root, launch=True),
     }
 
 
@@ -657,7 +711,6 @@ def _archive_members(
                     raise ValueError(f"Python archive cannot contain native binaries: {name}")
             if not stdlib and (
                 name.startswith("product_bootstrap.")
-                or name.startswith("prompts/")
                 or (name.startswith("puripuly_heart/data/") and path.suffix not in {".py", ".pyc"})
             ):
                 raise ValueError(f"Python archive contains filesystem-only content: {name}")
@@ -836,8 +889,9 @@ def bundle_runtime(target_root: Path, layout_path: Path, bytecode_path: Path) ->
             suffix = path.suffix.lower()
             stdlib = root == stdlib_root
             flet = root == dependency_root and relative.parts[0] == "flet"
-            filesystem_resource = root == application_root and (
-                relative.parts[0] == "prompts" or relative.parts[:2] == ("puripuly_heart", "data")
+            filesystem_resource = root == application_root and relative.parts[:2] == (
+                "puripuly_heart",
+                "data",
             )
             if suffix in {".pyd", ".dll", ".so", ".dylib", ".exe"} and (
                 stdlib
@@ -1239,6 +1293,9 @@ def _parser() -> argparse.ArgumentParser:
     filter_parser = commands.add_parser("filter-requirements")
     filter_parser.add_argument("source", type=Path)
     filter_parser.add_argument("destination", type=Path)
+    filter_parser.add_argument("--repo-root", type=Path, required=True)
+    filter_parser.add_argument("--for-flet-fixture", action="store_true")
+    filter_parser.add_argument("--output", type=Path)
     metadata = commands.add_parser("stage-product-metadata")
     metadata.add_argument("--site-packages", type=Path, required=True)
     metadata.add_argument("--pyproject", type=Path, required=True)
@@ -1246,6 +1303,9 @@ def _parser() -> argparse.ArgumentParser:
     sounddevice = commands.add_parser("stage-sounddevice-runtime")
     sounddevice.add_argument("--site-packages", type=Path, required=True)
     sounddevice.add_argument("--output", type=Path)
+    pruning = commands.add_parser("prune-runtime")
+    pruning.add_argument("--target-root", type=Path, required=True)
+    pruning.add_argument("--output", type=Path, required=True)
     vc_runtime = commands.add_parser("stage-vc-runtime")
     vc_runtime.add_argument("--target-root", type=Path, required=True)
     vc_runtime.add_argument("--cmake-build-dir", type=Path, required=True)
@@ -1286,7 +1346,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "prepare-python-inputs":
         _write_json(args.output, prepare_python_inputs(args.spec, args.input_root, args.cache_root))
     elif args.command == "filter-requirements":
-        filter_requirements(args.source, args.destination)
+        _write_json(
+            args.output,
+            filter_requirements(
+                args.source,
+                args.destination,
+                args.repo_root,
+                for_flet_fixture=args.for_flet_fixture,
+            ),
+        )
     elif args.command == "stage-product-metadata":
         _write_json(
             args.output,
@@ -1297,6 +1365,8 @@ def main(argv: list[str] | None = None) -> int:
             args.output,
             stage_sounddevice_portaudio_runtime(args.site_packages),
         )
+    elif args.command == "prune-runtime":
+        _write_json(args.output, prune_runtime_dependencies(args.target_root))
     elif args.command == "stage-vc-runtime":
         _write_json(args.output, stage_vc_runtime(args.target_root, args.cmake_build_dir))
     elif args.command == "finalize-soxr-wheel":

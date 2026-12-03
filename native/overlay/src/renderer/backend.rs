@@ -100,6 +100,7 @@ enum GpuReadinessProbe {
     Ready,
     Pending,
     Failed,
+    NativeFailed(crate::runtime_diagnostics::NativeFailure),
 }
 
 async fn resolve_bounded_gpu_readiness(
@@ -114,6 +115,7 @@ async fn resolve_bounded_gpu_readiness(
         match poll() {
             GpuReadinessProbe::Ready => return ReadinessOutcome::Ready,
             GpuReadinessProbe::Failed => return ReadinessOutcome::Failed,
+            GpuReadinessProbe::NativeFailed(failure) => return ReadinessOutcome::NativeFailed(failure),
             GpuReadinessProbe::Pending if timed_out() => return ReadinessOutcome::TimedOut,
             GpuReadinessProbe::Pending => tokio::task::yield_now().await,
         }
@@ -356,6 +358,15 @@ impl CaptionRenderer {
         self.test_incomplete_producer.get() || self.backend.borrow().has_incomplete_producer()
     }
 
+    #[cfg(windows)]
+    pub(crate) fn flush_submitted_frame(&self) {
+        if let RenderBackend::Windows(renderer) = &*self.backend.borrow() {
+            unsafe {
+                renderer.d3d_context.Flush();
+            }
+        }
+    }
+
     pub async fn prepare_frame_for_submission(
         &self,
         cancellation: &ReadinessCancellation,
@@ -414,7 +425,7 @@ impl CaptionRenderer {
                 .prepare_frame_for_submission(cancellation)
                 .await
         };
-        if matches!(outcome, ReadinessOutcome::Ready | ReadinessOutcome::Failed) {
+        if matches!(outcome, ReadinessOutcome::Ready | ReadinessOutcome::Failed | ReadinessOutcome::NativeFailed(_)) {
             self.test_incomplete_producer.set(false);
         }
         outcome
@@ -779,12 +790,12 @@ impl WindowsCaptionRenderer {
         let dwrite_factory = create_dwrite_factory()?;
         let factory2: IDWriteFactory2 = dwrite_factory
             .cast()
-            .map_err(|error| CaptionRenderError::Init(error.to_string()))?;
+            .map_err(|error| CaptionRenderError::from_windows("renderer_init", error))?;
         let system_font_collection = get_system_font_collection(&dwrite_factory)?;
         let system_font_fallback = unsafe {
             factory2
                 .GetSystemFontFallback()
-                .map_err(|error| CaptionRenderError::Init(error.to_string()))?
+                .map_err(|error| CaptionRenderError::from_windows("renderer_init", error))?
         };
         let (font_resolver, bundled_font_collection) =
             initialize_bundled_font_collection(&dwrite_factory);
@@ -809,7 +820,7 @@ impl WindowsCaptionRenderer {
         let cache_outline_brush = unsafe {
             d2d_context
                 .CreateSolidColorBrush(&d2d_color(TEXT_OUTLINE_COLOR), None)
-                .map_err(|error| CaptionRenderError::Init(error.to_string()))?
+                .map_err(|error| CaptionRenderError::from_windows("renderer_init", error))?
         };
         let cache_self_text_brush = unsafe {
             d2d_context
@@ -820,7 +831,7 @@ impl WindowsCaptionRenderer {
                     )),
                     None,
                 )
-                .map_err(|error| CaptionRenderError::Init(error.to_string()))?
+                .map_err(|error| CaptionRenderError::from_windows("renderer_init", error))?
         };
         let mut cache_peer_text_brushes =
             Vec::with_capacity(super::types::PEER_TEXT_FILL_COLORS.len());
@@ -828,13 +839,13 @@ impl WindowsCaptionRenderer {
             cache_peer_text_brushes.push(unsafe {
                 d2d_context
                     .CreateSolidColorBrush(&d2d_color(color), None)
-                    .map_err(|error| CaptionRenderError::Init(error.to_string()))?
+                    .map_err(|error| CaptionRenderError::from_windows("renderer_init", error))?
             });
         }
         let speaker_divider_fill_brush = unsafe {
             d2d_context
                 .CreateSolidColorBrush(&d2d_color(SPEAKER_DIVIDER_FILL_COLOR), None)
-                .map_err(|error| CaptionRenderError::Init(error.to_string()))?
+                .map_err(|error| CaptionRenderError::from_windows("renderer_init", error))?
         };
         let mut renderer = Self {
             d2d_factory,
@@ -886,8 +897,10 @@ impl WindowsCaptionRenderer {
                 MiscFlags: 0,
             };
             let mut query: Option<ID3D11Query> = None;
-            if unsafe { self._d3d_device.CreateQuery(&description, Some(&mut query)) }.is_err() {
-                return ReadinessOutcome::Failed;
+            if let Err(error) = unsafe { self._d3d_device.CreateQuery(&description, Some(&mut query)) } {
+                return ReadinessOutcome::NativeFailed(crate::runtime_diagnostics::NativeFailure::new(
+                    "gpu_query_create", Some(error.code().0),
+                ));
             }
             let Some(query) = query else {
                 return ReadinessOutcome::Failed;
@@ -920,8 +933,10 @@ impl WindowsCaptionRenderer {
                         D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
                     )
                 };
-                if result.is_err() {
-                    return GpuReadinessProbe::Failed;
+                if let Err(error) = result {
+                    return GpuReadinessProbe::NativeFailed(crate::runtime_diagnostics::NativeFailure::new(
+                        "gpu_query_poll", Some(error.code().0),
+                    ));
                 }
                 if ready.as_bool() {
                     return GpuReadinessProbe::Ready;
@@ -930,7 +945,7 @@ impl WindowsCaptionRenderer {
             },
         )
         .await;
-        if matches!(outcome, ReadinessOutcome::Ready | ReadinessOutcome::Failed) {
+        if matches!(outcome, ReadinessOutcome::Ready | ReadinessOutcome::Failed | ReadinessOutcome::NativeFailed(_)) {
             self.outstanding_query.replace(None);
         }
         outcome
@@ -977,20 +992,20 @@ impl WindowsCaptionRenderer {
         let text_layout = unsafe {
             self.dwrite_factory
                 .CreateTextLayout(&utf16, &text_format, 512.0, font_size_px * 1.5)
-                .map_err(|error| CaptionRenderError::Draw(error.to_string()))?
+                .map_err(|error| CaptionRenderError::from_windows("draw", error))?
         };
         if let Ok(text_layout_2) = text_layout.cast::<IDWriteTextLayout2>() {
             unsafe {
                 text_layout_2
                     .SetFontFallback(&self.system_font_fallback)
-                    .map_err(|error| CaptionRenderError::Draw(error.to_string()))?;
+                    .map_err(|error| CaptionRenderError::from_windows("draw", error))?;
             }
         }
         let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
         unsafe {
             text_layout
                 .GetMetrics(&mut metrics)
-                .map_err(|error| CaptionRenderError::Draw(error.to_string()))?;
+                .map_err(|error| CaptionRenderError::from_windows("draw", error))?;
         }
         Ok(())
     }
@@ -1066,7 +1081,7 @@ impl WindowsCaptionRenderer {
                     let layer = self
                         .d2d_context
                         .CreateLayer(None)
-                        .map_err(|error| CaptionRenderError::Draw(error.to_string()))?;
+                        .map_err(|error| CaptionRenderError::from_windows("draw", error))?;
                     let layer_parameters = D2D1_LAYER_PARAMETERS1 {
                         contentBounds: D2D_RECT_F {
                             left: 0.0,
@@ -1142,17 +1157,16 @@ impl WindowsCaptionRenderer {
         &mut self,
         block: &ResolvedBlockLayout,
         line: &ResolvedLineLayout,
-        role: LineRole,
+        key: &LineCacheKey,
         diagnostics: &mut RenderDiagnostics,
     ) -> Result<ID2D1CommandList, CaptionRenderError> {
-        let key = self.line_cache_key(block, line, role);
-        if let Some(cached) = self.caches.line_cache.get(&key) {
+        if let Some(cached) = self.caches.line_cache.get(key) {
             diagnostics.line_cache_hits += 1;
             return Ok(cached.clone());
         }
         diagnostics.line_cache_misses += 1;
         let cached = self.build_cached_line_visual(block, line)?;
-        self.caches.line_cache.insert(key, cached.clone());
+        self.caches.line_cache.insert(key.clone(), cached.clone());
         Ok(cached)
     }
 
@@ -1182,7 +1196,7 @@ impl WindowsCaptionRenderer {
         let command_list = unsafe {
             self.d2d_context
                 .CreateCommandList()
-                .map_err(|error| CaptionRenderError::Draw(error.to_string()))?
+                .map_err(|error| CaptionRenderError::from_windows("draw", error))?
         };
         unsafe {
             self.d2d_context.SetTarget(&command_list);
@@ -1214,7 +1228,7 @@ impl WindowsCaptionRenderer {
         let end_draw_result = unsafe {
             self.d2d_context
                 .EndDraw(None, None)
-                .map_err(|error| CaptionRenderError::Draw(error.to_string()))
+                .map_err(|error| CaptionRenderError::from_windows("draw", error))
         };
         unsafe {
             self.d2d_context.SetTarget(previous_target.as_ref());
@@ -1227,7 +1241,7 @@ impl WindowsCaptionRenderer {
                 unsafe {
                     command_list
                         .Close()
-                        .map_err(|error| CaptionRenderError::Draw(error.to_string()))?;
+                        .map_err(|error| CaptionRenderError::from_windows("draw", error))?;
                 }
                 Ok(command_list)
             }
@@ -1346,7 +1360,7 @@ impl WindowsCaptionRenderer {
                     continue;
                 }
                 let visual = self
-                    .cached_line_visual(block, line, role, diagnostics)
+                    .cached_line_visual(block, line, &key, diagnostics)
                     .map_err(|error| prefix_render_error("line_cache_build", error))?;
                 prepared.lines.insert(key, visual);
             }
@@ -1414,26 +1428,13 @@ impl WindowsCaptionRenderer {
         self.frame_text_format_cache_hits = 0;
         self.frame_text_format_cache_misses = 0;
         let mut diagnostics = RenderDiagnostics::default();
-        for block in &blocks {
-            let key = policy.layout_cache_key_for_block_windows(
-                block,
-                width,
-                presentation,
-                &self.layout_engine,
-            );
-            if self.caches.layout_cache.contains_key(&key) {
-                diagnostics.layout_cache_hits += 1;
-            } else {
-                diagnostics.layout_cache_misses += 1;
-            }
-        }
         let layout = match policy.resolve_blocks_for_presentation_windows_cached(
-            blocks.clone(),
+            &blocks,
             width,
             height,
             presentation,
             &self.layout_engine,
-            Some(&mut self.caches.layout_cache),
+            Some((&mut self.caches.layout_cache, &mut diagnostics)),
         ) {
             Ok(layout) => {
                 diagnostics.directwrite_layout_success_count += 1;
@@ -1566,7 +1567,7 @@ impl WindowsCaptionRenderer {
         let end_draw_result = unsafe {
             self.d2d_context
                 .EndDraw(None, None)
-                .map_err(|error| CaptionRenderError::Draw(format!("frame_compose: {}", error)))
+                .map_err(|error| CaptionRenderError::from_windows("draw", error))
         };
 
         match (render_result, end_draw_result) {
@@ -1728,19 +1729,19 @@ impl WindowsCaptionRenderer {
                     word_wrapping,
                 );
             }
-            Err(error) => return Err(CaptionRenderError::Draw(error.to_string())),
+            Err(error) => return Err(CaptionRenderError::from_windows("draw", error)),
         };
         unsafe {
             text_format
                 .SetWordWrapping(word_wrapping)
-                .map_err(|error| CaptionRenderError::Draw(error.to_string()))?;
+                .map_err(|error| CaptionRenderError::from_windows("draw", error))?;
             text_format
                 .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)
-                .map_err(|error| CaptionRenderError::Draw(error.to_string()))?;
+                .map_err(|error| CaptionRenderError::from_windows("draw", error))?;
             if let Ok(text_format_1) = text_format.cast::<IDWriteTextFormat1>() {
                 text_format_1
                     .SetFontFallback(&self.system_font_fallback)
-                    .map_err(|error| CaptionRenderError::Draw(error.to_string()))?;
+                    .map_err(|error| CaptionRenderError::from_windows("draw", error))?;
             }
         }
         Ok((text_format, resolved_style.style_key))
@@ -1759,13 +1760,13 @@ impl WindowsCaptionRenderer {
         let text_layout = unsafe {
             self.dwrite_factory
                 .CreateTextLayout(&utf16, &text_format, max_width_px, max_height_px)
-                .map_err(|error| CaptionRenderError::Draw(error.to_string()))?
+                .map_err(|error| CaptionRenderError::from_windows("draw", error))?
         };
         if let Ok(text_layout_2) = text_layout.cast::<IDWriteTextLayout2>() {
             unsafe {
                 text_layout_2
                     .SetFontFallback(&self.system_font_fallback)
-                    .map_err(|error| CaptionRenderError::Draw(error.to_string()))?;
+                    .map_err(|error| CaptionRenderError::from_windows("draw", error))?;
             }
         }
         Ok(text_layout)
@@ -1784,13 +1785,13 @@ impl WindowsCaptionRenderer {
         let text_layout = unsafe {
             self.dwrite_factory
                 .CreateTextLayout(&utf16, &text_format, max_width_px, max_height_px)
-                .map_err(|error| CaptionRenderError::Draw(error.to_string()))?
+                .map_err(|error| CaptionRenderError::from_windows("draw", error))?
         };
         if let Ok(text_layout_2) = text_layout.cast::<IDWriteTextLayout2>() {
             unsafe {
                 text_layout_2
                     .SetFontFallback(&self.system_font_fallback)
-                    .map_err(|error| CaptionRenderError::Draw(error.to_string()))?;
+                    .map_err(|error| CaptionRenderError::from_windows("draw", error))?;
             }
         }
         Ok(text_layout)
@@ -1912,14 +1913,14 @@ impl WindowsCaptionRenderer {
                     &mut index,
                     &mut exists,
                 )
-                .map_err(|error| CaptionRenderError::Draw(error.to_string()))?;
+                .map_err(|error| CaptionRenderError::from_windows("draw", error))?;
             if !exists.as_bool() {
                 return Ok(None);
             }
             self.system_font_collection
                 .GetFontFamily(index)
                 .map(Some)
-                .map_err(|error| CaptionRenderError::Draw(error.to_string()))
+                .map_err(|error| CaptionRenderError::from_windows("draw", error))
         }
     }
 }
@@ -1938,7 +1939,7 @@ fn d2d_color(color: (f32, f32, f32, f32)) -> D2D1_COLOR_F {
 fn create_dwrite_factory() -> Result<IDWriteFactory, CaptionRenderError> {
     unsafe {
         DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
-            .map_err(|error| CaptionRenderError::Init(error.to_string()))
+            .map_err(|error| CaptionRenderError::from_windows("renderer_init", error))
     }
 }
 
@@ -2068,7 +2069,7 @@ fn get_system_font_collection(
     unsafe {
         factory
             .GetSystemFontCollection(&mut collection, false)
-            .map_err(|error| CaptionRenderError::Init(error.to_string()))?;
+            .map_err(|error| CaptionRenderError::from_windows("renderer_init", error))?;
     }
     collection.ok_or_else(|| CaptionRenderError::Init("system font collection missing".into()))
 }
@@ -2077,7 +2078,7 @@ fn get_system_font_collection(
 fn create_d2d_factory() -> Result<ID2D1Factory1, CaptionRenderError> {
     unsafe {
         D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
-            .map_err(|error| CaptionRenderError::Init(error.to_string()))
+            .map_err(|error| CaptionRenderError::from_windows("renderer_init", error))
     }
 }
 
@@ -2123,7 +2124,7 @@ fn create_d3d_device_for_driver(
             None,
             Some(&mut context),
         )
-        .map_err(|_| CaptionRenderError::HardwareDevice("D3D11 device creation failed".into()))?;
+        .map_err(|error| CaptionRenderError::from_windows("hardware_device", error))?;
     }
 
     let device =
@@ -2137,11 +2138,11 @@ fn create_d3d_device_for_driver(
 fn renderer_adapter_identity(device: &ID3D11Device) -> Result<AdapterIdentity, CaptionRenderError> {
     let dxgi_device: IDXGIDevice = device
         .cast()
-        .map_err(|_| CaptionRenderError::Init("renderer adapter identity unavailable".into()))?;
+        .map_err(|error| CaptionRenderError::from_windows("renderer_init", error))?;
     let adapter = unsafe { dxgi_device.GetAdapter() }
-        .map_err(|_| CaptionRenderError::Init("renderer adapter identity unavailable".into()))?;
+        .map_err(|error| CaptionRenderError::from_windows("renderer_init", error))?;
     let description = unsafe { adapter.GetDesc() }
-        .map_err(|_| CaptionRenderError::Init("renderer adapter identity unavailable".into()))?;
+        .map_err(|error| CaptionRenderError::from_windows("renderer_init", error))?;
     Ok(AdapterIdentity::DxgiLuid {
         high: description.AdapterLuid.HighPart,
         low: description.AdapterLuid.LowPart,
@@ -2174,7 +2175,7 @@ fn create_target_texture(
     unsafe {
         device
             .CreateTexture2D(&description, None, Some(&mut texture))
-            .map_err(|error| CaptionRenderError::Init(error.to_string()))?;
+            .map_err(|error| CaptionRenderError::from_windows("renderer_init", error))?;
     }
 
     texture.ok_or_else(|| CaptionRenderError::Init("renderer texture missing".into()))
@@ -2187,7 +2188,7 @@ fn create_target_bitmap(
 ) -> Result<ID2D1Bitmap1, CaptionRenderError> {
     let dxgi_surface: IDXGISurface = texture
         .cast()
-        .map_err(|error| CaptionRenderError::Init(error.to_string()))?;
+        .map_err(|error| CaptionRenderError::from_windows("renderer_init", error))?;
     let bitmap_properties = D2D1_BITMAP_PROPERTIES1 {
         pixelFormat: D2D1_PIXEL_FORMAT {
             format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -2201,7 +2202,7 @@ fn create_target_bitmap(
     unsafe {
         context
             .CreateBitmapFromDxgiSurface(&dxgi_surface, Some(&bitmap_properties))
-            .map_err(|error| CaptionRenderError::Init(error.to_string()))
+            .map_err(|error| CaptionRenderError::from_windows("renderer_init", error))
     }
 }
 
@@ -2212,16 +2213,16 @@ fn create_d2d_context(
 ) -> Result<ID2D1DeviceContext, CaptionRenderError> {
     let dxgi_device: IDXGIDevice = device
         .cast()
-        .map_err(|error| CaptionRenderError::Init(error.to_string()))?;
+        .map_err(|error| CaptionRenderError::from_windows("renderer_init", error))?;
     let d2d_device = unsafe {
         factory
             .CreateDevice(&dxgi_device)
-            .map_err(|error| CaptionRenderError::Init(error.to_string()))?
+            .map_err(|error| CaptionRenderError::from_windows("renderer_init", error))?
     };
     let d2d_context = unsafe {
         d2d_device
             .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
-            .map_err(|error| CaptionRenderError::Init(error.to_string()))?
+            .map_err(|error| CaptionRenderError::from_windows("renderer_init", error))?
     };
     Ok(d2d_context)
 }
@@ -2255,6 +2256,7 @@ fn prefix_render_error(stage: &str, error: CaptionRenderError) -> CaptionRenderE
         CaptionRenderError::Draw(message) => {
             CaptionRenderError::Draw(format!("{stage}: {message}"))
         }
+        CaptionRenderError::Native(failure) => CaptionRenderError::Native(failure),
     }
 }
 
@@ -2753,10 +2755,11 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_graphics_cache_rejection_and_eviction_preserve_current_pixels_and_target() {
-        use crate::renderer::cache::BoundedLruCache;
+        use crate::renderer::cache::{BoundedLruCache, LayoutCache};
         for entries in [0, 1, 2] {
             let mut renderer = super::WindowsCaptionRenderer::new(None).unwrap();
             let mut reference = super::WindowsCaptionRenderer::new(None).unwrap();
+            renderer.caches.layout_cache = LayoutCache::with_capacity(entries);
             renderer.caches.line_cache = BoundedLruCache::with_capacity(entries);
             renderer.caches.block_cache = BoundedLruCache::with_capacity(entries);
             let mut previous_target = None;
@@ -2771,10 +2774,11 @@ mod tests {
                         .with_channel(CaptionChannel::PeerChannel)
                         .with_variant(CaptionBlockVariant::Finalized)
                         .with_secondary_text(if revision % 2 == 0 { &text } else { "" }, true);
+                let self_revision = revision / 2;
                 let blocks = vec![
-                    CaptionBlock::new("self:one", format!("self {revision}"))
+                    CaptionBlock::new("self:one", format!("self {self_revision} e\u{301} ☕"))
                         .with_channel(CaptionChannel::SelfChannel)
-                        .with_variant(if revision % 2 == 0 {
+                        .with_variant(if self_revision % 2 == 0 {
                             CaptionBlockVariant::ActiveSelf
                         } else {
                             CaptionBlockVariant::Finalized
@@ -2797,7 +2801,7 @@ mod tests {
                         .await,
                     ReadinessOutcome::Ready
                 );
-                reference
+                let unchanged_reference = reference
                     .render(
                         &CaptionLayoutPolicy::default(),
                         &CaptionPresentation::default(),
@@ -2813,6 +2817,12 @@ mod tests {
                         .await,
                     ReadinessOutcome::Ready
                 );
+                assert_eq!(frame.layout(), unchanged_reference.layout());
+                assert_eq!(frame.diagnostics().directwrite_layout_success_count, 1);
+                let expected_hits = u32::from(entries == 2 && revision % 2 == 1);
+                assert_eq!(frame.diagnostics().layout_cache_hits, expected_hits);
+                assert_eq!(frame.diagnostics().layout_cache_misses, 2 - expected_hits);
+                assert!(frame.diagnostics().layout_cache_size <= entries);
                 assert!(frame.diagnostics().line_cache_size <= entries);
                 assert!(frame.diagnostics().block_cache_size <= entries);
                 if let Some(target) = previous_target {
@@ -2836,7 +2846,7 @@ mod tests {
         let policy = CaptionLayoutPolicy::default();
         let layout = policy
             .resolve_blocks_for_presentation_windows_cached(
-                vec![CaptionBlock::new("large", "hello")],
+                &[CaptionBlock::new("large", "hello")],
                 4096,
                 1056,
                 &CaptionPresentation::default(),
@@ -2852,8 +2862,9 @@ mod tests {
         for channel in [CaptionChannel::SelfChannel, CaptionChannel::PeerChannel] {
             block.channel = Some(channel);
             for role in [LineRole::Primary, LineRole::Secondary] {
+                let key = renderer.line_cache_key(&block, &line, role);
                 let visual = renderer
-                    .cached_line_visual(&block, &line, role, &mut diagnostics)
+                    .cached_line_visual(&block, &line, &key, &mut diagnostics)
                     .unwrap();
                 let bounds = unsafe { renderer.d2d_context.GetImageLocalBounds(&visual) }.unwrap();
                 let pixel_equivalent_bytes = f64::from(bounds.right - bounds.left)
@@ -2861,7 +2872,7 @@ mod tests {
                     * 4.0;
                 assert!(pixel_equivalent_bytes > 64.0 * 1024.0 * 1024.0);
                 renderer
-                    .cached_line_visual(&block, &line, role, &mut diagnostics)
+                    .cached_line_visual(&block, &line, &key, &mut diagnostics)
                     .unwrap();
             }
         }
@@ -2993,59 +3004,21 @@ mod tests {
     }
 
     #[test]
-    fn changed_damage_band_expands_by_safety_margin() {
-        let mut previous_layout = Some(frame(vec![block("peer:1", 100.0, 200.0, "old")], 500));
-
-        let rendered = prepare_layout_for_render(
-            &mut previous_layout,
-            frame(vec![block("peer:1", 120.0, 220.0, "new")], 500),
-        );
-
-        let damage_band = rendered.damage_band.expect("changed block should damage");
-        assert_eq!(damage_band.top_px, 68.0);
-        assert_eq!(damage_band.bottom_px, 252.0);
-    }
-
-    #[test]
-    fn expanded_damage_band_clamps_to_surface_bounds() {
-        let mut previous_layout = Some(frame(vec![block("peer:1", 4.0, 16.0, "old")], 40));
-
-        let rendered = prepare_layout_for_render(
-            &mut previous_layout,
-            frame(vec![block("peer:1", 8.0, 24.0, "new")], 40),
-        );
-
-        let damage_band = rendered.damage_band.expect("changed block should damage");
-        assert_eq!(damage_band.top_px, 0.0);
-        assert_eq!(damage_band.bottom_px, 40.0);
-    }
-
-    #[test]
-    fn expanded_damage_band_clamps_fully_offscreen_top_bounds() {
-        let mut previous_layout = Some(frame(vec![block("peer:1", -120.0, -80.0, "old")], 100));
-
-        let rendered = prepare_layout_for_render(
-            &mut previous_layout,
-            frame(vec![block("peer:1", -110.0, -90.0, "new")], 100),
-        );
-
-        let damage_band = rendered.damage_band.expect("changed block should damage");
-        assert_eq!(damage_band.top_px, 0.0);
-        assert_eq!(damage_band.bottom_px, 0.0);
-    }
-
-    #[test]
-    fn expanded_damage_band_clamps_fully_offscreen_bottom_bounds() {
-        let mut previous_layout = Some(frame(vec![block("peer:1", 180.0, 220.0, "old")], 100));
-
-        let rendered = prepare_layout_for_render(
-            &mut previous_layout,
-            frame(vec![block("peer:1", 190.0, 230.0, "new")], 100),
-        );
-
-        let damage_band = rendered.damage_band.expect("changed block should damage");
-        assert_eq!(damage_band.top_px, 100.0);
-        assert_eq!(damage_band.bottom_px, 100.0);
+    fn changed_damage_band_expands_and_clamps_to_surface() {
+        for (case, height, old, new, expected) in [
+            ("interior", 500, (100.0, 200.0), (120.0, 220.0), (68.0, 252.0)),
+            ("both edges", 40, (4.0, 16.0), (8.0, 24.0), (0.0, 40.0)),
+            ("above", 100, (-120.0, -80.0), (-110.0, -90.0), (0.0, 0.0)),
+            ("below", 100, (180.0, 220.0), (190.0, 230.0), (100.0, 100.0)),
+        ] {
+            let mut previous_layout = Some(frame(vec![block("peer:1", old.0, old.1, "old")], height));
+            let rendered = prepare_layout_for_render(
+                &mut previous_layout,
+                frame(vec![block("peer:1", new.0, new.1, "new")], height),
+            );
+            let damage_band = rendered.damage_band.expect("changed block should damage");
+            assert_eq!((damage_band.top_px, damage_band.bottom_px), expected, "{case}");
+        }
     }
 
     #[test]
@@ -3089,7 +3062,7 @@ mod tests {
         let policy = CaptionLayoutPolicy::default();
         let layout = policy
             .resolve_blocks_for_presentation_windows_cached(
-                vec![CaptionBlock::new("latin", "hello style identity")],
+                &[CaptionBlock::new("latin", "hello style identity")],
                 3840,
                 1024,
                 &CaptionPresentation::default(),
@@ -3184,7 +3157,7 @@ fn resolve_family_weight(
         let font = unsafe {
             family
                 .GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL)
-                .map_err(|error| CaptionRenderError::Draw(error.to_string()))?
+                .map_err(|error| CaptionRenderError::from_windows("draw", error))?
         };
         if unsafe { font.GetWeight() } == weight {
             return Ok(Some(weight));

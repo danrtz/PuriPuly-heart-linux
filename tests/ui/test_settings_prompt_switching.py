@@ -13,7 +13,6 @@ from puripuly_heart.app.wiring.wiring_provider_runtime_policy import (
 )
 from puripuly_heart.config.prompts import load_prompt_for_provider
 from puripuly_heart.config.provider_values import (
-    GeminiLLMModel,
     LLMProviderName,
     QwenLLMModel,
     STTProviderName,
@@ -43,15 +42,11 @@ def _settings(
     settings = AppSettingsVNext()
     translation = settings.intent.translation
     if model is not None or connection is not None or history is not None:
-        gemini = translation.gemini
-        if model == "gemini_flash":
-            gemini = replace(gemini, llm_model="gemini-3.8-flash")
         translation = replace(
             translation,
             model=model or translation.model,
             connection=connection or translation.connection,
             connection_history=history or dict(translation.connection_history),
-            gemini=gemini,
         )
     languages = settings.intent.languages
     if source_language is not None:
@@ -153,17 +148,6 @@ def test_settings_view_switches_prompt_on_llm_change(monkeypatch, settings_event
         == LLMProviderName.LOCAL_LLM.value
     )
 
-    view._on_llm_selected(TranslationModel.GEMINI_FLASH.value)
-    pending = view.build_provider_apply_settings()
-
-    assert view._prompt_editor.value == load_prompt_for_provider("gemini")
-    assert _llm(settings) == LLMProviderName.OPENROUTER.value
-    assert pending is not None
-    assert (
-        _llm(apply_provider_intent(settings_events.settings, pending))
-        == LLMProviderName.GEMINI.value
-    )
-
     view._on_llm_selected(TranslationModel.GEMMA4_26B_31B.value)
     pending = view.build_provider_apply_settings()
 
@@ -195,9 +179,6 @@ def test_prompt_tab_labels_and_tag_editor_copy_render_from_i18n(
 
         assert view._persona_title.value == t("settings.section.persona")
         assert view._custom_vocab_title.value == t("settings.section.custom_vocabulary")
-        assert view._custom_vocab_description_text.value == t(
-            "settings.custom_vocabulary.description"
-        )
         assert view._custom_vocab_tag_editor._input_field.hint_text == ""  # noqa: SLF001
     finally:
         i18n_module.set_locale(previous_locale)
@@ -216,46 +197,46 @@ def test_settings_view_uses_single_prompt_across_provider_switches(
     monkeypatch, settings_events
 ) -> None:
     settings = _settings(
-        model="gemini_flash",
+        model="deepseek_v4_flash_41",
         connection="official_byok",
-        prompt="GEMINI CUSTOM",
+        prompt="CUSTOM PROMPT",
     )
 
     view = _make_settings_view(monkeypatch)
     settings_events.load(view, settings, config_path=Path("settings.json"))
 
-    assert view._prompt_editor.value == "GEMINI CUSTOM"
+    assert view._prompt_editor.value == "CUSTOM PROMPT"
 
     view._on_llm_selected(TranslationModel.QWEN_38_FLASH.value)
     pending = view.build_provider_apply_settings()
-    assert view._prompt_editor.value == "GEMINI CUSTOM"
-    assert _prompt(settings) == "GEMINI CUSTOM"
+    assert view._prompt_editor.value == "CUSTOM PROMPT"
+    assert _prompt(settings) == "CUSTOM PROMPT"
     assert pending is not None
-    assert _prompt(apply_provider_intent(settings_events.settings, pending)) == "GEMINI CUSTOM"
+    assert _prompt(apply_provider_intent(settings_events.settings, pending)) == "CUSTOM PROMPT"
 
     view._on_prompt_change("QWEN EDITED")
     pending = view.build_provider_apply_settings()
     assert pending is not None
     assert _prompt(apply_provider_intent(settings_events.settings, pending)) == "QWEN EDITED"
 
-    view._on_llm_selected(TranslationModel.GEMINI_FLASH.value)
+    view._on_llm_selected(TranslationModel.DEEPSEEK_V4_FLASH_41.value)
     pending = view.build_provider_apply_settings()
     assert view._prompt_editor.value == "QWEN EDITED"
-    assert _prompt(settings) == "GEMINI CUSTOM"
+    assert _prompt(settings) == "CUSTOM PROMPT"
     assert pending is not None
     assert _prompt(apply_provider_intent(settings_events.settings, pending)) == "QWEN EDITED"
 
     view._on_llm_selected(TranslationModel.GEMMA4_26B_31B.value)
     pending = view.build_provider_apply_settings()
     assert view._prompt_editor.value == "QWEN EDITED"
-    assert _prompt(settings) == "GEMINI CUSTOM"
+    assert _prompt(settings) == "CUSTOM PROMPT"
     assert pending is not None
     assert _prompt(apply_provider_intent(settings_events.settings, pending)) == "QWEN EDITED"
 
 
 def test_single_prompt_whitespace_survives_provider_switch(monkeypatch, settings_events) -> None:
     settings = _settings(
-        model="gemini_flash",
+        model="deepseek_v4_flash_41",
         connection="official_byok",
         prompt="  CUSTOM PROMPT\n",
     )
@@ -331,9 +312,7 @@ def test_settings_view_llm_modal_lists_logical_translation_models_once(
         "settings.translation_model.gpt_6_luna.description"
     )
     assert managed[TranslationModel.GPT_6_LUNA.value].description
-    deepseek_v4_flash = managed[TranslationModel.DEEPSEEK_V4_FLASH.value]
-    assert deepseek_v4_flash.section == t("settings.translation_model.section.others")
-    assert deepseek_v4_flash.description == ""
+    assert "deepseek_v4_flash" not in values
     deepseek_v4_flash_41 = managed[TranslationModel.DEEPSEEK_V4_FLASH_41.value]
     assert deepseek_v4_flash_41.section == t("settings.translation_model.section.recommended_cloud")
     assert deepseek_v4_flash_41.description == t(
@@ -383,23 +362,16 @@ def test_settings_view_llm_modal_lists_logical_translation_models_once(
         t("settings.translation_model.section.others"),
     ]
 
-    others_options = [
-        option
-        for option in options
-        if option.section == t("settings.translation_model.section.others")
-    ]
-    assert others_options[0] is deepseek_v4_flash
-    assert all(option.value != cloud_gemma.value for option in others_options)
 
-
-def test_combined_gemma_connection_modal_lists_managed_and_openrouter(
-    monkeypatch, settings_events
+@pytest.mark.parametrize(
+    "connection",
+    [TranslationConnection.OPENROUTER.value, TranslationConnection.OPENROUTER_KOREA.value],
+)
+def test_combined_gemma_connection_modal_lists_supported_connections(
+    monkeypatch, selection_locale, settings_events, connection
 ) -> None:
-    settings = _settings(
-        model="gemma4_26b_31b",
-        connection="openrouter",
-        history={"gemma4_26b_31b": "openrouter"},
-    )
+    model = TranslationModel.GEMMA4_26B_31B.value
+    settings = _settings(model=model, connection=connection, history={model: connection})
     view = _make_settings_view(monkeypatch)
     settings_events.load(view, settings, config_path=Path("settings.json"))
     attach_dummy_page(monkeypatch, view)
@@ -417,12 +389,24 @@ def test_combined_gemma_connection_modal_lists_managed_and_openrouter(
 
     view._on_translation_connection_click(None)
 
-    assert [option.value for option in captured["options"]] == [
+    options = captured["options"]
+    assert [option.value for option in options] == [
         TranslationConnection.MANAGED.value,
         TranslationConnection.OPENROUTER.value,
+        TranslationConnection.OPENROUTER_KOREA.value,
     ]
-    assert captured["current"] == TranslationConnection.OPENROUTER.value
-    assert all(option.description == "" for option in captured["options"])
+    assert [option.label for option in options] == [
+        t("settings.translation_connection.managed"),
+        t("settings.translation_connection.openrouter"),
+        t("settings.translation_connection.openrouter_korea"),
+    ]
+    assert captured["current"] == connection
+    assert captured["show_description"] is True
+    korea_description = t(
+        "settings.translation_connection.openrouter_korea.description", default=""
+    )
+    assert korea_description
+    assert [option.description for option in options] == ["", "", korea_description]
 
 
 def test_luna_connection_modal_describes_chatgpt_connection(monkeypatch, settings_events) -> None:
@@ -460,35 +444,9 @@ def test_luna_connection_modal_describes_chatgpt_connection(monkeypatch, setting
     assert descriptions[TranslationConnection.CHATGPT.value]
 
 
-@pytest.mark.parametrize(
-    ("model", "expected_connections"),
-    [
-        (
-            TranslationModel.DEEPSEEK_V4_FLASH,
-            [TranslationConnection.OPENROUTER],
-        ),
-        (
-            TranslationModel.DEEPSEEK_V4_FLASH_41,
-            [
-                TranslationConnection.MANAGED,
-                TranslationConnection.MANAGED_CHINA,
-                TranslationConnection.OPENROUTER,
-                TranslationConnection.OFFICIAL_BYOK,
-            ],
-        ),
-    ],
-)
-def test_deepseek_connection_modal_exposes_version_specific_choices(
-    monkeypatch,
-    model: TranslationModel,
-    expected_connections: list[TranslationConnection],
-    settings_events,
-) -> None:
-    connection = (
-        TranslationConnection.OPENROUTER
-        if model == TranslationModel.DEEPSEEK_V4_FLASH
-        else TranslationConnection.MANAGED
-    )
+def test_deepseek_41_connection_modal_exposes_all_routes(monkeypatch, settings_events) -> None:
+    model = TranslationModel.DEEPSEEK_V4_FLASH_41
+    connection = TranslationConnection.MANAGED
     settings = _settings(
         model=model.value,
         connection=connection.value,
@@ -510,35 +468,12 @@ def test_deepseek_connection_modal_exposes_version_specific_choices(
     view._on_translation_connection_click(None)
 
     assert [option.value for option in captured["options"]] == [
-        connection.value for connection in expected_connections
+        TranslationConnection.MANAGED.value,
+        TranslationConnection.MANAGED_CHINA.value,
+        TranslationConnection.OPENROUTER.value,
+        TranslationConnection.OFFICIAL_BYOK.value,
     ]
     assert captured["current"] == connection.value
-
-
-def test_settings_view_keeps_gemini_model_without_provider_switch(
-    monkeypatch, settings_events
-) -> None:
-    settings = _settings(
-        model="gemini_flash",
-        connection="official_byok",
-        prompt="GEMINI CUSTOM",
-    )
-
-    view = _make_settings_view(monkeypatch)
-    settings_events.load(view, settings, config_path=Path("settings.json"))
-
-    view._on_llm_selected(TranslationModel.GEMINI_FLASH.value)
-    pending = view.build_provider_apply_settings()
-
-    assert _llm(settings) == LLMProviderName.GEMINI.value
-    assert _translation(settings).gemini.llm_model == GeminiLLMModel.GEMINI_FLASH.value
-    assert pending is not None
-    assert (
-        _translation(apply_provider_intent(settings_events.settings, pending)).gemini.llm_model
-        == GeminiLLMModel.GEMINI_FLASH.value
-    )
-    assert _prompt(settings) == "GEMINI CUSTOM"
-    assert view._prompt_editor.value == "GEMINI CUSTOM"
 
 
 def test_settings_view_toggles_qwen_region_visibility_with_stt_provider(

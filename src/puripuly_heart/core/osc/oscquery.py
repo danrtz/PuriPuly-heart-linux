@@ -11,8 +11,14 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
+from puripuly_heart.core.diagnostics import (
+    emit_failure,
+    exception_diagnostics,
+    sanitize_diagnostics,
+)
 from puripuly_heart.core.http_client_logging import suppress_http_client_logs
 from puripuly_heart.core.lifecycle import LifecycleScope, start_lifecycle_task
+from puripuly_heart.core.messages import ErrorDiagnostics
 from puripuly_heart.core.osc.control_schema import (
     OSC_MUTE_SELF_ADDRESS,
     OSC_PARAMETER_DEFINITIONS,
@@ -34,7 +40,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(slots=True)
 class CallbackOscQueryService(OscQueryServicePort):
-    discover: Callable[[], Awaitable[OscQueryServiceInfo | None]]
+    discover: Callable[[str | None], Awaitable[OscQueryServiceInfo | None]]
     advertise: Callable[[OscQueryAdvertisement], Awaitable[None]]
     unadvertise: Callable[[], Awaitable[None]]
     query: Callable[[OscQueryServiceInfo], Awaitable[Mapping[str, object]]]
@@ -49,8 +55,10 @@ class CallbackOscQueryService(OscQueryServicePort):
         if self.stop_callback is not None:
             await self.stop_callback()
 
-    async def discover_vrchat(self) -> OscQueryServiceInfo | None:
-        return await self.discover()
+    async def discover_vrchat(
+        self, *, preferred_service_id: str | None = None
+    ) -> OscQueryServiceInfo | None:
+        return await self.discover(preferred_service_id)
 
     async def advertise_receiver(self, advertisement: OscQueryAdvertisement) -> None:
         await self.advertise(advertisement)
@@ -86,6 +94,11 @@ class ZeroconfOscQueryService(OscQueryServicePort):
         self._query_tree: Mapping[str, object] = {}
         self._host_info: Mapping[str, object] = {}
         self._registered_infos: list[object] = []
+        self.avatar_failure: ErrorDiagnostics | None = None
+        self.discovery_failure: ErrorDiagnostics | None = None
+        self.avatar_observation = "unavailable"
+        self.discovery_observation = "unavailable"
+        self.failures: tuple[ErrorDiagnostics, ...] = ()
 
     async def start(self, services_changed: OscQueryServicesChanged | None = None) -> None:
         if self.started:
@@ -109,9 +122,11 @@ class ZeroconfOscQueryService(OscQueryServicePort):
                     )
                 )
             self.started = True
-            self._notify_services_changed()
         except BaseException:
-            await self.stop()
+            try:
+                await self.stop()
+            except Exception as exc:
+                self._observation_failure(exc, "service_stop")
             raise
 
     async def stop(self) -> None:
@@ -135,7 +150,10 @@ class ZeroconfOscQueryService(OscQueryServicePort):
         self._loop = None
         self.started = False
 
-    async def discover_vrchat(self) -> OscQueryServiceInfo | None:
+    async def discover_vrchat(
+        self, *, preferred_service_id: str | None = None
+    ) -> OscQueryServiceInfo | None:
+        result = None
         candidates = [service for service in self._services.values() if service.is_vrchat]
         if not candidates:
             candidates = [
@@ -143,13 +161,56 @@ class ZeroconfOscQueryService(OscQueryServicePort):
                 for service in self._services.values()
                 if "vrchat" in service.service_id.casefold()
             ]
-        if not candidates:
-            return None
-        for candidate in sorted(candidates, key=lambda service: service.service_id.casefold()):
-            resolved = await self._resolve_host_info(candidate)
-            if resolved is not None and self._services.get(candidate.service_id) is candidate:
-                return resolved
-        return None
+        observations: list[tuple[OscQueryServiceInfo, OscQueryServiceInfo | Exception]] = []
+        candidates.sort(
+            key=lambda service: (
+                service.service_id != preferred_service_id,
+                service.service_id.casefold(),
+            )
+        )
+        for candidate in candidates:
+            if self._services.get(candidate.service_id) is not candidate:
+                continue
+            try:
+                resolved = await self._resolve_host_info(candidate)
+            except Exception as exc:
+                observations.append((candidate, exc))
+                continue
+            if self._services.get(candidate.service_id) is candidate:
+                if resolved.osc_send_port is not None:
+                    result = resolved
+                    break
+                observations.append((candidate, resolved))
+        failures: list[ErrorDiagnostics] = []
+        truncated = False
+        for candidate, observation in observations:
+            if self._services.get(candidate.service_id) is not candidate:
+                continue
+            if isinstance(observation, Exception):
+                if len(failures) < 8:
+                    failures.append(
+                        self._observation_failure(observation, "host_info", report=False)
+                    )
+                else:
+                    truncated = True
+            elif result is None:
+                result = observation
+        if failures:
+            self.discovery_failure = sanitize_diagnostics(
+                replace(
+                    failures[0],
+                    causes=(*failures[0].causes, *failures[1:]),
+                    causes_truncated=truncated,
+                )
+            )
+            self.failures = (*self.failures[-7:], self.discovery_failure)
+        else:
+            self.discovery_failure = None
+        if failures and (result is None or result.osc_send_port is None):
+            self.discovery_observation = "unavailable"
+        else:
+            self.discovery_observation = "available" if result is not None else "absent"
+        return result
 
     async def advertise_receiver(self, advertisement: OscQueryAdvertisement) -> None:
         if self._zeroconf is None:
@@ -258,11 +319,8 @@ class ZeroconfOscQueryService(OscQueryServicePort):
     async def _unregister_service(self, zeroconf: object, info: object) -> bool:
         try:
             await self._await_zeroconf_unregister(zeroconf, info)
-        except Exception:
-            logger.warning(
-                "OSCQuery unregister attempt failed",
-                exc_info=True,
-            )
+        except Exception as exc:
+            self._observation_failure(exc, "unadvertise_receiver")
             return False
         return True
 
@@ -286,6 +344,8 @@ class ZeroconfOscQueryService(OscQueryServicePort):
         await asyncio.to_thread(unregister, info)
 
     async def query_avatar(self, service: OscQueryServiceInfo) -> Mapping[str, object]:
+        self.avatar_failure = None
+        self.avatar_observation = "unsupported" if service.query_port is None else "unavailable"
         if service.query_port is None:
             return {}
         try:
@@ -298,30 +358,32 @@ class ZeroconfOscQueryService(OscQueryServicePort):
                     )
                     response.raise_for_status()
                     payload = response.json()
-        except Exception:
+        except Exception as exc:
+            self.avatar_failure = self._observation_failure(exc, "avatar_query")
             return {}
-        return payload if isinstance(payload, Mapping) else {}
+        if not isinstance(payload, Mapping):
+            self.avatar_failure = self._observation_failure(ValueError(), "avatar_query")
+            return {}
+        self.avatar_observation = "available"
+        return payload
 
     async def _resolve_host_info(
         self,
         service: OscQueryServiceInfo,
-    ) -> OscQueryServiceInfo | None:
+    ) -> OscQueryServiceInfo:
         if service.query_port is None:
             return service
-        try:
-            import httpx
+        import httpx
 
-            with suppress_http_client_logs():
-                async with httpx.AsyncClient(timeout=1.5, trust_env=False) as client:
-                    response = await client.get(
-                        f"http://{service.host}:{service.query_port}/?HOST_INFO"
-                    )
-                    response.raise_for_status()
-                    payload = response.json()
-        except Exception:
-            return None
+        with suppress_http_client_logs():
+            async with httpx.AsyncClient(timeout=1.5, trust_env=False) as client:
+                response = await client.get(
+                    f"http://{service.host}:{service.query_port}/?HOST_INFO"
+                )
+                response.raise_for_status()
+                payload = response.json()
         if not isinstance(payload, Mapping):
-            return None
+            raise ValueError()
         host = payload.get("OSC_IP")
         resolved_host = host.strip() if isinstance(host, str) and host.strip() else service.host
         resolved_port = _mapping_port(payload, "OSC_PORT") or service.osc_send_port
@@ -331,6 +393,22 @@ class ZeroconfOscQueryService(OscQueryServicePort):
             osc_send_port=resolved_port,
         )
 
+    def _observation_failure(
+        self, exc: Exception, operation: str, *, report: bool = True
+    ) -> ErrorDiagnostics:
+        diagnostics = exception_diagnostics(
+            exc,
+            component="osc_control",
+            operation=operation,
+            code="oscquery_unavailable",
+            category="network",
+            fields={"observation_succeeded": False},
+        )
+        if report:
+            emit_failure(logger, diagnostics, severity="warning", disposition="degraded")
+            self.failures = (*self.failures[-7:], diagnostics)
+        return diagnostics
+
     def _service_state_changed(
         self,
         zeroconf: object,
@@ -339,33 +417,60 @@ class ZeroconfOscQueryService(OscQueryServicePort):
         state_change: object,
     ) -> None:
         state_name = getattr(state_change, "name", str(state_change)).casefold()
+        removed = state_name == "removed"
         info = None
-        if state_name != "removed":
+        if not removed:
             get_info = getattr(zeroconf, "get_service_info", None)
             if callable(get_info):
-                with contextlib.suppress(Exception):
+                try:
                     info = get_info(service_type, name, timeout=1000)
+                except Exception as exc:
+                    self._observation_failure(exc, "discovery")
         loop = self._loop
         if loop is None or loop.is_closed():
             return
         with contextlib.suppress(RuntimeError):
-            loop.call_soon_threadsafe(self._queue_service_update, service_type, name, info)
+            loop.call_soon_threadsafe(
+                self._queue_service_update,
+                service_type,
+                name,
+                info,
+                removed,
+            )
 
-    def _queue_service_update(self, service_type: str, name: str, info: object | None) -> None:
+    def _queue_service_update(
+        self,
+        service_type: str,
+        name: str,
+        info: object | None,
+        removed: bool = True,
+    ) -> None:
         key = _base_service_name(name, service_type)
+        previous = self._services.get(key)
+        raw = self._raw_services.get(key)
+        previous_info = raw.get(service_type) if raw is not None else None
         if info is None:
-            raw = self._raw_services.get(key)
-            if raw is not None:
-                raw.pop(service_type, None)
-                if not raw:
-                    self._raw_services.pop(key, None)
-                    self._services.pop(key, None)
-                else:
-                    self._services[key] = self._merge_service_info(key, raw)
+            if not removed or raw is None:
+                return
+            raw.pop(service_type, None)
+            if not raw:
+                self._raw_services.pop(key, None)
         else:
-            self._raw_services.setdefault(key, {})[service_type] = info
-            self._services[key] = self._merge_service_info(key, self._raw_services[key])
-        self._notify_services_changed()
+            raw = self._raw_services.setdefault(key, {})
+            raw[service_type] = info
+        current = self._merge_service_info(key, raw) if raw else None
+        if current == previous:
+            previous_address = _service_properties(previous_info).get("OSC_IP")
+            if previous_address == _service_properties(info).get("OSC_IP"):
+                return
+        if current is None:
+            self._services.pop(key, None)
+        else:
+            self._services[key] = current
+        if (previous is not None and previous.is_vrchat) or (
+            current is not None and current.is_vrchat
+        ):
+            self._notify_services_changed()
 
     def _merge_service_info(
         self,
@@ -403,7 +508,10 @@ class ZeroconfOscQueryService(OscQueryServicePort):
             if service.query_port is None:
                 self._forget_service(service_id)
                 continue
-            if await self._resolve_host_info(service) is None:
+            try:
+                await self._resolve_host_info(service)
+            except Exception as exc:
+                self._observation_failure(exc, "host_info")
                 self._forget_service(service_id)
 
     def _forget_service(self, service_id: str) -> None:

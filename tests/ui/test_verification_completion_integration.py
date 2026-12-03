@@ -23,21 +23,6 @@ from puripuly_heart.ui.views.agent_chat import AgentChatHooks, AgentChatView
 from puripuly_heart.ui.views.settings import SettingsView
 from tests.app.test_agent_chat import Records, Responses, answer
 
-CONNECTED_PROVIDERS = frozenset(
-    {
-        "deepgram",
-        "gemini_transcribe",
-        "elevenlabs_scribe",
-        "soniox",
-        "google",
-        "openrouter",
-        "deepseek",
-        "openai",
-        "alibaba_beijing",
-        "alibaba_singapore",
-    }
-)
-
 
 class PresentationOwner:
     def __init__(self) -> None:
@@ -123,13 +108,11 @@ async def test_real_secure_field_completion_keeps_settings_in_place_and_unbinds(
         persist_api_key_verification=lambda *_: None,
     )
     app._open_settings_tab = lambda: opened.append("settings")
-    view.on_view_logs = lambda: opened.append("agent")
+    view.on_open_agent = lambda: opened.append("agent")
     before = view._provider_snapshot
 
     app._bind_agent_navigation()
-    assert owner.calls[0] == ("providers", CONNECTED_PROVIDERS)
-    assert owner.calls[1][0] == "navigation"
-    navigation = owner.calls[1][1]
+    navigation = next(call[1] for call in owner.calls if call[0] == "navigation")
     result = navigation("api", "openrouter")
     assert result["opened"] is True
     assert result["completion_observable"] is True
@@ -145,7 +128,7 @@ async def test_real_secure_field_completion_keeps_settings_in_place_and_unbinds(
 
     assert owner.calls[-1] == (
         "completion",
-        ("openrouter", success, None if success else "verification_failed"),
+        ("openrouter", success, None if success else "verification_failed", None),
     )
     assert opened == ["settings"]
     assert view._provider_snapshot.translation == before.translation
@@ -218,11 +201,13 @@ async def test_actual_setup_tool_and_navigation_expose_fields_without_provider_s
     opened = []
     app._current_tab = 1
     app.page = SimpleNamespace(pop_dialog=lambda: None)
-    app.bottom_nav = SimpleNamespace(_selected=1, _update_visuals=lambda: None)
+    app.bottom_nav = SimpleNamespace(
+        _selected=1, _update_visuals=lambda: None, select=lambda _index: None
+    )
     app.content_area = SimpleNamespace(
         content=None, padding=None, update=lambda: opened.append("settings")
     )
-    view.on_view_logs = lambda: opened.append("agent")
+    view.on_open_agent = lambda: opened.append("agent")
     mutations = []
     view.on_providers_changed = lambda: mutations.append("provider")
     view.on_request_openrouter_pkce = lambda *_: mutations.append("authorization")
@@ -243,7 +228,6 @@ async def test_actual_setup_tool_and_navigation_expose_fields_without_provider_s
     }
     before_visibility = {provider: field.visible for provider, field in fields.items()}
     before_pkce_visibility = view._openrouter_pkce_button_row.visible
-    assert view._api_keys_card.visible is False
     before = (
         view._provider_snapshot,
         view._provider_draft,
@@ -254,12 +238,14 @@ async def test_actual_setup_tool_and_navigation_expose_fields_without_provider_s
     try:
         assert set(fields) == set(PROVIDER_SETUPS)
         for provider, setup in PROVIDER_SETUPS.items():
-            metadata = await owner._tools.execute("get_provider_setup", {"provider": provider})
+            metadata = await owner._tools.execute(
+                "open_app", {"view": "provider_setup", "provider": provider}
+            )
             assert metadata["secure_field"]["secret_key"] == setup.secret_key.value
             assert metadata["link_rendered"] is False
             assert metadata["link_opened"] is False
             result = await owner._tools.execute(
-                "open_settings", {"section": "api", "provider": provider}
+                "open_app", {"view": "settings", "section": "api", "provider": provider}
             )
             assert result["status"] == "opened"
             assert result["field_visible"] is True
@@ -270,7 +256,9 @@ async def test_actual_setup_tool_and_navigation_expose_fields_without_provider_s
             view._update_api_visibility()
             assert view._agent_control_visible(view, fields[provider]._text_field)
             assert view._openrouter_pkce_button_row.visible == before_pkce_visibility
-            observation = await owner._tools.execute("get_provider_setup", {"provider": provider})
+            observation = await owner._tools.execute(
+                "open_app", {"view": "provider_setup", "provider": provider}
+            )
             assert observation["last_navigation"] == {
                 "status": "opened",
                 "opened": True,
@@ -279,7 +267,7 @@ async def test_actual_setup_tool_and_navigation_expose_fields_without_provider_s
                 "completion_observable": True,
                 "source": "last_navigation",
             }
-            await owner._tools.execute("open_settings", {"section": "general"})
+            await owner._tools.execute("open_app", {"view": "settings", "section": "general"})
             assert {name: field.visible for name, field in fields.items()} == before_visibility
             assert (
                 view._provider_snapshot,

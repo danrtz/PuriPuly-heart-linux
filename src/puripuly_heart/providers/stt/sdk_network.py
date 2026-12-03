@@ -1,51 +1,64 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import Any
+from uuid import uuid4
 
 import httpx
-from elevenlabs.realtime import CommitStrategy, ScribeRealtime
-from elevenlabs.realtime.connection import RealtimeConnection
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import InvalidStatus
+from websockets.http11 import Response
 
 from puripuly_heart.core import network_clients
 
+_DEEPGRAM_LISTEN_URL = "wss://api.deepgram.com/v1/listen"
+DEEPGRAM_FAILURE_CATEGORIES = {
+    "ASR_PAYMENT_REQUIRED": "quota",
+    "INVALID_AUTH": "auth",
+    "INSUFFICIENT_PERMISSIONS": "auth",
+}
 
-class ExternalScribeRealtime(ScribeRealtime):
-    async def _connect_audio(self, options: Any) -> RealtimeConnection:
-        audio_format = options.get("audio_format")
-        sample_rate = options.get("sample_rate")
-        if not audio_format or not sample_rate:
-            raise ValueError("audio_format and sample_rate are required for manual audio mode")
-        url = self._build_websocket_url(
-            model_id=options["model_id"],
-            audio_format=audio_format.value,
-            commit_strategy=options.get("commit_strategy", CommitStrategy.MANUAL).value,
-            **self._shared_url_kwargs(options),
-        )
-        websocket = await network_clients.external_websocket_connect(
-            url, additional_headers=self._connection_headers(options)
-        )
-        connection = RealtimeConnection(
-            websocket=websocket, current_sample_rate=sample_rate, ffmpeg_process=None
-        )
-        connection._message_task = asyncio.create_task(connection._start_message_handler())
-        connection._emit("open")
-        return connection
+
+def _deepgram_handshake_error(response: Response) -> Exception:
+    from deepgram.core.api_error import ApiError
+
+    status = response.status_code
+    body: Any = (
+        "Websocket initialized with invalid credentials."
+        if status == 401
+        else "Unexpected error when initializing websocket connection."
+    )
+    category = None
+    if response.body and len(response.body) <= 4096:
+        try:
+            payload = json.loads(response.body)
+        except ValueError, RecursionError:
+            pass
+        else:
+            code = payload.get("err_code") if isinstance(payload, dict) else None
+            if isinstance(code, str) and code in DEEPGRAM_FAILURE_CATEGORIES:
+                body = {"err_code": code}
+                category = DEEPGRAM_FAILURE_CATEGORIES[code]
+    failure = ApiError(status_code=status, body=body)
+    if category is not None:
+        failure.diagnostic_category = category
+    return failure
 
 
 @asynccontextmanager
 async def deepgram_listen_connect(
-    client: Any, *, _close_deadline: Callable[[], float] | None = None, **options: Any
+    api_key: str,
+    *,
+    _close_deadline: Callable[[], float] | None = None,
+    _cleanup_callback: Callable[[Exception], None] | None = None,
+    _bind_abort: Callable[[Callable[[], None]], None] | None = None,
+    **options: Any,
 ):
-    from deepgram.core.api_error import ApiError
     from deepgram.listen.v1.socket_client import AsyncV1SocketClient
 
-    wrapper = client.listen.v1._client_wrapper
-    url = wrapper.get_environment().production + "/v1/listen"
     query = httpx.QueryParams()
     for name, value in options.items():
         if value is None:
@@ -55,25 +68,17 @@ async def deepgram_listen_connect(
                 query = query.add(name, term)
         else:
             query = query.add(name, value)
-    headers = wrapper.get_headers()
+    headers = {"Authorization": f"Token {api_key}", "X-Deepgram-Session-ID": str(uuid4())}
 
     class DeepgramConnection(ClientConnection):
         async def handshake(self, *args: Any, **kwargs: Any) -> None:
             try:
                 await super().handshake(*args, **kwargs)
             except InvalidStatus as exc:
-                status = exc.response.status_code
-                raise ApiError(
-                    status_code=status,
-                    headers=dict(headers),
-                    body=(
-                        "Websocket initialized with invalid credentials."
-                        if status == 401
-                        else "Unexpected error when initializing websocket connection."
-                    ),
-                ) from exc
+                raise _deepgram_handshake_error(exc.response) from exc
 
         async def close(self, *args: Any, **kwargs: Any) -> None:
+            graceful_failure: Exception | None = None
             try:
                 if not asyncio.current_task().cancelling():
                     if _close_deadline is None:
@@ -81,8 +86,8 @@ async def deepgram_listen_connect(
                     else:
                         async with asyncio.timeout_at(_close_deadline()):
                             await super().close(*args, **kwargs)
-            except TimeoutError:
-                pass
+            except TimeoutError as exc:
+                graceful_failure = exc
             finally:
                 if not self.connection_lost_waiter.done():
                     self.transport.abort()
@@ -90,8 +95,14 @@ async def deepgram_listen_connect(
                 task = self.keepalive_task
                 if task is not None and task is not asyncio.current_task():
                     await asyncio.gather(task, return_exceptions=True)
+            if graceful_failure is not None and _cleanup_callback is not None:
+                _cleanup_callback(graceful_failure)
 
     async with network_clients.external_websocket_connect(
-        url + f"?{query}", additional_headers=headers, create_connection=DeepgramConnection
+        f"{_DEEPGRAM_LISTEN_URL}?{query}",
+        additional_headers=headers,
+        create_connection=DeepgramConnection,
     ) as protocol:
+        if _bind_abort is not None:
+            _bind_abort(protocol.transport.abort)
         yield AsyncV1SocketClient(websocket=protocol)

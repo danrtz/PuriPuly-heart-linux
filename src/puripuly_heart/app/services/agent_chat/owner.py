@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import secrets
 from collections import deque
@@ -29,9 +30,13 @@ from puripuly_heart.app.ports.agent_chat import (
 from puripuly_heart.app.ports.application_control import ApplicationControl
 from puripuly_heart.app.services.agent_chat.context import AgentActivity, collect_agent_context
 from puripuly_heart.app.services.agent_chat.conversation import AgentConversation
+from puripuly_heart.app.services.agent_chat.execution import (
+    APP_TOOLS,
+    select_app_action,
+    validate,
+)
 from puripuly_heart.app.services.agent_chat.modules import (
     MODULES,
-    TOPICS,
     confirmation_modules,
     model_context,
     model_receipt,
@@ -44,21 +49,29 @@ from puripuly_heart.app.services.agent_chat.provider_setup import (
     PROVIDER_SETUPS,
 )
 from puripuly_heart.app.services.agent_chat.report import (
-    MAX_REPORT_SUMMARY,
     MAX_SUPPORT_BYTES,
     SupportReport,
     build_support_bundle,
-    recent_diagnostic_codes,
+    recent_diagnostics,
 )
 from puripuly_heart.app.services.agent_chat.routing import (
     AgentDecision,
     classification_input,
     extract_decision,
 )
-from puripuly_heart.app.services.agent_chat.tools import AgentTools
+from puripuly_heart.app.services.agent_chat.tools import AgentTools, project_operation_receipt
 from puripuly_heart.core.diagnostic_validation import contains_known_secret_pattern
+from puripuly_heart.core.diagnostics import (
+    emit_failure,
+    exception_diagnostics,
+    normalize_diagnostic,
+    serialize_diagnostics,
+)
 from puripuly_heart.core.lifecycle import LifecycleScope
+from puripuly_heart.core.messages import ErrorDiagnostics
 from puripuly_heart.core.owned_thread import run_owned_thread_call
+
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,7 +189,7 @@ class AgentChatOwner:
         if self._closed:
             return {"status": "rejected", "code": "closed"}
         return await self._tools.execute(
-            "open_settings", {"section": "api"}, require_current=lambda: None
+            "open_app", {"view": "settings", "section": "api"}, require_current=lambda: None
         )
 
     @property
@@ -188,15 +201,18 @@ class AgentChatOwner:
             return
         self._conversation.display("notice", text, grouped=False)
         self._conversation.record({"type": "support_report", "role": "system", "content": text})
+        self._quiet_notices.append((len(self._messages), {"role": "user", "content": text}))
         self._publish(self._phase)
 
     def _propose_report(self, summary: str, generation: int) -> dict:
+        if not summary.strip():
+            return {"status": "rejected", "code": "invalid_tool_call"}
         for report in self._reports.values():
             if report.generation == generation:
                 return {"status": report.status, "offer_id": report.id}
         identity = f"support-{len(self._reports) + 1}"
         self._reports[identity] = SupportReport(identity, generation, summary)
-        return {"status": "pending", "offer_id": identity, "displayed": False}
+        return {"status": "pending", "offer_id": identity}
 
     def mark_report_displayed(self, offer_id: str) -> dict:
         report = self._reports.get(offer_id)
@@ -240,6 +256,7 @@ class AgentChatOwner:
         return await asyncio.shield(task)
 
     async def _send_report(self, report: SupportReport) -> dict:
+        stage = "bundle"
         try:
             ticket = report.ticket
             if ticket is None or self._transport is None:
@@ -247,17 +264,17 @@ class AgentChatOwner:
             if report.bundle is None:
                 log_snapshot = self._support_log_snapshot
                 archive = report.archive
-                if log_snapshot is None or archive is None:
-                    raise RuntimeError("support_log_unavailable")
-                if report.diagnostic_codes is None:
-                    report.diagnostic_codes = await recent_diagnostic_codes(self._control)
-                codes = report.diagnostic_codes
+                if archive is None:
+                    raise RuntimeError("support_archive_unavailable")
+                if report.diagnostics is None:
+                    report.diagnostics = await recent_diagnostics(self._control)
+                diagnostics = report.diagnostics
                 report.bundle = await run_owned_thread_call(
                     lambda: build_support_bundle(
                         ticket=ticket,
                         app_version=__version__,
                         summary=report.summary,
-                        diagnostic_codes=codes,
+                        diagnostics=diagnostics,
                         archive=archive,
                         log_snapshot=log_snapshot,
                     )
@@ -265,6 +282,7 @@ class AgentChatOwner:
                 report.archive = None
             if len(report.bundle) > MAX_SUPPORT_BYTES:
                 raise ValueError("support_bundle_too_large")
+            stage = "upload"
             receipt = await self._transport.upload_support(
                 bundle=report.bundle,
                 ticket=ticket,
@@ -280,12 +298,61 @@ class AgentChatOwner:
         except asyncio.CancelledError:
             report.status = "failed"
             raise
-        except Exception:
+        except Exception as exc:
             report.status = "failed"
-            return {"status": "failed", "ticket": report.ticket}
+            return {
+                "status": "failed",
+                "ticket": report.ticket,
+                "diagnostics": self._failure_evidence(
+                    exc, code="support_report_failed", operation="support_report", stage=stage
+                ),
+            }
         finally:
             self._report_tasks.pop(report.id, None)
             self._publish(self._phase)
+
+    def _failure_evidence(
+        self, exception: Exception, *, code: str, operation: str, stage: str
+    ) -> dict:
+        return normalize_diagnostic(
+            self._failure(exception, code=code, operation=operation),
+            instance_id=getattr(self._control, "instance_id", None),
+            severity="error",
+            disposition="failed",
+            stage=stage,
+            file_evidence="unavailable",
+        )
+
+    def _failure(self, exception: Exception, *, code: str, operation: str) -> ErrorDiagnostics:
+        evidence = exception.evidence if isinstance(exception, AgentTransportError) else None
+        fields = dict(evidence.fields) if evidence is not None else {}
+        if isinstance(exception, AgentServiceError):
+            fields["service_code"] = exception.code
+        diagnostics = exception_diagnostics(
+            exception,
+            component="application_control",
+            operation=operation,
+            code=code,
+            category=evidence.category if evidence is not None else "unknown",
+            fields=fields,
+        )
+        if evidence is None:
+            return diagnostics
+        return replace(
+            diagnostics, status_code=evidence.status_code, retry_after_ms=evidence.retry_after_ms
+        )
+
+    def _turn_failure(
+        self, exception: AgentTransportError, *, code: str, disposition: str = "failed"
+    ) -> ErrorDiagnostics:
+        diagnostics = self._failure(exception, code=code, operation="agent_chat")
+        emit_failure(
+            _logger,
+            diagnostics,
+            severity="warning" if disposition == "degraded" else "error",
+            disposition=disposition,
+        )
+        return diagnostics
 
     def observe(self, callback: Callable[[AgentChatSnapshot], None]) -> Callable[[], None]:
         self._observers.add(callback)
@@ -443,9 +510,15 @@ class AgentChatOwner:
         self._watched_provider = request.provider
         self._watched_context = self._context_scope
         completed = False
+        failure_diagnostics = None
 
-        def complete(provider: str, success: bool, code: str | None) -> None:
-            nonlocal completed
+        def complete(
+            provider: str,
+            success: bool,
+            code: str | None,
+            diagnostics: ErrorDiagnostics | None = None,
+        ) -> None:
+            nonlocal completed, failure_diagnostics
             current = self._current_secure_request(request.id)
             if (
                 completed
@@ -466,15 +539,18 @@ class AgentChatOwner:
                 available=False if success else current.available,
                 code=None if success else safe_code or "verification_failed",
             )
-            self.key_verification_completed(provider, success, safe_code)
+            failure_diagnostics = diagnostics if not success else None
+            self.key_verification_completed(provider, success, safe_code, diagnostics)
 
         self._publish(self._phase)
         try:
             result = await controller.submit(
                 request,
                 value,
-                is_current=lambda: self._secure_entry is controller
-                and self._current_secure_request(request.id) is not None,
+                is_current=lambda: (
+                    self._secure_entry is controller
+                    and self._current_secure_request(request.id) is not None
+                ),
                 complete=complete,
             )
         except asyncio.CancelledError:
@@ -486,6 +562,8 @@ class AgentChatOwner:
         ):
             self._cancel_secure_request(request.id)
         self._publish(self._phase)
+        if isinstance(failure_diagnostics, ErrorDiagnostics):
+            result = {**result, "diagnostics": serialize_diagnostics(failure_diagnostics)}
         return result
 
     def cancel_secure_entry(self, request_id: str) -> dict:
@@ -536,13 +614,17 @@ class AgentChatOwner:
         self._secure_requests[request.id] = replace(request, status="ready", code=None)
         generation = self._generation
         return await self._tools.execute(
-            "open_settings",
-            {"section": "api", "provider": request.provider},
+            "open_app",
+            {"view": "settings", "section": "api", "provider": request.provider},
             require_current=lambda: self._require_current(generation),
         )
 
     def key_verification_completed(
-        self, provider: str, success: bool, code: str | None = None
+        self,
+        provider: str,
+        success: bool,
+        code: str | None = None,
+        diagnostics: ErrorDiagnostics | None = None,
     ) -> None:
         if (
             self._closed
@@ -576,6 +658,10 @@ class AgentChatOwner:
         text = f"[app notice] key_verification provider={provider} result={'success' if success else 'failed'}"
         if safe_code is not None:
             text += f" code={safe_code}"
+        if isinstance(diagnostics, ErrorDiagnostics):
+            text += " diagnostics=" + json.dumps(
+                serialize_diagnostics(diagnostics), separators=(",", ":")
+            )
         if success:
             self._accept_notice(
                 text,
@@ -999,18 +1085,38 @@ class AgentChatOwner:
             **arguments,
         )
         operations = list(self._operations.values())
-        pending = [item for item in operations if item["phase"] == "submitted"]
-        completed = [item for item in operations if item["phase"] != "submitted"][-5:]
+        pending = [
+            item
+            for item in operations
+            if item["phase"] == "submitted" or item.get("result", {}).get("status") == "pending"
+        ]
+        for item in pending:
+            receipt = item.get("result", {}).get("receipt", item.get("receipt", {}))
+            if not receipt.get("operation_id"):
+                continue
+            try:
+                observed = await self._control.operation(receipt["operation_id"])
+            except Exception:
+                continue
+            self._observe_operation_receipt(item, observed)
+        pending = [
+            item
+            for item in pending
+            if item["phase"] == "submitted" or item.get("result", {}).get("status") == "pending"
+        ]
+        completed = [item for item in operations if item not in pending][-5:]
         context["agent_operations"] = deepcopy(pending + completed)
         context["pending_confirmation"] = self._tools.confirmation
         context["support_reports"] = [
             {
                 "status": report.status,
+                "offer_id": report.id,
+                "displayed": report.displayed,
+                "clicked": report.clicked,
                 **({"ticket": report.ticket} if report.status == "sent" else {}),
             }
             for report in self._reports.values()
-            if report.status in {"sent", "failed"}
-            and report.message_index is not None
+            if report.message_index is not None
             and not self._messages[report.message_index].archived
         ][-5:]
         return context
@@ -1156,7 +1262,6 @@ class AgentChatOwner:
                 if entry != "notice":
                     self._append_user(text)
             calls = 0
-            awaiting_confirmation = False
             while True:
                 self._require_current(generation)
                 self._publish("thinking")
@@ -1185,7 +1290,6 @@ class AgentChatOwner:
                         route=decision.route,
                         allow_tools=calls < 10
                         and self._prompt_requests < 15
-                        and not awaiting_confirmation
                         and decision.route in {"work", "unclear"},
                     )
                     presentation = AgentPresentationBuffer(generation, model_calls)
@@ -1255,105 +1359,88 @@ class AgentChatOwner:
                                 call, None, {"status": "not_executed", "code": "social_turn"}
                             )
                         return self._finish("interrupted", self._localize("agent_chat.interrupted"))
-                    if awaiting_confirmation:
-                        for call in function_calls:
-                            self._record_result(
-                                call,
-                                None,
-                                {"status": "not_executed", "code": "confirmation_pending"},
-                            )
-                        return self._finish(
-                            "needs_confirmation",
-                            "Review the pending confirmation card to continue.",
-                        )
                     if len(function_calls) > 4 or calls + len(function_calls) > 10:
                         for call in function_calls:
                             self._record_result(
                                 call, None, {"status": "rejected", "code": "tool_limit"}
                             )
                         return self._finish("interrupted", self._localize("agent_chat.tool_limit"))
-                    if len(function_calls) > 1:
-                        calls += len(function_calls)
-                        batch_arguments = [self._arguments(call) for call in function_calls]
-                        if any(
-                            call.get("name") != "get_app_context" or parsed is None
-                            for call, parsed in zip(function_calls, batch_arguments, strict=True)
+                    parsed_calls = [self._arguments(call) for call in function_calls]
+                    calls += len(function_calls)
+                    reads = []
+                    for call, arguments in zip(function_calls, parsed_calls, strict=True):
+                        try:
+                            action = select_app_action(call["name"], arguments or {})
+                            if call["name"] != "read_app" or action.handler != "context":
+                                break
+                            validate(arguments, action.schema({}))
+                            reads.append(action.arguments(arguments))
+                        except ValueError:
+                            break
+                    if len(reads) == len(function_calls) and len(reads) > 1:
+                        self._active_tool = ("read_app", reads[0]["topic"])
+                        self._publish("working")
+                        contexts = await asyncio.gather(
+                            *(self._context(**arguments) for arguments in reads),
+                            return_exceptions=True,
+                        )
+                        self._require_current(generation)
+                        for call, arguments, context in zip(
+                            function_calls, reads, contexts, strict=True
                         ):
-                            for call in function_calls:
+                            if isinstance(context, BaseException):
+                                failure = {"status": "unavailable", "code": "tool_unavailable"}
+                                if isinstance(context, Exception):
+                                    failure["diagnostics"] = self._failure_evidence(
+                                        context,
+                                        code="agent_tool_failed",
+                                        operation="agent_tool",
+                                        stage="tool_dispatch",
+                                    )
                                 self._record_result(
                                     call,
-                                    None,
-                                    {
-                                        "status": "rejected",
-                                        "code": "invalid_tool_batch",
-                                        "guidance": (
-                                            "No tools in this batch were executed. Only valid "
-                                            "get_app_context calls may be batched. Submit other "
-                                            "tools one at a time with valid arguments."
-                                        ),
-                                    },
+                                    arguments["topic"],
+                                    failure,
                                 )
-                            continue
-                        self._active_tool = ("get_app_context", batch_arguments[0]["topic"])
-                        self._publish("working")
-                        self._require_current(generation)
-                        async with asyncio.TaskGroup() as group:
-                            reads = [
-                                group.create_task(self._context(**parsed))
-                                for parsed in batch_arguments
-                            ]
-                        self._require_current(generation)
-                        contexts = [read.result() for read in reads]
-                        for call, parsed, context in zip(
-                            function_calls, batch_arguments, contexts, strict=True
-                        ):
-                            self._require_current(generation)
-                            self._record_context_result(call, parsed["topic"], context, generation)
+                            else:
+                                self._record_context_result(
+                                    call,
+                                    arguments["topic"],
+                                    context,
+                                    generation,
+                                    stage_controls=False,
+                                )
                         self._publish("thinking")
                         continue
-                    call = function_calls[0]
-                    arguments = self._arguments(call)
-                    calls += 1
-                    if arguments is None:
-                        self._record_result(
-                            call, None, {"status": "rejected", "code": "invalid_tool_call"}
-                        )
-                    elif call["name"] == "get_app_context":
-                        topic = arguments["topic"]
-                        self._active_tool = ("get_app_context", topic)
-                        self._publish("working")
+                    blocked = None
+                    for call, arguments in zip(function_calls, parsed_calls, strict=True):
                         self._require_current(generation)
-                        context = await self._context(**arguments)
+                        pure_read = call.get("name") == "read_app"
+                        if blocked is not None and not pure_read:
+                            self._record_result(
+                                call, None, {"status": "not_executed", "code": blocked}
+                            )
+                            continue
+                        result = await self._execute_call(call, arguments, generation)
                         self._require_current(generation)
-                        self._record_context_result(call, topic, context, generation)
-                    elif call["name"] == "propose_report":
-                        result = self._propose_report(arguments["summary"], generation)
-                        self._record_result(call, None, result)
-                    else:
-                        request = arguments.get("request")
-                        action = request.get("action") if isinstance(request, dict) else None
-                        topic = (
-                            action
-                            if call["name"] == "control_app" and isinstance(action, str)
-                            else None
-                        )
-                        self._active_tool = (call["name"], topic)
-                        self._publish("working")
-                        result = await self._tools.execute(
-                            call["name"],
-                            arguments,
-                            require_current=lambda: self._require_current(generation),
-                        )
-                        self._require_current(generation)
-                        self._record_result(call, topic, model_receipt(result))
-                        if (
-                            call["name"] == "get_provider_setup"
-                            and result.get("status") == "available"
-                        ):
-                            self._stage_provider_setup(arguments["provider"], generation)
-                        if isinstance(result.get("context"), dict):
-                            self._tools.observe_context(result["context"])
-                        awaiting_confirmation = result.get("status") == "needs_confirmation"
+                        status = result["status"]
+                        if status == "needs_confirmation":
+                            blocked = "confirmation_pending"
+                        elif status in {
+                            "pending",
+                            "action_required",
+                            "failed",
+                            "rejected",
+                            "unavailable",
+                            "cancelled",
+                            "interrupted",
+                            "degraded",
+                            "persistence_failed",
+                            "not_executed",
+                        }:
+                            blocked = "read_failed" if pure_read else "previous_call_blocked"
+                        elif result.get("controls_staged"):
+                            blocked = "user_action_required"
                         if first_useful_seconds is None:
                             first_useful_seconds = self._clock() - started
                     self._publish("thinking")
@@ -1378,13 +1465,29 @@ class AgentChatOwner:
             elif service_error.code == "service_turn_exhausted":
                 self._prompt_requests = 15
             return self._finish(
-                "service_unavailable", self._localize(f"agent_chat.{service_error.code}")
+                "service_unavailable",
+                self._localize(f"agent_chat.{service_error.code}"),
+                diagnostics=self._turn_failure(service_error, code="agent_service_failed"),
             )
-        except AgentTransportError:
+        except AgentTransportError as exc:
             self._require_current(generation)
             if self._pending_user is not None:
                 self._append_user(self._pending_user)
-            return self._finish("failed", self._localize("agent_chat.connection_failed"))
+            message = {
+                "edge_challenge": "edge_challenge",
+                "unexpected_html": "unexpected_response",
+                "unexpected_http_status": "unexpected_response",
+                "invalid_response": "unexpected_response",
+                "proxy_failed": "proxy_failed",
+                "tls_failed": "tls_failed",
+                "stream_interrupted": "interrupted",
+                "stream_invalid": "interrupted",
+            }.get(exc.code, "connection_failed")
+            return self._finish(
+                "failed",
+                self._localize(f"agent_chat.{message}"),
+                diagnostics=self._turn_failure(exc, code="agent_transport_failed"),
+            )
         finally:
             self._observations.append(
                 AgentTurnObservation(decision_seconds, first_useful_seconds, model_calls)
@@ -1404,13 +1507,124 @@ class AgentChatOwner:
                 self._publish("idle")
                 self._schedule_notices()
 
+    async def _execute_call(self, call: dict, arguments: dict | None, generation: int) -> dict:
+        self._require_current(generation)
+        name = call.get("name")
+        if arguments is None:
+            result = {"status": "rejected", "code": "invalid_tool_call"}
+            self._record_result(call, None, result)
+            return result
+        try:
+            action = select_app_action(name, arguments)
+            if not action.settings:
+                validate(arguments, action.schema({}))
+        except ValueError:
+            result = {
+                "status": "rejected",
+                "code": "invalid_tool_call",
+                "explanation": "Choose a supported action and supply only its applicable fields; omit nulls.",
+            }
+            self._record_result(call, None, result)
+            return result
+        topic = arguments[action.key]
+        bound = action.arguments(arguments)
+        stage_controls = name == "open_app"
+        self._active_tool = (name, topic)
+        self._publish("working")
+        try:
+            if action.handler == "context":
+                context = await self._context(**bound)
+                self._require_current(generation)
+                return self._record_context_result(
+                    call, bound["topic"], context, generation, stage_controls=stage_controls
+                )
+            if action.handler == "operation":
+                identity = bound["operation_id"]
+                operation = next(
+                    (
+                        item
+                        for item in self._operations.values()
+                        if item.get("result", {})
+                        .get("receipt", item.get("receipt", {}))
+                        .get("operation_id")
+                        == identity
+                    ),
+                    None,
+                )
+                if operation is None:
+                    result = {"status": "not_retained", "operation_id": identity}
+                else:
+                    result = deepcopy(
+                        operation.get(
+                            "result", {"status": "pending", "receipt": operation.get("receipt", {})}
+                        )
+                    )
+                    if result.get("status") == "pending":
+                        receipt = await self._control.operation(identity)
+                        self._require_current(generation)
+                        if self._observe_operation_receipt(operation, receipt):
+                            result = deepcopy(operation["result"])
+            elif action.handler == "report":
+                result = self._propose_report(bound["summary"], generation)
+            else:
+                result = await self._tools.execute(
+                    name,
+                    arguments,
+                    require_current=lambda: self._require_current(generation),
+                    request_id=call["call_id"],
+                )
+                self._require_current(generation)
+                if (
+                    action.handler == "provider_setup"
+                    and result.get("status") == "available"
+                    and stage_controls
+                ):
+                    self._stage_provider_setup(bound["provider"], generation)
+                    result = {**result, "controls_staged": True, "displayed": False}
+                if action.handler == "navigation" and result.get("opened") is True:
+                    result = {**result, "controls_staged": True}
+                if isinstance(result.get("context"), dict):
+                    self._tools.observe_context(result["context"])
+        except Exception as exc:
+            result = {
+                "status": "unavailable",
+                "code": "tool_unavailable",
+                "diagnostics": self._failure_evidence(
+                    exc, code="agent_tool_failed", operation="agent_tool", stage="tool_dispatch"
+                ),
+            }
+        self._require_current(generation)
+        projected = model_receipt(result)
+        self._record_result(call, topic, projected)
+        return projected
+
+    def _observe_operation_receipt(self, operation: dict, receipt: dict) -> bool:
+        retained = operation.get("result", {}).get("receipt", operation.get("receipt", {}))
+        if (
+            self._operations.get(operation["action_id"]) is not operation
+            or not isinstance(receipt, dict)
+            or not retained.get("operation_id")
+            or receipt.get("operation_id") != retained["operation_id"]
+            or receipt.get("request_id") != operation["action_id"]
+            or not isinstance(receipt.get("status"), str)
+        ):
+            return False
+        operation["result"] = {
+            "status": receipt["status"] if receipt.get("terminal") is True else "pending",
+            "receipt": project_operation_receipt(receipt, operation["tool"]),
+        }
+        if receipt.get("terminal") is True:
+            operation["phase"] = "completed"
+            self._tools.observe_operation_receipt(receipt)
+        return True
+
     def _require_notice_epoch(self, epoch: int) -> None:
         if self._closed or epoch != self._notice_epoch:
             raise asyncio.CancelledError
 
     def _record_action(self, action: dict) -> None:
         identity = action["action_id"]
-        self._operations[identity] = deepcopy(action)
+        self._operations[identity] = {**self._operations.get(identity, {}), **deepcopy(action)}
         self._conversation.record({"type": "app_operation", **action})
         result = action.get("result", {})
         if action.get("changed") and result.get("status") in {"applied", "degraded"}:
@@ -1427,7 +1641,9 @@ class AgentChatOwner:
             return extract_decision(await self._transport.classify(input=input, turn_id=turn_id))
         except AgentServiceError as error:
             return error
-        except AgentTransportError:
+        except AgentTransportError as error:
+            if error.evidence is not None:
+                self._turn_failure(error, code="agent_transport_failed", disposition="degraded")
             return AgentDecision(source="fallback", reason="classify_transport_error")
 
     def _emit_decision(
@@ -1473,7 +1689,14 @@ class AgentChatOwner:
         if self._closed or generation != self._generation:
             raise asyncio.CancelledError
 
-    def _finish(self, status: str, text: str, *, model_answer: bool = False) -> AgentTurnResult:
+    def _finish(
+        self,
+        status: str,
+        text: str,
+        *,
+        model_answer: bool = False,
+        diagnostics: ErrorDiagnostics | None = None,
+    ) -> AgentTurnResult:
         index = self._conversation.display("assistant" if model_answer else "notice", text)
         if model_answer:
             response_index = (
@@ -1510,7 +1733,7 @@ class AgentChatOwner:
                     )
         if not model_answer:
             self._conversation.append({"role": "assistant", "content": text})
-        return AgentTurnResult(status, text, tuple(self._results))
+        return AgentTurnResult(status, text, tuple(self._results), diagnostics)
 
     def _valid_calls(self, calls: list[dict]) -> bool:
         ids = [call.get("call_id") for call in calls]
@@ -1524,82 +1747,24 @@ class AgentChatOwner:
 
     @staticmethod
     def _arguments(call: dict) -> dict | None:
-        if (
-            not isinstance(call.get("name"), str)
-            or call["name"]
-            not in {
-                "get_app_context",
-                "change_settings",
-                "control_app",
-                "withdraw_confirmation",
-                "open_settings",
-                "probe_translation",
-                "probe_self_recognition",
-                "probe_peer_recognition",
-                "propose_report",
-                "set_capture",
-                "set_translation",
-                "diagnose_microphone",
-                "get_provider_setup",
-                "retry_osc_discovery",
-            }
-            or not isinstance(call.get("arguments"), str)
-        ):
+        if call.get("name") not in APP_TOOLS or not isinstance(call.get("arguments"), str):
             return None
         try:
             arguments = json.loads(call["arguments"])
         except ValueError:
             return None
-        if not isinstance(arguments, dict):
-            return None
-        if (
-            call["name"]
-            in {
-                "probe_translation",
-                "probe_self_recognition",
-                "probe_peer_recognition",
-                "diagnose_microphone",
-                "retry_osc_discovery",
-            }
-            and arguments
-        ):
-            return None
-        if call["name"] == "get_app_context":
-            if (
-                arguments.keys() - {"topic", "diagnostic_id", "operation_id", "after"}
-                or not isinstance(arguments.get("topic"), str)
-                or arguments["topic"] not in TOPICS
-                or any(
-                    value is not None and (type(value) is not str or not 1 <= len(value) <= 64)
-                    for value in (arguments.get("diagnostic_id"), arguments.get("operation_id"))
-                )
-                or (
-                    arguments.get("after") is not None
-                    and (type(arguments["after"]) is not int or arguments["after"] < 0)
-                )
-                or (
-                    arguments["topic"] != "diagnostics"
-                    and any(
-                        arguments.get(key) is not None
-                        for key in ("diagnostic_id", "operation_id", "after")
-                    )
-                )
-            ):
-                return None
-        if call["name"] == "propose_report" and (
-            set(arguments) != {"summary"}
-            or not isinstance(arguments["summary"], str)
-            or not arguments["summary"].strip()
-            or len(arguments["summary"]) > MAX_REPORT_SUMMARY
-        ):
-            return None
-        return arguments
+        return arguments if isinstance(arguments, dict) else None
 
     def _record_context_result(
-        self, call: dict, topic: str, context: dict, generation: int
-    ) -> None:
+        self, call: dict, topic: str, context: dict, generation: int, *, stage_controls: bool = True
+    ) -> dict:
+        self._require_current(generation)
         self._tools.observe_context(context)
-        staged = topic == "accounts" and self._stage_account_actions(context, generation)
+        staged = (
+            stage_controls
+            and topic == "accounts"
+            and self._stage_account_actions(context, generation)
+        )
         view = self._conversation.project_context(
             model_context(context, topic, self._localize),
             force_modules=("accounts",) if staged else (),
@@ -1609,15 +1774,17 @@ class AgentChatOwner:
             and not view.get("catalogs")
             and view.get("unchanged") == view["modules"]
         )
-        self._record_result(
-            call,
-            topic,
-            {"status": "unchanged" if unchanged else "observed", "context": view},
-        )
+        result = {
+            "status": "unchanged" if unchanged else "observed",
+            "context": view,
+            **({"controls_staged": True, "displayed": False} if staged else {}),
+        }
+        self._record_result(call, topic, result)
+        return result
 
     def _record_result(self, call: dict, topic: str | None, result: dict) -> None:
         context = None
-        if call.get("name") == "get_app_context" and result.get("status") in {
+        if isinstance(result.get("context"), dict) and result.get("status") in {
             "observed",
             "unchanged",
         }:

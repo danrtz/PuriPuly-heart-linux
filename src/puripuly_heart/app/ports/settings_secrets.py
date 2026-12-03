@@ -8,12 +8,11 @@ from puripuly_heart.core.messages import ErrorDiagnostics
 
 
 class SettingsSecretKey(StrEnum):
-    GOOGLE_API_KEY = "google_api_key"
     OPENROUTER_API_KEY = "openrouter_api_key"
     OPENAI_API_KEY = "openai_api_key"
     DEEPSEEK_API_KEY = "deepseek_api_key"
     DEEPGRAM_API_KEY = "deepgram_api_key"
-    GEMINI_TRANSCRIBE_API_KEY = "gemini_transcribe_api_key"
+    GEMINI_API_KEY = "gemini_api_key"
     ELEVENLABS_SCRIBE_API_KEY = "elevenlabs_scribe_api_key"
     SONIOX_API_KEY = "soniox_api_key"
     LOCAL_LLM_API_KEY = "local_llm_api_key"
@@ -24,12 +23,11 @@ class SettingsSecretKey(StrEnum):
 
 @dataclass(frozen=True, slots=True, repr=False)
 class SettingsSecretSnapshot:
-    google_api_key: str | None = None
     openrouter_api_key: str | None = None
     openai_api_key: str | None = None
     deepseek_api_key: str | None = None
     deepgram_api_key: str | None = None
-    gemini_transcribe_api_key: str | None = None
+    gemini_api_key: str | None = None
     elevenlabs_scribe_api_key: str | None = None
     soniox_api_key: str | None = None
     local_llm_api_key: str | None = None
@@ -60,6 +58,16 @@ class SettingsSecretLoadResult(Generic[SecretSnapshotT]):
     snapshot: SecretSnapshotT | None
     error_message: str | None = None
     diagnostics: ErrorDiagnostics | None = None
+    secondary_diagnostics: tuple[ErrorDiagnostics, ...] = ()
+    secondary_omitted_count: int = 0
+
+    def __post_init__(self) -> None:
+        excess = max(0, len(self.secondary_diagnostics) - 4)
+        if excess:
+            object.__setattr__(self, "secondary_diagnostics", self.secondary_diagnostics[:4])
+            object.__setattr__(
+                self, "secondary_omitted_count", self.secondary_omitted_count + excess
+            )
 
 
 @dataclass(frozen=True, slots=True, repr=False)

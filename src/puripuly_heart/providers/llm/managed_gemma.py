@@ -3,11 +3,13 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from uuid import UUID
 
 import httpx
 
+from puripuly_heart.core.diagnostics import exception_diagnostics, serialize_diagnostics
+from puripuly_heart.core.error_messages import provider_failure_report
 from puripuly_heart.core.http_client_logging import suppress_http_client_logs
 from puripuly_heart.core.llm.latency import (
     AttemptLatency,
@@ -17,6 +19,7 @@ from puripuly_heart.core.llm.latency import (
 )
 from puripuly_heart.core.local_translation.assets import GEMMA_26B_MODEL_ID, GemmaModelSpec
 from puripuly_heart.core.local_translation.runtime import (
+    ManagedGemmaCompletion,
     ManagedGemmaMetrics,
     ManagedGemmaResponse,
     ManagedGemmaRuntimeOwner,
@@ -32,6 +35,11 @@ from puripuly_heart.providers.llm.error_details import LLMResponseError
 from puripuly_heart.providers.llm.messages import build_translation_user_message
 
 logger = logging.getLogger(__name__)
+
+_STARTUP_POLL_S = 0.15
+_RETIREMENT_POLL_S = 0.025
+_RETIREMENT_PROBE_S = 0.25
+_RETIREMENT_SETTLEMENT_S = 2.5
 
 
 def _number(value: object) -> float:
@@ -109,12 +117,22 @@ class HttpxManagedGemmaTransport:
                     response = await client.get("/health")
                     if response.status_code == 200:
                         return
+                    last_error = LLMResponseError(
+                        "managed Gemma readiness request failed",
+                        provider="managed_gemma",
+                        status_code=response.status_code,
+                        operation="readiness",
+                    )
                 except httpx.HTTPError as exc:
                     last_error = exc
-                await asyncio.sleep(self.poll_interval_s)
+                await asyncio.sleep(
+                    min(_STARTUP_POLL_S, max(0.0, deadline - asyncio.get_running_loop().time()))
+                )
         raise TimeoutError("managed llama.cpp server did not become ready") from last_error
 
-    async def prepare_prefix(self, *, system_prompt: str, slot_id: int) -> None:
+    async def prepare_prefix(
+        self, *, system_prompt: str, slot_id: int, completion: ManagedGemmaCompletion | None = None
+    ) -> None:
         await self._completion(
             messages=(
                 {"role": "system", "content": system_prompt},
@@ -122,31 +140,75 @@ class HttpxManagedGemmaTransport:
             ),
             max_tokens=1,
             slot_id=slot_id,
+            completion=completion,
         )
 
-    async def wait_slot_idle(self, *, slot_id: int) -> None:
-        timeout = self.timeout.read if isinstance(self.timeout, httpx.Timeout) else self.timeout
-        async with asyncio.timeout(timeout or 120.0):
-            while True:
-                response = await self._require_client().get("/slots")
-                response.raise_for_status()
-                slots = response.json()
-                if isinstance(slots, list):
-                    for slot in slots:
-                        if isinstance(slot, dict) and slot.get("id") == slot_id:
-                            if slot.get("is_processing") is False:
-                                return
-                            break
-                    else:
-                        raise LLMResponseError(
-                            "managed Gemma slot was missing during settlement",
-                            provider="managed_gemma",
-                        )
-                else:
-                    raise LLMResponseError(
-                        "managed Gemma slot state was invalid", provider="managed_gemma"
+    async def wait_slot_processing(self, *, slot_id: int) -> int | None:
+        client = self._require_client()
+        try:
+            async with asyncio.timeout(_RETIREMENT_PROBE_S):
+                while True:
+                    processing, task_id = await self._slot_state(
+                        client, slot_id, operation="slot_retirement_probe"
                     )
-                await asyncio.sleep(min(self.poll_interval_s, 0.1))
+                    if processing:
+                        if task_id is None:
+                            raise LLMResponseError(
+                                "managed Gemma processing slot had no native task identity",
+                                provider="managed_gemma",
+                                operation="slot_retirement_probe",
+                            )
+                        return task_id
+                    await asyncio.sleep(_RETIREMENT_POLL_S)
+        except TimeoutError:
+            return None
+
+    async def wait_slot_idle(self, *, slot_id: int, task_id: int | None = None) -> None:
+        client = self._require_client()
+        read_timeout = (
+            self.timeout.read if isinstance(self.timeout, httpx.Timeout) else self.timeout
+        )
+        timeout = read_timeout or 120.0
+        if task_id is not None:
+            timeout = min(timeout, _RETIREMENT_SETTLEMENT_S)
+        async with asyncio.timeout(timeout):
+            while True:
+                processing, observed_task = await self._slot_state(
+                    client, slot_id, operation="slot_cleanup"
+                )
+                if task_id is not None and observed_task != task_id:
+                    raise LLMResponseError(
+                        "managed Gemma slot changed native task during settlement",
+                        provider="managed_gemma",
+                        operation="slot_cleanup",
+                    )
+                if not processing:
+                    return
+                await asyncio.sleep(
+                    min(self.poll_interval_s, 0.1) if task_id is None else _RETIREMENT_POLL_S
+                )
+
+    async def _slot_state(
+        self, client: httpx.AsyncClient, slot_id: int, *, operation: str
+    ) -> tuple[bool, int | None]:
+        response = await client.get("/slots")
+        response.raise_for_status()
+        slots = response.json()
+        if isinstance(slots, list):
+            for slot in slots:
+                if isinstance(slot, dict) and type(slot.get("id")) is int and slot["id"] == slot_id:
+                    processing = slot.get("is_processing")
+                    if isinstance(processing, bool):
+                        task_id = slot.get("id_task")
+                        return processing, (
+                            task_id if type(task_id) is int and task_id >= 0 else None
+                        )
+                    break
+        raise LLMResponseError(
+            "managed Gemma slot state was missing or invalid",
+            provider="managed_gemma",
+            operation=operation,
+        )
 
     async def restore_prefix(self, *, filename: str, slot_id: int) -> bool:
         try:
@@ -154,10 +216,19 @@ class HttpxManagedGemmaTransport:
                 f"/slots/{slot_id}?action=restore",
                 json={"filename": filename},
             )
-        except httpx.HTTPError:
-            await self.wait_slot_idle(slot_id=slot_id)
-            return False
-        return response.status_code == 200
+            if response.status_code == 404:
+                return False
+            if response.status_code != 200:
+                raise LLMResponseError(
+                    "managed Gemma prefix restore failed",
+                    provider="managed_gemma",
+                    status_code=response.status_code,
+                    operation="prefix_restore",
+                )
+        except (httpx.HTTPError, LLMResponseError) as exc:
+            await self._settle_failed_slot(slot_id=slot_id, error=exc)
+            raise
+        return True
 
     async def save_prefix(self, *, filename: str, slot_id: int) -> None:
         try:
@@ -166,9 +237,31 @@ class HttpxManagedGemmaTransport:
                 json={"filename": filename},
             )
             response.raise_for_status()
-        except httpx.HTTPError:
-            await self.wait_slot_idle(slot_id=slot_id)
+        except httpx.HTTPError as exc:
+            await self._settle_failed_slot(slot_id=slot_id, error=exc)
             raise
+
+    async def _settle_failed_slot(self, *, slot_id: int, error: Exception) -> None:
+        diagnostics = provider_failure_report(
+            error, provider="managed_gemma", operation="prefix"
+        ).diagnostics
+        try:
+            await self.wait_slot_idle(slot_id=slot_id)
+        except Exception as cleanup:
+            error.failure_diagnostics = replace(
+                diagnostics,
+                causes=(
+                    *diagnostics.causes,
+                    exception_diagnostics(
+                        cleanup,
+                        component="provider.llm",
+                        operation="slot_cleanup",
+                        code="provider.cleanup_failed",
+                        fields={"provider": "managed_gemma", "cleanup_confirmed": False},
+                    ),
+                ),
+            )
+            raise error from cleanup
 
     async def translate(
         self,
@@ -177,6 +270,7 @@ class HttpxManagedGemmaTransport:
         user_message: str,
         slot_id: int,
         max_output_tokens: int | None = None,
+        completion: ManagedGemmaCompletion | None = None,
     ) -> ManagedGemmaResponse:
         payload = await self._completion(
             messages=(
@@ -186,6 +280,7 @@ class HttpxManagedGemmaTransport:
             slot_id=slot_id,
             max_tokens=max_output_tokens,
             observation=current_attempt(),
+            completion=completion,
         )
         return ManagedGemmaResponse(
             text=_response_text(payload),
@@ -199,14 +294,24 @@ class HttpxManagedGemmaTransport:
         slot_id: int,
         max_tokens: int | None = None,
         observation: AttemptLatency | None = None,
+        completion: ManagedGemmaCompletion | None = None,
     ) -> object:
-        template_response = await self._require_client().post(
-            "/apply-template",
-            json={
-                "messages": list(messages),
-                "add_generation_prompt": True,
-            },
-        )
+        if completion is not None:
+            if completion.retiring:
+                raise asyncio.CancelledError
+            completion.templating = True
+        client = self._require_client()
+        try:
+            template_response = await client.post(
+                "/apply-template",
+                json={
+                    "messages": list(messages),
+                    "add_generation_prompt": True,
+                },
+            )
+        finally:
+            if completion is not None:
+                completion.templating = False
         template_response.raise_for_status()
         try:
             template_payload = template_response.json()
@@ -232,11 +337,22 @@ class HttpxManagedGemmaTransport:
         }
         if max_tokens is not None:
             body["n_predict"] = max_tokens
-        client = self._require_client()
+        if completion is not None:
+            if completion.retiring:
+                raise asyncio.CancelledError
+            completion.posting = True
         if observation is not None:
             observation.transport = "http_json"
             observation.mark_sent()
-        response = await client.post("/completion", json=body)
+        try:
+            response = await client.post("/completion", json=body)
+        except httpx.RequestError:
+            if completion is not None:
+                completion.unconfirmed = True
+            raise
+        finally:
+            if completion is not None:
+                completion.posting = False
         response.raise_for_status()
         try:
             payload = response.json()
@@ -333,6 +449,14 @@ class ManagedGemmaLLMProvider:
             source_text=text,
             source_language=source_language,
             target_language=target_language,
+            recovered_failures=tuple(
+                serialize_diagnostics(diagnostic) for diagnostic in response.recovery_diagnostics
+            ),
+            secondary_diagnostics=tuple(
+                serialize_diagnostics(diagnostic) for diagnostic in response.secondary_diagnostics
+            ),
+            recovered_failures_truncated=response.recovery_diagnostics_truncated,
+            secondary_diagnostics_truncated=response.secondary_diagnostics_truncated,
         )
 
     async def close(self) -> None:

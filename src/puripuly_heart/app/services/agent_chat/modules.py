@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
 
 from puripuly_heart.app.control_presentation import SETTINGS_PRESENTATION, setting_label
+from puripuly_heart.app.services.agent_chat.execution import safe_receipt
 from puripuly_heart.app.services.agent_chat.provider_setup import PROVIDER_SETUPS
 from puripuly_heart.app.services.agent_chat.tools import LANGUAGE_FIELD_PATHS, SETTINGS_FIELD_PATHS
 
@@ -25,7 +26,7 @@ MODULE_DESCRIPTIONS = {
     "accounts": "ChatGPT subscription/sign-in and managed QQ/Discord account readiness, usage and account actions.",
     "languages": "Self and Peer source/target languages, secondary translation and automatic language detection.",
     "output": "Captions, desktop/VR overlays, VRChat chatbox, OSC connection and microphone mute synchronization.",
-    "general": "App UI language, process priority, clipboard and anonymous usage-data settings.",
+    "general": "App UI language, process priority, clipboard, anonymous usage-data settings, and VR photo translation settings and availability.",
 }
 TOPICS = frozenset({"overview", "diagnostics", *MODULES[1:]})
 MODULE_FIELDS = {
@@ -42,10 +43,12 @@ MODULE_FIELDS = {
         "stt.provider",
         "peer_stt.provider",
         "stt.cloud_free_tier_providers",
+        "stt.elevenlabs_scribe.enable_speaker_diarization",
         "stt.soniox.enable_speaker_diarization",
         "stt.gpu_device_id",
         "stt.custom.endpoint",
         "stt.custom.model",
+        "stt.custom.realtime_profile",
         "stt.custom.extra_json",
         "custom_vocabulary",
     ),
@@ -79,6 +82,7 @@ MODULE_FIELDS = {
         "overlay.translation.enabled",
         "overlay.peer_original.enabled",
         "overlay.furigana.enabled",
+        "overlay.vr_compatibility_mode",
         "overlay.background_alpha",
         "overlay.swap_caption_languages",
         "overlay.desktop_size",
@@ -92,12 +96,15 @@ MODULE_FIELDS = {
         "clipboard.enabled",
         "telemetry.enabled",
         "performance.high_priority.enabled",
+        "photo.enabled",
+        "photo.route",
+        "photo.delete_translated",
     ),
 }
 MODULE_KEYS = {
     "recognition": (
         "deepgram_api_key",
-        "gemini_transcribe_api_key",
+        "gemini_api_key",
         "elevenlabs_scribe_api_key",
         "soniox_api_key",
         "custom_stt_api_key",
@@ -105,7 +112,6 @@ MODULE_KEYS = {
         "alibaba_api_key_singapore",
     ),
     "translation": (
-        "google_api_key",
         "openrouter_api_key",
         "openai_api_key",
         "deepseek_api_key",
@@ -119,11 +125,11 @@ _CORE_QUERIES = frozenset({"app.status", "settings.current", "diagnostics"})
 _MODULE_QUERIES = {
     "audio": _SETTINGS_QUERIES | {"audio.devices"},
     "recognition": _SETTINGS_QUERIES | {"secrets.presence"},
-    "translation": _SETTINGS_QUERIES | {"secrets.presence"},
+    "translation": _SETTINGS_QUERIES | {"secrets.presence", "accounts.status"},
     "accounts": frozenset({"accounts.status"}),
     "languages": _SETTINGS_QUERIES,
     "output": _SETTINGS_QUERIES | {"overlay.status", "osc.status"},
-    "general": _SETTINGS_QUERIES,
+    "general": _SETTINGS_QUERIES | {"photo.status"},
 }
 _LABEL_SOURCES = {
     "peer_expected_languages": "languages.source",
@@ -172,20 +178,18 @@ def _mapping(value: object) -> Mapping:
     return value if isinstance(value, Mapping) else {}
 
 
+_SETTING_VALUE_PATHS = {
+    **SETTINGS_FIELD_PATHS,
+    **{f"languages.{name}": path for name, path in LANGUAGE_FIELD_PATHS.items()},
+}
+
+
 def setting_values(settings: Mapping) -> dict:
-    values = {
+    return {
         field: deepcopy(settings[path])
-        for field, path in SETTINGS_FIELD_PATHS.items()
+        for field, path in _SETTING_VALUE_PATHS.items()
         if path in settings
     }
-    values.update(
-        {
-            f"languages.{name}": deepcopy(settings[path])
-            for name, path in LANGUAGE_FIELD_PATHS.items()
-            if path in settings
-        }
-    )
-    return values
 
 
 def _static_choices(choices: object) -> bool:
@@ -234,11 +238,7 @@ def _settings(
     catalog = (
         _mapping(snapshot.get("settings_catalog")) if "settings.choices" not in missing else {}
     )
-    values = (
-        setting_values(_mapping(snapshot.get("settings")))
-        if "settings.current" not in missing
-        else {}
-    )
+    values = _mapping(snapshot.get("settings")) if "settings.current" not in missing else {}
     private = _mapping(snapshot.get("local_settings")) if "settings.current" not in missing else {}
     result: dict = {"settings": {}}
     options: dict[str, object] = {}
@@ -246,17 +246,17 @@ def _settings(
     groups: dict[str, dict] = {}
     for field in fields:
         descriptor = SETTINGS_PRESENTATION[field]
-        entry: dict = {
-            "label": setting_label(field, localize),
-            "description": localize(descriptor.description_key),
-        }
+        entry: dict = {"label": setting_label(field, localize)}
+        description = localize(descriptor.description_key)
+        if description != entry["label"]:
+            entry["description"] = description
         if descriptor.local_only:
             presence = _mapping(private.get(field)).get("presence")
             result.setdefault("private", {})[field] = (
                 "saved" if presence is True else "empty" if presence is False else "unknown"
             )
-        elif field in values:
-            result["settings"][field] = values[field]
+        elif (path := _SETTING_VALUE_PATHS.get(field)) is not None and path in values:
+            result["settings"][field] = deepcopy(values[path])
         if descriptor.value_kind in _UNITS:
             entry["unit"] = _UNITS[descriptor.value_kind]
         raw_choices = _mapping(catalog.get(field)).get("choices")
@@ -333,8 +333,75 @@ def _diagnostics(snapshot: Mapping) -> dict:
     return result
 
 
+def compact_evidence(value: object) -> object:
+    if isinstance(value, Mapping):
+        result = {
+            key: compact_evidence(item)
+            for key, item in value.items()
+            if key != "observed_speech_probabilities"
+        }
+        if "observed_speech_probabilities" in value:
+            result["samples"] = "omitted_from_model"
+        return result
+    if isinstance(value, list):
+        return [compact_evidence(item) for item in value]
+    return deepcopy(value)
+
+
+def operation_header(operation: Mapping) -> dict:
+    result = _mapping(operation.get("result"))
+    receipt = _mapping(result.get("receipt", operation.get("receipt")))
+    return {
+        **safe_receipt(result),
+        **safe_receipt(receipt),
+        **{
+            key: operation[key]
+            for key in ("action_id", "tool", "phase", "changed")
+            if key in operation
+        },
+        **{key: result[key] for key in ("status", "changes", "code", "error") if key in result},
+        **{
+            key: compact_evidence(receipt[key])
+            for key in (
+                "instance_id",
+                "operation_id",
+                "request_id",
+                "status",
+                "terminal",
+                "revision",
+                "diagnostic_id",
+                "reason",
+                "effect",
+                "error",
+                "saved",
+                "runtime_ready",
+                "settings_changed",
+                "cleanup_complete",
+                "cleanup_outcome",
+                "diagnosis",
+                "output",
+                "recognition_result",
+                "channel",
+                "recognition_scope",
+                "translation_result",
+                "failure_category",
+                "target_results",
+                "target_languages",
+                "turn_id",
+                "configured_provider",
+                "exercised_provider",
+                "output_delivery",
+                "display",
+                "runtime_observation",
+                "transaction",
+            )
+            if key in receipt
+        },
+    }
+
+
 def _core(snapshot: Mapping) -> dict:
-    activity = _mapping(snapshot.get("last_activity"))
+    activity = _mapping(snapshot.get("activity_events", snapshot.get("last_activity")))
     result: dict = {
         "revision": snapshot.get("revision"),
         "app": deepcopy(snapshot.get("app")),
@@ -343,8 +410,10 @@ def _core(snapshot: Mapping) -> dict:
             "availability": snapshot.get("activity_availability"),
             **deepcopy(dict(activity)),
         },
-        "recent_actions": deepcopy(snapshot.get("recent_agent_actions", [])),
-        "operations": deepcopy(snapshot.get("agent_operations", [])),
+        "recent_actions": [
+            operation_header(item) for item in snapshot.get("recent_agent_actions", [])
+        ],
+        "operations": [operation_header(item) for item in snapshot.get("agent_operations", [])],
         "pending_confirmation": deepcopy(snapshot.get("pending_confirmation")),
         "support_reports": deepcopy(snapshot.get("support_reports", [])),
         "puri_allowance": deepcopy(snapshot.get("puri_allowance")),
@@ -370,14 +439,42 @@ def _module(snapshot: Mapping, module: str, localize: Callable[[str], str]) -> t
     result, catalog = _settings(snapshot, MODULE_FIELDS[module], localize)
     if module in MODULE_KEYS:
         result.update(_keys(snapshot, module))
+    if module == "translation" and "accounts" in snapshot:
+        accounts = _mapping(snapshot.get("accounts"))
+        managed = _mapping(accounts.get("managed"))
+        chatgpt = _mapping(accounts.get("chatgpt"))
+        result["managed"] = {
+            key: deepcopy(managed[key])
+            for key in ("provider", "selected", "credential_present", "trial", "budget")
+            if key in managed
+        }
+        result["chatgpt"] = {
+            key: chatgpt[key]
+            for key in ("signed_in", "sign_in_required", "in_progress")
+            if key in chatgpt
+        }
+    if module in {"translation", "recognition"}:
+        values = (
+            _mapping(snapshot.get("settings"))
+            if "settings.current" not in snapshot.get("missing", ())
+            else {}
+        )
+        result["input_languages"] = {
+            field: deepcopy(values.get(_SETTING_VALUE_PATHS[field]))
+            for field in ("languages.source", "languages.peer_source", "languages.peer_source_mode")
+        }
     if module == "audio" and isinstance(snapshot.get("audio"), Mapping):
         result["devices"] = {
             key: deepcopy(value)
             for key, value in snapshot["audio"].items()
             if key != "current_route"
         }
+    if module == "audio" and snapshot.get("audio_test"):
+        result["audio_test"] = deepcopy(snapshot["audio_test"])
     if module == "output" and isinstance(snapshot.get("output"), Mapping):
         result.update(deepcopy(dict(snapshot["output"])))
+    if module == "general" and isinstance(snapshot.get("photo"), Mapping):
+        result["photo"] = deepcopy(dict(snapshot["photo"]))
     return result, catalog
 
 
@@ -436,11 +533,21 @@ def model_context(
         modules = ordered_modules(modules)
     result: dict = {
         "observed_at": snapshot.get("observed_at"),
+        **(
+            {"observed_monotonic": snapshot["observed_monotonic"]}
+            if "observed_monotonic" in snapshot
+            else {}
+        ),
         "modules": list(modules),
         "missing": list(snapshot.get("missing", [])),
     }
     if topic == "diagnostics":
-        result["view"] = "diagnostics"
+        return {
+            **result,
+            "modules": [],
+            "view": "diagnostics",
+            "diagnostics": _diagnostics(snapshot),
+        }
     for module in modules:
         result[module], catalog = _module(snapshot, module, localize)
         if catalog:
@@ -451,9 +558,9 @@ def model_context(
 def model_receipt(result: Mapping) -> dict:
     context = result.get("context")
     if not isinstance(context, Mapping) or not isinstance(context.get("settings"), Mapping):
-        return dict(result)
+        return compact_evidence(result)
     return {
-        **result,
+        **compact_evidence(result),
         "context": {
             **context,
             "settings": setting_values(context["settings"]),

@@ -3,7 +3,9 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from enum import Enum
 from typing import AsyncIterator, Literal, Protocol, TypeVar, runtime_checkable
+from uuid import UUID
 
 from puripuly_heart.core.audio.format import AudioCaptureSpan
 from puripuly_heart.core.audio.ownership import (
@@ -25,6 +27,12 @@ from puripuly_heart.domain.recognition import (
 
 class PermanentSTTScopedSessionError(RuntimeError):
     __slots__ = ()
+
+
+class STTChannelAvailability(str, Enum):
+    CONTINUE = "continue"
+    RECOVERING = "recovering"
+    UNAVAILABLE = "unavailable"
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +60,7 @@ class STTProviderTurnIdentity:
     provider_epoch_id: str
     provider_turn_id: str
     settings_scope: tuple[object, ...] = ()
+    recognizer_id: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +68,9 @@ class STTProviderTurnRequest:
     identity: STTProviderTurnIdentity
     settings: AudioSegmentSettingsSnapshot
     channel: Literal["self", "peer"] = "peer"
+    recognition_fence_clock: Callable[[], float] | None = field(
+        default=None, compare=False, repr=False
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +112,36 @@ class STTProviderTurnUpdate:
     is_current: Callable[[], bool] | None = field(default=None, compare=False, repr=False)
     observed_at: float | None = None
     first_nonempty_at: float | None = None
+    non_retracting_empty: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class STTNativeSegmentRef:
+    provider_session_id: str
+    segment_index: int
+
+
+@dataclass(frozen=True, slots=True)
+class STTFinalSpeakerRevision:
+    identity: STTProviderTurnIdentity
+    native_segment: STTNativeSegmentRef
+    final_speaker_runs: tuple[FinalSpeakerRun, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class STTNativeSpeakerMerge:
+    provider_session_id: str
+    from_speaker_id: str
+    to_speaker_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class STTFinalSpeakerEvidence:
+    provider_epoch_id: str
+    revisions: tuple[STTFinalSpeakerRevision, ...]
+    observed_at: float
+    is_current: Callable[[], bool] | None = field(default=None, compare=False, repr=False)
+    speaker_merge: STTNativeSpeakerMerge | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,12 +155,19 @@ class STTProviderTurnTerminal:
     failure_reason: str | None = None
     epoch_disposition: Literal["reuse", "retire"] = "reuse"
     failure_retryable: bool = False
-    recovery_pending: bool = False
+    channel_availability: STTChannelAvailability = STTChannelAvailability.UNAVAILABLE
     provenance: tuple[STTNativeProvenance, ...] = ()
     included_contributions: tuple[STTTextContribution, ...] = ()
     failure_diagnostics: ErrorDiagnostics | None = None
     recognition_origins: tuple[RecognitionTextOrigin, ...] = ()
     is_current: Callable[[], bool] | None = field(default=None, compare=False, repr=False)
+    failure_resource_id: str | None = None
+    native_segment: STTNativeSegmentRef | None = None
+    observed_at: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.outcome in {"final", "empty", "suppressed", "cancelled"}:
+            object.__setattr__(self, "channel_availability", STTChannelAvailability.CONTINUE)
 
 
 class STTScopedWriteFailure(RuntimeError):
@@ -134,11 +183,13 @@ _ProviderEvent = TypeVar("_ProviderEvent")
 def scoped_event_for_delivery(
     event: _ProviderEvent,
 ) -> _ProviderEvent | STTProviderTurnTerminal | None:
-    if not isinstance(event, STTProviderTurnUpdate | STTProviderTurnTerminal):
+    if not isinstance(
+        event, STTProviderTurnUpdate | STTProviderTurnTerminal | STTFinalSpeakerEvidence
+    ):
         return event
     if event.is_current is None or event.is_current():
         return event
-    if isinstance(event, STTProviderTurnUpdate):
+    if isinstance(event, STTProviderTurnUpdate | STTFinalSpeakerEvidence):
         return None
     return replace(
         event,
@@ -152,6 +203,7 @@ def scoped_event_for_delivery(
         included_contributions=(),
         recognition_origins=(),
         is_current=None,
+        native_segment=None,
     )
 
 
@@ -245,6 +297,18 @@ class STTProviderEpochEnded:
     provider_turn_id: str | None = None
     failure_retryable: bool = False
     failure_diagnostics: ErrorDiagnostics | None = None
+    channel_availability: STTChannelAvailability = STTChannelAvailability.UNAVAILABLE
+
+    def __post_init__(self) -> None:
+        if self.orderly and self.channel_availability is STTChannelAvailability.UNAVAILABLE:
+            object.__setattr__(self, "channel_availability", STTChannelAvailability.CONTINUE)
+
+
+@dataclass(frozen=True, slots=True)
+class STTProviderAudioFence:
+    written_at_s: float
+    reason: str
+    observed_trailing_silence_ms: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,9 +318,14 @@ class STTProviderInputTerminal:
     channel: Literal["self", "peer"]
     failure_reason: str | None = None
     epoch_disposition: Literal["reuse", "retire"] = "reuse"
-    recovery_pending: bool = False
+    channel_availability: STTChannelAvailability = STTChannelAvailability.UNAVAILABLE
     failure_diagnostics: ErrorDiagnostics | None = None
     independent_recognition: bool = False
+    audio_fence: STTProviderAudioFence | None = None
+
+    def __post_init__(self) -> None:
+        if self.outcome in {"submitted", "cancelled"}:
+            object.__setattr__(self, "channel_availability", STTChannelAvailability.CONTINUE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,6 +349,13 @@ class STTRecognitionUnit:
 
 
 @dataclass(frozen=True, slots=True)
+class STTRecognitionPreviewDeadline:
+    stream: RecognitionStreamIdentity
+    unit_id: UUID
+    expires_at_s: float
+
+
+@dataclass(frozen=True, slots=True)
 class STTRecognitionUnitTerminal:
     unit: STTRecognitionUnit
     outcome: Literal["final", "empty", "failed", "cancelled"]
@@ -289,9 +365,11 @@ class STTRecognitionUnitTerminal:
 STTProviderTurnEvent = (
     STTProviderTurnUpdate
     | STTProviderTurnTerminal
+    | STTFinalSpeakerEvidence
     | STTProviderEpochEnded
     | STTProviderInputTerminal
     | STTRecognitionUnit
+    | STTRecognitionPreviewDeadline
     | STTRecognitionUnitTerminal
 )
 
@@ -320,6 +398,13 @@ class STTScopedTurnSession(Protocol):
     def turn_events(self) -> AsyncIterator[STTProviderTurnEvent]: ...
     async def stop(self) -> None: ...
     async def close(self) -> None: ...
+
+
+@runtime_checkable
+class STTWriteInterruptibleSession(Protocol):
+    def interrupt_pending_writes(self) -> None:
+        """Initiate physical interruption without joining writes; close still confirms release."""
+        ...
 
 
 @runtime_checkable

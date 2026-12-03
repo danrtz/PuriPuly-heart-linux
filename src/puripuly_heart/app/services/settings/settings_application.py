@@ -21,6 +21,7 @@ from puripuly_heart.app.ports.settings_view import (
     CustomSttEndpointEdit,
     CustomSttExtraEdit,
     CustomSttModelEdit,
+    CustomSttRealtimeProfileEdit,
     CustomVocabularySettingsIntent,
     DesktopAudioOutputSettingsIntent,
     DesktopOverlayBackgroundAlphaIntent,
@@ -43,11 +44,15 @@ from puripuly_heart.app.ports.settings_view import (
     OverlaySettingsSnapshot,
     OverlayTargetSettingsIntent,
     OverlayTranslationSettingsIntent,
+    OverlayVrCompatibilitySettingsIntent,
     PeerExpectedLanguagesIntent,
     PeerSttProviderEdit,
     PeerVadHangoverIntent,
     PeerVadPreRollIntent,
     PeerVadSpeechThresholdIntent,
+    PhotoDeleteTranslatedSettingsIntent,
+    PhotoEnabledSettingsIntent,
+    PhotoRouteSettingsIntent,
     PromptApplyIntent,
     PromptSettingsSnapshot,
     ProviderApplyIntent,
@@ -56,6 +61,7 @@ from puripuly_heart.app.ports.settings_view import (
     QwenBeijingApiHostEdit,
     QwenRegionEdit,
     QwenSingaporeApiHostEdit,
+    ScribeSpeakerDiarizationEdit,
     SelfSttProviderEdit,
     SelfVadSettingsIntent,
     SonioxSpeakerDiarizationEdit,
@@ -179,7 +185,6 @@ def _active_prompt_key(settings: AppSettingsVNext) -> str:
     if provider == "chatgpt":
         return "openai"
     if provider in {
-        "gemini",
         "openrouter",
         "openai",
         "deepseek",
@@ -245,6 +250,9 @@ def settings_view_surface_snapshots(
             intent.stt.cloud_free_tier_providers
         ),
         soniox_speaker_diarization_enabled=intent.stt.soniox.enable_speaker_diarization,
+        scribe_speaker_diarization_enabled=(
+            intent.stt.elevenlabs_scribe.enable_speaker_diarization
+        ),
         llm_provider=LLMProviderName(
             provider_llm_for_translation(translation.model, translation.connection)
         ),
@@ -270,6 +278,7 @@ def settings_view_surface_snapshots(
         ),
         custom_stt_mode=intent.stt.custom.mode,
         custom_stt_compatibility=intent.stt.custom.compatibility,
+        custom_stt_realtime_profile=intent.stt.custom.realtime_profile,
         custom_stt_endpoint=intent.stt.custom.endpoint,
         custom_stt_model=intent.stt.custom.model,
         custom_stt_extra_json=json.dumps(
@@ -286,10 +295,9 @@ def settings_view_surface_snapshots(
         ),
         verified=ProviderVerificationSnapshot(
             deepgram=_verified(verification.deepgram),
-            gemini_transcribe=_verified(verification.gemini_transcribe),
+            gemini=_verified(verification.gemini),
             elevenlabs_scribe=_verified(verification.elevenlabs_scribe),
             soniox=_verified(verification.soniox),
-            google=_verified(verification.google),
             openrouter=_verified(verification.openrouter),
             openai=(
                 _verified(verification.openai)
@@ -325,6 +333,9 @@ def settings_view_surface_snapshots(
         telemetry_enabled=intent.telemetry.enabled,
         high_priority=intent.performance.high_priority,
         peer_expected_languages=tuple(intent.languages.peer_expected_languages),
+        photo_enabled=intent.photo.enabled,
+        photo_route=intent.photo.route,
+        photo_delete_translated=intent.photo.delete_translated,
     )
     source_language = intent.languages.source_language
     prompt = PromptSettingsSnapshot(
@@ -345,6 +356,7 @@ def settings_view_surface_snapshots(
         show_translation=intent.overlay.show_translation,
         show_peer_original=intent.overlay.show_peer_original,
         japanese_furigana=intent.overlay.japanese_furigana,
+        vr_compatibility_mode=intent.overlay.vr_compatibility_mode,
         desktop_size_preset=intent.overlay.desktop_flet.size_preset,
         desktop_background_alpha=intent.overlay.desktop_flet.visual.background_alpha,
         desktop_swap_caption_languages=intent.overlay.desktop_flet.swap_caption_languages,
@@ -566,6 +578,15 @@ def materialize_immediate_settings_intent(
             updated,
             clipboard=replace(updated.intent.clipboard, auto_translate_enabled=intent.enabled),
         )
+    elif isinstance(intent, PhotoEnabledSettingsIntent):
+        updated = _with_intent(updated, photo=replace(updated.intent.photo, enabled=intent.enabled))
+    elif isinstance(intent, PhotoRouteSettingsIntent):
+        updated = _with_intent(updated, photo=replace(updated.intent.photo, route=intent.route))
+    elif isinstance(intent, PhotoDeleteTranslatedSettingsIntent):
+        updated = _with_intent(
+            updated,
+            photo=replace(updated.intent.photo, delete_translated=intent.enabled),
+        )
     elif isinstance(intent, PeerExpectedLanguagesIntent):
         languages = replace(
             updated.intent.languages,
@@ -591,9 +612,12 @@ def materialize_immediate_settings_intent(
             ),
         )
     elif isinstance(intent, OverlayTargetSettingsIntent):
+        overlay_updates: dict[str, object] = {"target": intent.target}
+        if intent.vr_compatibility_mode is not None:
+            overlay_updates["vr_compatibility_mode"] = intent.vr_compatibility_mode
         updated = _with_intent(
             updated,
-            overlay=replace(updated.intent.overlay, target=intent.target),
+            overlay=replace(updated.intent.overlay, **overlay_updates),
         )
     elif isinstance(intent, OverlayTranslationSettingsIntent):
         updated = _with_intent(
@@ -608,6 +632,11 @@ def materialize_immediate_settings_intent(
     elif isinstance(intent, OverlayFuriganaSettingsIntent):
         updated = _with_intent(
             updated, overlay=replace(updated.intent.overlay, japanese_furigana=intent.enabled)
+        )
+    elif isinstance(intent, OverlayVrCompatibilitySettingsIntent):
+        updated = _with_intent(
+            updated,
+            overlay=replace(updated.intent.overlay, vr_compatibility_mode=intent.enabled),
         )
     elif isinstance(intent, DesktopOverlayBackgroundAlphaIntent):
         desktop = updated.intent.overlay.desktop_flet
@@ -715,6 +744,17 @@ def materialize_provider_apply_intent(
                         provider.value
                         for provider in normalize_cloud_free_tier_providers(edit.providers)
                     ],
+                ),
+            )
+        elif isinstance(edit, ScribeSpeakerDiarizationEdit):
+            updated = _with_intent(
+                updated,
+                stt=replace(
+                    updated.intent.stt,
+                    elevenlabs_scribe=replace(
+                        updated.intent.stt.elevenlabs_scribe,
+                        enable_speaker_diarization=edit.enabled,
+                    ),
                 ),
             )
         elif isinstance(edit, SonioxSpeakerDiarizationEdit):
@@ -837,6 +877,14 @@ def materialize_provider_apply_intent(
                     ),
                 ),
             )
+        elif isinstance(edit, CustomSttRealtimeProfileEdit):
+            updated = _with_intent(
+                updated,
+                stt=replace(
+                    updated.intent.stt,
+                    custom=replace(updated.intent.stt.custom, realtime_profile=edit.profile),
+                ),
+            )
         elif isinstance(edit, SystemPromptEdit):
             updated = _with_intent(
                 updated,
@@ -899,6 +947,9 @@ class SettingsApplicationOwner:
     results: SettingsTransactionResultOwner = field(default_factory=SettingsTransactionResultOwner)
     success_sink: Callable[[str], object] = lambda _message: None
     provider_runtime: ProviderRuntimeOwner | None = None
+
+    def __post_init__(self) -> None:
+        self.projection.failure_sink = self.results.add_presentation_result
 
     async def apply(
         self,

@@ -27,7 +27,7 @@ from tests.config.settings_migration_fixtures import (
 PROVIDER_VERIFICATION_FIELDS = (
     "deepgram",
     "soniox",
-    "google",
+    "gemini",
     "openrouter",
     "deepseek",
     "alibaba_beijing",
@@ -58,6 +58,36 @@ def _write_json_bytes(path: Path, data: dict[str, Any]) -> bytes:
     raw_bytes = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
     path.write_bytes(raw_bytes)
     return raw_bytes
+
+
+@pytest.mark.parametrize(("version", "model"), [(55, "scribe_v2_realtime"), (56, "scribe_v3_live")])
+def test_scribe_diarization_migrates_off_without_altering_other_intent(tmp_path, version, model):
+    raw = _serialization().to_dict(AppSettingsVNext())
+    raw["settings_version"] = version
+    stt = raw["intent"]["stt"]
+    stt["provider"] = "elevenlabs_scribe"
+    stt["elevenlabs_scribe"] = {"model": model}
+    stt["soniox"]["enable_speaker_diarization"] = False
+    stt["custom_terms"]["en"] = ["PuriPuly"]
+    raw["intent"]["languages"]["peer_source_mode"] = "manual"
+    raw["intent"]["languages"]["peer_source_language"] = "ja"
+    path = tmp_path / "settings.json"
+    original = _write_json_bytes(path, raw)
+    loaded = _compat().load_vnext_settings(path)
+    assert loaded.ok
+    persisted = json.loads(path.read_text(encoding="utf-8"))
+    assert persisted["settings_version"] == VNEXT_SETTINGS_SCHEMA_VERSION
+    assert persisted["intent"]["stt"] == {
+        **stt,
+        "elevenlabs_scribe": {"model": "scribe_v3_live", "enable_speaker_diarization": False},
+    }
+    assert persisted["intent"]["languages"]["peer_source_mode"] == "manual"
+    assert persisted["intent"]["languages"]["peer_source_language"] == "ja"
+    (backup,) = tmp_path.glob("settings.json.pre-v*.bak")
+    assert backup.read_bytes() == original
+    reopened = _compat().load_vnext_settings(path)
+    assert reopened.ok and not reopened.migrated
+    assert reopened.settings.intent.stt.elevenlabs_scribe.enable_speaker_diarization is False
 
 
 @pytest.mark.parametrize(
@@ -230,115 +260,154 @@ def test_final_dev_v30_flat_fixture_archives_then_resets_without_value_continuit
     assert list(tmp_path.glob("*.bak")) == [first.backup_path]
 
 
-def test_vnext_dict_migrates_gemini_3_flash_nested_fields() -> None:
+@pytest.mark.parametrize(
+    "model",
+    ["gemini_flash", "gemini3_flash", "gemini31_flash_lite", "gemini37_flash"],
+)
+@pytest.mark.parametrize("connection", ["official_byok", "openrouter"])
+def test_retired_gemini_selection_migrates_recoverably_without_provider_calls(
+    tmp_path: Path, model: str, connection: str
+) -> None:
+    from puripuly_heart.app.wiring.wiring_llm_factory import runtime_resolution_input_from_vnext
+    from puripuly_heart.config.runtime_resolution import resolve_llm_config
+
+    compat = _compat()
+    serialization = _serialization()
+    raw = serialization.to_dict(AppSettingsVNext())
+    raw["settings_version"] = 54
+    raw["intent"]["translation"].update(
+        model=model,
+        connection=connection,
+        gemini={"llm_model": "gemini-3.8-flash"},
+        openrouter_model="google/gemini-3.8-flash",
+        openrouter_selection_alias=f"{model}_byok",
+        openrouter_provider_routing="google_gemini_latency",
+        openrouter_selected_source="byok",
+        previous_llm_model=model,
+        connection_history={model: connection, "qwen38_flash": "official_byok"},
+    )
+    path = tmp_path / "settings.json"
+    original = _write_json_bytes(path, raw)
+
+    loaded = compat.load_vnext_settings(path)
+
+    assert loaded.ok
+    assert loaded.migrated
+    assert loaded.settings is not None
+    assert loaded.backup_path is not None
+    assert loaded.backup_path.read_bytes() == original
+    translation = loaded.settings.intent.translation
+    assert (translation.model, translation.connection) == ("gemma4_26b_31b", "managed")
+    assert translation.previous_llm_model == "gemma4_26b_31b"
+    assert translation.connection_history == {
+        "gemma4_26b_31b": "managed",
+        "qwen38_flash": "official_byok",
+    }
+    assert translation.openrouter_model == "google/gemma-4-26b-a4b-it"
+    assert translation.openrouter_selection_alias == "gemma4_26b_31b_managed"
+    assert translation.openrouter_selected_source == "managed"
+    assert translation.openrouter_provider_routing == "gemma4_26b_31b_latency"
+    assert "gemini" not in serialization.to_dict(loaded.settings)["intent"]["translation"]
+    resolved = resolve_llm_config(runtime_resolution_input_from_vnext(loaded.settings))
+    assert resolved.primary.provider == "openrouter"
+    assert resolved.primary.credential.reference == "openrouter:managed"
+    persisted = path.read_bytes()
+
+    restarted = compat.load_vnext_settings(path)
+
+    assert restarted.ok
+    assert not restarted.migrated
+    assert restarted.settings == loaded.settings
+    assert path.read_bytes() == persisted
+
+
+def test_retired_gemini_history_preserves_current_selection_and_supported_history() -> None:
     from puripuly_heart.config.settings_vnext import migration, serialization
 
-    canonical = serialization.to_dict(AppSettingsVNext())
-    translation = canonical["intent"]["translation"]
-    translation["model"] = "gemini3_flash"
-    translation["connection"] = "official_byok"
-    translation["gemini"] = {"llm_model": "gemini-3-flash-preview"}
-    translation["openrouter_model"] = "google/gemini-3-flash-preview"
-    translation["openrouter_selection_alias"] = "gemini3_flash_byok"
+    raw = serialization.to_dict(AppSettingsVNext())
+    raw["intent"]["translation"].update(
+        model="qwen38_flash",
+        connection="official_byok",
+        previous_llm_model="gemini37_flash",
+        connection_history={
+            "gemini_flash": "openrouter",
+            "gemini37_flash": "official_byok",
+            "gemma4_26b_31b": "openrouter",
+            "qwen38_flash": "official_byok",
+        },
+        gemini={"llm_model": "gemini-3.7-flash"},
+        openrouter_model="google/gemini-3.7-flash",
+        openrouter_selection_alias="gemini37_flash_byok",
+        openrouter_provider_routing="google_gemini_latency",
+    )
 
-    migrated = migration.from_dict(canonical)
-    result = serialization.to_dict(migrated)["intent"]["translation"]
+    result = serialization.to_dict(migration.from_dict(raw))["intent"]["translation"]
 
-    assert result["model"] == "gemini_flash"
-    assert result["gemini"]["llm_model"] == "gemini-3.8-flash"
-    assert result["openrouter_model"] == "google/gemini-3.8-flash"
-    assert result["openrouter_selection_alias"] == "gemini_flash_byok"
-
-
-def test_vnext_dict_migrates_gemini_flash_version_bump_nested_fields() -> None:
-    from puripuly_heart.config.settings_vnext import migration, serialization
-
-    canonical = serialization.to_dict(AppSettingsVNext())
-    translation = canonical["intent"]["translation"]
-    translation["model"] = "gemini37_flash"
-    translation["connection"] = "official_byok"
-    translation["gemini"] = {"llm_model": "gemini-3.7-flash"}
-    translation["openrouter_model"] = "google/gemini-3.7-flash"
-    translation["openrouter_selection_alias"] = "gemini37_flash_byok"
-    translation["previous_llm_model"] = "gemini37_flash"
-    translation["connection_history"] = {"gemini37_flash": "official_byok"}
-
-    migrated = migration.from_dict(canonical)
-    result = serialization.to_dict(migrated)["intent"]["translation"]
-
-    assert result["model"] == "gemini_flash"
-    assert result["gemini"]["llm_model"] == "gemini-3.8-flash"
-    assert result["openrouter_model"] == "google/gemini-3.8-flash"
-    assert result["openrouter_selection_alias"] == "gemini_flash_byok"
-    assert result["previous_llm_model"] == "gemini_flash"
-    assert result["connection_history"] == {"gemini_flash": "official_byok"}
-
-
-def test_vnext_dict_migrates_legacy_deepseek_openrouter_model() -> None:
-    from puripuly_heart.config.settings_vnext import migration, serialization
-
-    canonical = serialization.to_dict(AppSettingsVNext())
-    translation = canonical["intent"]["translation"]
-    translation["model"] = "deepseek_v4_flash"
-    translation["connection"] = "openrouter"
-    translation["openrouter_model"] = "deepseek/deepseek-v4-flash"
-    translation["openrouter_selected_source"] = "byok"
-    translation["openrouter_selection_alias"] = "deepseek_v4_flash_byok"
-
-    migrated = migration.from_dict(canonical)
-    result = serialization.to_dict(migrated)["intent"]["translation"]
-
-    assert result["openrouter_model"] == "deepseek/deepseek-v4-flash-0731"
-    assert result["openrouter_selection_alias"] == "deepseek_v4_flash_byok"
-
-
-def test_vnext_dict_preserves_selectable_deepseek_40_openrouter_model() -> None:
-    from puripuly_heart.config.settings_vnext import migration, serialization
-
-    canonical = serialization.to_dict(AppSettingsVNext())
-    translation = canonical["intent"]["translation"]
-    translation["model"] = "deepseek_v4_flash"
-    translation["connection"] = "openrouter"
-    translation["openrouter_model"] = "deepseek/deepseek-v4-flash-0731"
-    translation["openrouter_selected_source"] = "byok"
-    translation["openrouter_selection_alias"] = "deepseek_v4_flash_byok"
-
-    migrated = migration.from_dict(canonical)
-    result = serialization.to_dict(migrated)["intent"]["translation"]
-
-    assert result["openrouter_model"] == "deepseek/deepseek-v4-flash-0731"
-    assert result["openrouter_selection_alias"] == "deepseek_v4_flash_byok"
+    assert (result["model"], result["connection"]) == ("qwen38_flash", "official_byok")
+    assert result["previous_llm_model"] == "gemma4_26b_31b"
+    assert result["connection_history"] == {
+        "gemma4_26b_31b": "openrouter",
+        "qwen38_flash": "official_byok",
+    }
+    assert result["openrouter_model"] == "google/gemma-4-26b-a4b-it"
+    assert result["openrouter_selection_alias"] == "gemma4_26b_31b_managed"
+    assert "gemini" not in result
 
 
 @pytest.mark.parametrize(
-    ("saved_model", "expected_model"),
+    "saved_model",
     [
-        ("deepseek/deepseek-v4-flash", "deepseek/deepseek-v4-flash-0731"),
-        ("deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash-1017"),
+        "deepseek/deepseek-v4-flash",
+        "deepseek/deepseek-v4-flash-0423",
+        "deepseek/deepseek-v4-flash-0731",
     ],
 )
-def test_serialization_from_dict_normalizes_legacy_deepseek_openrouter_model(
-    saved_model: str, expected_model: str
+def test_retired_deepseek_openrouter_model_migrates_and_reloads(
+    tmp_path: Path, saved_model: str
 ) -> None:
+    compat = _compat()
+    serialization = _serialization()
+    raw = serialization.to_dict(AppSettingsVNext())
+    raw["settings_version"] = 57
+    raw["intent"]["translation"].update(
+        model="deepseek_v4_flash",
+        connection="openrouter",
+        connection_history={"deepseek_v4_flash": "openrouter"},
+        openrouter_model=saved_model,
+        openrouter_selected_source="byok",
+        openrouter_selection_alias="deepseek_v4_flash_byok",
+        openrouter_provider_routing="deepseek_v4_flash_latency",
+    )
+    path = tmp_path / "settings.json"
+    _write_json_bytes(path, raw)
+
+    first = compat.load_vnext_settings(path)
+
+    assert first.ok and first.migrated
+    assert first.settings is not None
+    translated = first.settings.intent.translation
+    assert translated.model == "deepseek_v4_flash_41"
+    assert translated.connection == "openrouter"
+    assert translated.connection_history == {"deepseek_v4_flash_41": "openrouter"}
+    assert translated.openrouter_model == "deepseek/deepseek-v4.1-flash-1017"
+    assert translated.openrouter_selection_alias == "deepseek_v4_flash_41_byok"
+    assert translated.openrouter_selected_source == "byok"
+    assert translated.openrouter_provider_routing == "deepseek_v4_flash_41_strict"
+
+    second = compat.load_vnext_settings(path)
+    assert second.ok and not second.migrated
+    assert second.settings == first.settings
+
+
+def test_serialization_from_dict_normalizes_unpinned_deepseek_41() -> None:
     from puripuly_heart.config.settings_vnext import serialization
 
     canonical = serialization.to_dict(AppSettingsVNext())
-    canonical["intent"]["translation"]["openrouter_model"] = saved_model
+    canonical["intent"]["translation"]["openrouter_model"] = "deepseek/deepseek-v4.1-flash"
 
     loaded = serialization.from_dict(canonical)
 
-    assert loaded.intent.translation.openrouter_model == expected_model
-
-
-def test_serialization_from_dict_preserves_deepseek_40_openrouter_model() -> None:
-    from puripuly_heart.config.settings_vnext import serialization
-
-    canonical = serialization.to_dict(AppSettingsVNext())
-    canonical["intent"]["translation"]["openrouter_model"] = "deepseek/deepseek-v4-flash-0731"
-
-    loaded = serialization.from_dict(canonical)
-
-    assert loaded.intent.translation.openrouter_model == "deepseek/deepseek-v4-flash-0731"
+    assert loaded.intent.translation.openrouter_model == "deepseek/deepseek-v4.1-flash-1017"
 
 
 def test_compat_load_upgrades_direct_deepseek_metadata(tmp_path: Path) -> None:
@@ -390,7 +459,7 @@ def test_saved_deepseek_41_snapshot_upgrade_persists_across_restart(
         previous_llm_model="deepseek_v4_flash_41",
         connection_history={
             "deepseek_v4_flash_41": connection,
-            "gemini_flash": "official_byok",
+            "qwen38_flash": "official_byok",
         },
         openrouter_model="deepseek/deepseek-v4.1-flash",
         openrouter_selected_source=source,
@@ -521,31 +590,29 @@ def test_v40_saved_deepseek_service_connections_upgrade_to_41_once(
     assert twice == once
 
 
-def test_v40_deepseek_openrouter_stays_40_and_restores_0731_slug() -> None:
+def test_retired_deepseek_history_migrates_while_custom_http_is_active() -> None:
     migration = _migration()
     serialization = _serialization()
     raw = serialization.to_dict(AppSettingsVNext())
-    raw["settings_version"] = 40
-    translation = raw["intent"]["translation"]
-    translation.update(
-        {
-            "model": "deepseek_v4_flash",
-            "connection": "openrouter",
-            "connection_history": {"deepseek_v4_flash": "openrouter"},
-            "openrouter_model": "deepseek/deepseek-v4.1-flash",
-            "openrouter_selected_source": "byok",
-            "openrouter_selection_alias": "deepseek_v4_flash_byok",
-            "openrouter_provider_routing": "default",
-        }
+    raw["settings_version"] = 57
+    raw["intent"]["translation"].update(
+        model="custom_http",
+        connection="custom_http",
+        previous_llm_model="deepseek_v4_flash",
+        connection_history={"deepseek_v4_flash": "openrouter"},
+        openrouter_model="deepseek/deepseek-v4-flash-0731",
+        openrouter_selected_source="byok",
+        openrouter_selection_alias="deepseek_v4_flash_byok",
+        openrouter_provider_routing="deepseek_v4_flash_latency",
     )
 
     translated = migration.from_dict(raw).intent.translation
-    assert translated.model == "deepseek_v4_flash"
-    assert translated.connection == "openrouter"
-    assert translated.connection_history == {"deepseek_v4_flash": "openrouter"}
-    assert translated.openrouter_model == "deepseek/deepseek-v4-flash-0731"
-    assert translated.openrouter_selection_alias == "deepseek_v4_flash_byok"
-    assert translated.openrouter_provider_routing == "deepseek_v4_flash_latency"
+    assert (translated.model, translated.connection) == ("custom_http", "custom_http")
+    assert translated.previous_llm_model == "deepseek_v4_flash_41"
+    assert translated.connection_history == {"deepseek_v4_flash_41": "openrouter"}
+    assert translated.openrouter_model == "deepseek/deepseek-v4.1-flash-1017"
+    assert translated.openrouter_selection_alias == "deepseek_v4_flash_41_byok"
+    assert translated.openrouter_provider_routing == "default"
 
 
 def test_v40_deepseek_official_upgrades_41_metadata() -> None:
@@ -607,19 +674,19 @@ def test_deepseek_v4_managed_history_moves_without_replacing_saved_41_connection
     raw = serialization.to_dict(AppSettingsVNext())
     raw["intent"]["translation"].update(
         {
-            "model": "gemini_flash",
+            "model": "qwen38_flash",
             "connection": "official_byok",
             "previous_llm_model": "deepseek_v4_flash",
             "connection_history": {
                 "deepseek_v4_flash": "managed_china",
                 "deepseek_v4_flash_41": "official_byok",
-                "gemini_flash": "official_byok",
+                "qwen38_flash": "official_byok",
             },
         }
     )
 
     translated = migration.from_dict(raw).intent.translation
-    assert translated.model == "gemini_flash"
+    assert translated.model == "qwen38_flash"
     assert translated.connection == "official_byok"
     assert translated.previous_llm_model == "deepseek_v4_flash_41"
     assert translated.connection_history["deepseek_v4_flash_41"] == "official_byok"
@@ -818,8 +885,11 @@ def test_vnext_dict_migrates_legacy_gemini_byok_alias_only() -> None:
     migrated = migration.from_dict(canonical)
     result = serialization.to_dict(migrated)["intent"]["translation"]
 
-    assert result["model"] == "gemini_flash"
-    assert result["openrouter_selection_alias"] == "gemini_flash_byok"
+    assert result["model"] == "gemma4_26b_31b"
+    assert result["connection"] == "managed"
+    assert result["openrouter_selected_source"] == "managed"
+    assert result["openrouter_selection_alias"] == "gemma4_26b_31b_managed"
+    assert result["openrouter_model"] == "google/gemma-4-26b-a4b-it"
 
 
 def test_vnext_dict_migrates_legacy_timestamp_prompt_to_new_default() -> None:
@@ -2283,6 +2353,47 @@ def test_load_backs_up_custom_prompt_override_and_resets_it(tmp_path: Path) -> N
     assert result.backup_path.read_bytes() == original_bytes
 
 
+def test_v59_custom_prompt_is_backed_up_and_reset_once(tmp_path: Path) -> None:
+    from puripuly_heart.config.prompts import get_default_prompt, resolve_system_prompt
+
+    compat = _compat()
+    serialization = _serialization()
+    fixed_now = datetime(2026, 6, 9, 1, 2, 3, tzinfo=timezone.utc)
+    path = tmp_path / "settings.json"
+    raw = serialization.to_dict(AppSettingsVNext())
+    raw["settings_version"] = 59
+    raw["intent"]["prompts"]["system_prompt_override"] = "  custom prompt\n한국어  "
+    original = _write_json_bytes(path, raw)
+
+    result = compat.load_vnext_settings(path, now=fixed_now)
+
+    assert result.status == compat.SettingsPersistenceStatus.SUCCESS
+    assert result.settings is not None
+    assert (
+        resolve_system_prompt(result.settings.intent.prompts.system_prompt_override)
+        == get_default_prompt()
+    )
+    assert (tmp_path / "system_prompt.pre-v59.20260609T010203Z.txt").read_text(
+        encoding="utf-8"
+    ) == "  custom prompt\n한국어  "
+    assert result.backup_path is not None
+    assert result.backup_path.read_bytes() == original
+    reloaded = compat.load_vnext_settings(path, now=fixed_now)
+    assert reloaded.status == compat.SettingsPersistenceStatus.SUCCESS
+    assert reloaded.migrated is False
+    assert reloaded.settings is not None
+    assert reloaded.settings.intent.prompts.system_prompt_override is None
+
+    updated = json.loads(path.read_text(encoding="utf-8"))
+    updated["intent"]["prompts"]["system_prompt_override"] = "new custom prompt"
+    _write_json_bytes(path, updated)
+    reloaded = compat.load_vnext_settings(path, now=fixed_now)
+    assert reloaded.status == compat.SettingsPersistenceStatus.SUCCESS
+    assert reloaded.settings is not None
+    assert reloaded.settings.intent.prompts.system_prompt_override == "new custom prompt"
+    assert len(list(tmp_path.glob("system_prompt*.txt"))) == 1
+
+
 def test_load_skips_system_prompt_backup_without_prompt_override(tmp_path: Path) -> None:
     compat = _compat()
     serialization = _serialization()
@@ -2303,18 +2414,33 @@ def test_load_skips_system_prompt_backup_without_prompt_override(tmp_path: Path)
 
 
 def test_load_keeps_custom_prompt_override_on_current_version(tmp_path: Path) -> None:
+    from puripuly_heart.config.prompts import resolve_system_prompt
+    from puripuly_heart.core.orchestrator.translation_request import (
+        render_translation_system_prompt,
+    )
+
     compat = _compat()
     serialization = _serialization()
     path = tmp_path / "settings.json"
     raw = serialization.to_dict(AppSettingsVNext())
-    raw["intent"]["prompts"] = {"system_prompt_override": "keep this custom override"}
+    override = "Translate ${sourceTextRef} to ${targetName}.\n${translationExamplesSection}"
+    raw["intent"]["prompts"] = {"system_prompt_override": override}
     _write_json_bytes(path, raw)
 
     result = compat.load_vnext_settings(path)
 
     assert result.status == compat.SettingsPersistenceStatus.SUCCESS
     assert result.settings is not None
-    assert result.settings.intent.prompts.system_prompt_override == "keep this custom override"
+    saved_override = result.settings.intent.prompts.system_prompt_override
+    assert saved_override == override
+    prompt = render_translation_system_prompt(
+        resolve_system_prompt(saved_override, model="gpt-6-luna"),
+        source_language="ko",
+        target_language="en",
+        input_channel="peer",
+    )
+    assert prompt.startswith("Translate the Korean text to English.\n")
+    assert "[peer] 아까 그분 목소리 진짜 좋았는데." in prompt
     assert not list(tmp_path.glob("system_prompt*.txt"))
 
 
@@ -2327,7 +2453,7 @@ def test_load_skips_system_prompt_backup_when_already_default(tmp_path: Path) ->
     path = tmp_path / "settings.json"
     raw = serialization.to_dict(AppSettingsVNext())
     raw["settings_version"] = VNEXT_SETTINGS_SCHEMA_VERSION - 1
-    raw["intent"]["prompts"]["system_prompt"] = load_prompt_for_provider("gemini")
+    raw["intent"]["prompts"]["system_prompt"] = load_prompt_for_provider("openrouter")
     _write_json_bytes(path, raw)
 
     result = compat.load_vnext_settings(path, now=fixed_now)
@@ -2388,10 +2514,10 @@ def test_system_prompt_backup_failure_aborts_without_overwriting_settings(
     fixed_now = datetime(2026, 6, 9, 1, 2, 3, tzinfo=timezone.utc)
     path = tmp_path / "settings.json"
     raw = serialization.to_dict(AppSettingsVNext())
-    raw["settings_version"] = 38
-    raw["intent"]["prompts"]["system_prompt"] = "keep this custom prompt"
+    raw["settings_version"] = 59
+    raw["intent"]["prompts"]["system_prompt_override"] = "keep this custom prompt"
     original_bytes = _write_json_bytes(path, raw)
-    colliding = tmp_path / "system_prompt.pre-v38.20260609T010203Z.txt"
+    colliding = tmp_path / "system_prompt.pre-v59.20260609T010203Z.txt"
     colliding.write_text("collision", encoding="utf-8")
 
     result = compat.load_vnext_settings(path, now=fixed_now, max_backup_attempts=1)

@@ -7,9 +7,9 @@ from uuid import uuid4
 import httpx
 import pytest
 
+from puripuly_heart.config.provider_values import DeepSeekLLMModel
 from puripuly_heart.core.error_messages import provider_failure_report
 from puripuly_heart.core.runtime_logging import (
-    RealtimeLogHandler,
     SessionRuntimeLoggingService,
     configure_main_logging,
 )
@@ -119,52 +119,37 @@ async def test_deepseek_provider_uses_injected_client() -> None:
         "context": "",
         "scene_participant_count": None,
     }
-
-
-@pytest.mark.asyncio
-async def test_deepseek_provider_close_cleans_up() -> None:
-    fake = FakeDeepSeekClient()
-    provider = DeepSeekLLMProvider(api_key="k", client=fake)
-    provider._internal_client = fake
-
     await provider.close()
-
-    assert fake.closed is True
-    assert provider._internal_client is None
-
-
-def test_deepseek_provider_passes_flash_model_to_internal_httpx_client() -> None:
-    from puripuly_heart.config.provider_values import DeepSeekLLMModel
-
-    deepseek_model = DeepSeekLLMModel.DEEPSEEK_V4_FLASH
-
-    provider = DeepSeekLLMProvider(api_key="k", model=deepseek_model.value)
-
-    client = provider._get_client()
-
-    assert isinstance(client, HttpxDeepSeekClient)
-    assert client.model == "deepseek-flash"
+    assert fake.closed is False
 
 
 @pytest.mark.asyncio
-async def test_httpx_deepseek_client_builds_non_thinking_request(monkeypatch) -> None:
+async def test_deepseek_provider_sends_non_thinking_request_and_closes_owned_client(
+    monkeypatch,
+) -> None:
     fake_client = FakeAsyncClient()
     monkeypatch.setattr("httpx.AsyncClient", lambda **_kwargs: fake_client)
 
-    client = HttpxDeepSeekClient(
+    provider = DeepSeekLLMProvider(
         api_key="test-key",
-        model="deepseek-flash",
+        model=DeepSeekLLMModel.FLASH.value,
         base_url="https://example.deepseek",
     )
-    result = await client.translate(
-        text="hello",
-        system_prompt="SYSTEM",
-        source_language="ko-KR",
-        target_language="en",
-        context='- "previous"',
-    )
+    utterance_id = uuid4()
+    try:
+        result = await provider.translate(
+            utterance_id=utterance_id,
+            text="hello",
+            system_prompt="SYSTEM",
+            source_language="ko-KR",
+            target_language="en",
+            context='- "previous"',
+        )
+    finally:
+        await provider.close()
 
-    assert result == "OK"
+    assert fake_client.closed is True
+    assert (result.utterance_id, result.text) == (utterance_id, "OK")
     assert fake_client.last_request["url"] == "https://example.deepseek/chat/completions"
     headers = fake_client.last_request["headers"]
     assert headers["Authorization"] == "Bearer test-key"
@@ -226,18 +211,8 @@ async def test_httpx_deepseek_failure_excludes_arbitrary_body_from_session_sinks
     runtime_logging = SessionRuntimeLoggingService(
         root_logger=root_logger,
         sinks=sinks,
-        ui_handler_factory=RealtimeLogHandler,
     )
 
-    class RealtimeSink:
-        def __init__(self) -> None:
-            self.lines: list[str] = []
-
-        def append_log(self, line: str) -> None:
-            self.lines.append(line)
-
-    realtime = RealtimeSink()
-    runtime_logging.attach_realtime_sink(realtime)
     transport = httpx.MockTransport(
         lambda request: httpx.Response(
             502,
@@ -269,11 +244,9 @@ async def test_httpx_deepseek_failure_excludes_arbitrary_body_from_session_sinks
         sinks.close()
 
         console = capsys.readouterr().err
-        ui = "\n".join(realtime.lines)
         persisted = sinks.log_file.read_text(encoding="utf-8")
         for target, rendered in (
             ("console", console),
-            ("ui", ui),
             ("file", persisted),
         ):
             assert sentinel not in rendered, target

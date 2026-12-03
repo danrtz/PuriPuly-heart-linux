@@ -38,7 +38,7 @@ use crate::retry_episode::{
     FreshSchedule as NativeFreshSchedule, RetryEpisodes, RetryIntent,
     RETRY_AUDIT_CAPACITY as NATIVE_FRESH_AUDIT_CAPACITY,
 };
-use crate::runtime_diagnostics::{project_owner_status, OwnerStatusInput};
+use crate::runtime_diagnostics::{project_owner_status, NativeFailure, OwnerStatusInput};
 use crate::spatial_policy::{SpatialDiagnostic, SpatialReanchorPolicy};
 use crate::state::{
     NativeQuietTailEpisode, NativeQuietTailPhase, OverlayPresentationBlockVariant,
@@ -65,24 +65,24 @@ pub enum StartupError {
     SteamVrNotRunning,
     #[error("VR headset not found")]
     HmdNotFound,
-    #[cfg_attr(target_os = "linux", error("OpenXR initialization failed: {0}"))]
-    #[cfg_attr(not(target_os = "linux"), error("openvr init failed: {0}"))]
-    OpenVrInit(String),
+    #[error("openvr init failed: {0}")]
+    OpenVrInit(NativeFailure),
     #[error("renderer init failed: {0}")]
-    RendererInit(String),
+    RendererInit(NativeFailure),
     #[error("GPU readiness timed out")]
     ReadinessTimedOut,
     #[error("GPU readiness was cancelled")]
     ReadinessCancelled,
     #[error("GPU readiness query failed")]
     ReadinessFailed,
+    #[error("GPU readiness native failure: {0}")]
+    ReadinessNative(NativeFailure),
     #[error("runtime bridge failed: {0}")]
     RuntimeBridge(String),
     #[error("runtime render failed: {0}")]
-    RuntimeRender(String),
-    #[cfg_attr(target_os = "linux", error("OpenXR runtime failed: {0}"))]
-    #[cfg_attr(not(target_os = "linux"), error("runtime OpenVR failed: {0}"))]
-    RuntimeOpenVr(String),
+    RuntimeRender(NativeFailure),
+    #[error("runtime OpenVR failed: {0}")]
+    RuntimeOpenVr(NativeFailure),
     #[error("runtime disconnected before ready")]
     RuntimeDisconnected,
     #[error("runtime stopped before ready")]
@@ -106,6 +106,7 @@ impl StartupError {
             | Self::ReadinessTimedOut
             | Self::ReadinessCancelled
             | Self::ReadinessFailed
+            | Self::ReadinessNative(_)
             | Self::ReadinessStalled
             | Self::RuntimeRender(_)
             | Self::RuntimeOpenVr(_) => 21,
@@ -118,6 +119,19 @@ impl StartupError {
     }
 
     pub fn failure_reason(&self) -> &'static str {
+        self.reason()
+    }
+
+    pub fn native_failure(&self) -> Option<NativeFailure> {
+        match self {
+            Self::OpenVrInit(failure) | Self::RendererInit(failure)
+            | Self::RuntimeRender(failure) | Self::RuntimeOpenVr(failure)
+            | Self::ReadinessNative(failure) => Some(*failure),
+            _ => None,
+        }
+    }
+
+    fn reason(&self) -> &'static str {
         match self {
             Self::Manifest(_) => "manifest_invalid",
             Self::ContractMismatch(_) => "contract_mismatch",
@@ -130,6 +144,7 @@ impl StartupError {
             Self::ReadinessTimedOut => "gpu_readiness_late",
             Self::ReadinessCancelled => "gpu_readiness_cancelled",
             Self::ReadinessFailed => "gpu_query_failed",
+            Self::ReadinessNative(_) => "gpu_query_failed",
             Self::ReadinessStalled => "gpu_stalled",
             Self::RuntimeBridge(_) => "bridge_failed",
             Self::RuntimeRender(_) => "render_failed",
@@ -150,21 +165,34 @@ pub enum RuntimeFailure {
     #[error("runtime bridge error: {0}")]
     Bridge(String),
     #[error("renderer draw failed: {0}")]
-    Render(String),
+    Render(NativeFailure),
     #[error("openvr submit failed: {0}")]
-    OpenVr(String),
+    OpenVr(NativeFailure),
     #[error("GPU readiness timed out")]
     ReadinessTimedOut,
     #[error("GPU readiness cancelled")]
     ReadinessCancelled,
     #[error("GPU readiness failed")]
     ReadinessFailed,
+    #[error("GPU readiness native failure: {0}")]
+    ReadinessNative(NativeFailure),
     #[error("GPU readiness made no progress")]
     ReadinessStalled,
 }
 
 impl RuntimeFailure {
     pub fn failure_reason(&self) -> &'static str {
+        self.reason()
+    }
+
+    pub fn native_failure(&self) -> Option<NativeFailure> {
+        match self {
+            Self::Render(failure) | Self::OpenVr(failure) | Self::ReadinessNative(failure) => Some(*failure),
+            _ => None,
+        }
+    }
+
+    fn reason(&self) -> &'static str {
         match self {
             Self::RuntimeDisconnected => "runtime_disconnected",
             Self::Stopped => "stopped",
@@ -172,6 +200,7 @@ impl RuntimeFailure {
             Self::ReadinessCancelled => "gpu_readiness_cancelled",
             Self::ReadinessFailed => "gpu_query_failed",
             Self::ReadinessStalled => "gpu_stalled",
+            Self::ReadinessNative(_) => "gpu_query_failed",
             Self::Bridge(_) => "bridge_failed",
             Self::Render(_) => "render_failed",
             Self::OpenVr(_) => "openvr_failed",
@@ -720,6 +749,7 @@ impl PresentationRuntime {
                 ReadinessOutcome::TimedOut => return Err(RuntimeFailure::ReadinessTimedOut),
                 ReadinessOutcome::Cancelled => return Err(RuntimeFailure::ReadinessCancelled),
                 ReadinessOutcome::Failed => return Err(RuntimeFailure::ReadinessFailed),
+                ReadinessOutcome::NativeFailed(failure) => return Err(RuntimeFailure::ReadinessNative(failure)),
             }
         }
         if self.stopped {
@@ -738,7 +768,7 @@ impl PresentationRuntime {
         renderer.set_presentation(presentation.clone());
         openvr
             .apply_calibration(self.state.calibration())
-            .map_err(|error| RuntimeFailure::OpenVr(format!("stage=calibration {error}")))?;
+            .map_err(|error| RuntimeFailure::OpenVr(error.native_failure().at("calibration")))?;
 
         let presentation_backend = renderer.presentation_backend();
         let openvr_adapter_identity = renderer.openvr_adapter_identity();
@@ -862,9 +892,7 @@ impl PresentationRuntime {
                 Ok(frame) => (Arc::new(frame), true),
                 Err(error) => {
                     self.retain_failed_presentation_causes(presentation_correlation);
-                    return Err(RuntimeFailure::Render(format!(
-                        "stage=render_frame {error}"
-                    )));
+                    return Err(RuntimeFailure::Render(error.native_failure().at("render_frame")));
                 }
             }
         };
@@ -942,6 +970,7 @@ impl PresentationRuntime {
                 ReadinessOutcome::TimedOut => RuntimeFailure::ReadinessTimedOut,
                 ReadinessOutcome::Cancelled => RuntimeFailure::ReadinessCancelled,
                 ReadinessOutcome::Failed => RuntimeFailure::ReadinessFailed,
+                ReadinessOutcome::NativeFailed(failure) => RuntimeFailure::ReadinessNative(failure),
                 ReadinessOutcome::Ready => unreachable!(),
             };
             return Err(failure);
@@ -967,7 +996,7 @@ impl PresentationRuntime {
                     }
                     Err(error) => {
                         self.retain_failed_presentation_causes(presentation_correlation);
-                        return Err(RuntimeFailure::OpenVr(format!("stage=reanchor {error}")));
+                        return Err(RuntimeFailure::OpenVr(error.native_failure().at("reanchor")));
                     }
                 }
             }
@@ -994,10 +1023,10 @@ impl PresentationRuntime {
         if let Err(error) = submission_result {
             self.emit_pending_spatial_diagnostics(logger).await;
             self.retain_failed_presentation_causes(presentation_correlation);
-            return Err(RuntimeFailure::OpenVr(format!(
-                "stage=submit_frame {error}"
-            )));
+            return Err(RuntimeFailure::OpenVr(error.native_failure().at("submit_frame")));
         }
+        #[cfg(windows)]
+        renderer.flush_submitted_frame();
         if should_show_after_submit {
             self.presentation_diagnostics.configure_event_metadata(
                 "frame_submit_text_visible",
@@ -1026,9 +1055,7 @@ impl PresentationRuntime {
                 }
             }
             if let Err(error) = visibility_result {
-                return Err(RuntimeFailure::OpenVr(format!(
-                    "stage=show_overlay {error}"
-                )));
+                return Err(RuntimeFailure::OpenVr(error.native_failure().at("show_overlay")));
             }
         }
         if !has_drawable_text && self.first_texture_submitted {
@@ -1245,9 +1272,7 @@ impl PresentationRuntime {
             }
         }
         if let Err(error) = visibility_result {
-            return Err(RuntimeFailure::OpenVr(format!(
-                "stage=hide_overlay {error}"
-            )));
+            return Err(RuntimeFailure::OpenVr(error.native_failure().at("hide_overlay")));
         }
         Ok(())
     }
@@ -1354,7 +1379,6 @@ pub struct NativePresentationOwner<S: OverlayFrameSubmitter> {
     retry_receiver: mpsc::Receiver<()>,
     retry_policy: NativeFreshRetryPolicy,
     retry_episodes: RetryEpisodes,
-    retry_profile: &'static str,
     successful_attempt_audit: VecDeque<PresentationCorrelation>,
     readiness_timeouts_since_success: u32,
     readiness_no_progress_timeout: Duration,
@@ -1372,20 +1396,30 @@ impl<S: OverlayFrameSubmitter> NativePresentationOwner<S> {
         renderer: CaptionRenderer,
         openvr: S,
     ) -> Self {
+        Self::new_with_profile(snapshot, renderer, openvr, QuietTailProfile::default())
+    }
+
+    pub fn new_with_profile(
+        snapshot: OverlayPresentationSnapshot,
+        renderer: CaptionRenderer,
+        openvr: S,
+        profile: QuietTailProfile,
+    ) -> Self {
         let (retry_sender, retry_receiver) = mpsc::channel(1);
+        let mut runtime = PresentationRuntime::new(snapshot);
+        runtime.configure_retry_profile(profile.id());
         Self {
-            runtime: PresentationRuntime::new(snapshot),
+            runtime,
             renderer: Some(renderer),
             openvr: Some(openvr),
             retry_sender: Some(retry_sender),
             retry_receiver,
             retry_policy: NativeFreshRetryPolicy::new(
                 NATIVE_FRESH_RETRY_CADENCE,
-                NATIVE_FRESH_RETRY_DEADLINE,
-                NATIVE_FRESH_RETRY_MAX_COMPLETED,
+                profile.scheduling_wall(),
+                profile.max_final_opportunities(),
             ),
             retry_episodes: RetryEpisodes::new(),
-            retry_profile: "p05",
             successful_attempt_audit: VecDeque::with_capacity(NATIVE_FRESH_AUDIT_CAPACITY),
             readiness_timeouts_since_success: 0,
             readiness_no_progress_timeout: NATIVE_READINESS_NO_PROGRESS_TIMEOUT,
@@ -1398,25 +1432,11 @@ impl<S: OverlayFrameSubmitter> NativePresentationOwner<S> {
         }
     }
 
-    pub fn new_with_profile(
+    fn new_with_profile_and_experiment(
         snapshot: OverlayPresentationSnapshot,
         renderer: CaptionRenderer,
         openvr: S,
-        profile: crate::manifest::QuietTailProfile,
-    ) -> Self {
-        let mut owner = Self::new(snapshot, renderer, openvr);
-        owner.retry_policy.max_completed = profile.max_final_opportunities();
-        owner.retry_policy.deadline = profile.scheduling_wall();
-        owner.retry_profile = profile.id();
-        owner.runtime.configure_retry_profile(profile.id());
-        owner
-    }
-
-    pub fn new_with_profile_and_experiment(
-        snapshot: OverlayPresentationSnapshot,
-        renderer: CaptionRenderer,
-        openvr: S,
-        profile: crate::manifest::QuietTailProfile,
+        profile: QuietTailProfile,
         experiment: HandoffExperiment,
     ) -> Self {
         let mut owner = Self::new_with_profile(snapshot, renderer, openvr, profile);
@@ -1701,6 +1721,9 @@ impl<S: OverlayFrameSubmitter> NativePresentationOwner<S> {
         &mut self,
         _logger: &OverlayLogger,
     ) -> Result<(), RuntimeFailure> {
+        if self.retry_policy.max_completed == 0 {
+            return Ok(());
+        }
         for channel in [FreshRetryChannel::SelfChannel, FreshRetryChannel::Peer] {
             let current_cause = self
                 .retry_episodes
@@ -1870,6 +1893,8 @@ impl<S: OverlayFrameSubmitter> NativePresentationOwner<S> {
                 "failure_reason": primary_failure_reason.or(cleanup_failure_reason),
                 "primary_failure_reason": primary_failure_reason,
                 "cleanup_failure_reason": cleanup_failure_reason,
+                "native_failure": result.as_ref().err().and_then(RuntimeFailure::native_failure),
+                "cleanup_native_failure": cleanup_result.as_ref().err().and_then(RuntimeFailure::native_failure),
                 "diagnostic_dropped": logger.dropped_records(),
                 "reliable_delivery_failures": logger.reliable_delivery_failures(),
                 "evidence_state": if terminal_status.is_ok() { "retained" } else { "incomplete" },
@@ -2307,7 +2332,7 @@ impl<S: OverlayFrameSubmitter> NativePresentationOwner<S> {
                     .as_mut()
                     .expect("active OpenVR session")
                     .acknowledge_quit_exiting()
-                    .map_err(|error| RuntimeFailure::OpenVr(error.to_string()))
+                    .map_err(|error| RuntimeFailure::OpenVr(error.native_failure().at("acknowledge_quit")))
             } else {
                 Ok(())
             };
@@ -2315,8 +2340,8 @@ impl<S: OverlayFrameSubmitter> NativePresentationOwner<S> {
         } else {
             Ok(())
         };
-        if let Some(event) = fatal_event {
-            return Err(RuntimeFailure::OpenVr(format!("event={}", event.as_str())));
+        if fatal_event.is_some() {
+            return Err(RuntimeFailure::OpenVr(NativeFailure::new("event_process_quit", Some(crate::openvr::OPENVR_EVENT_PROCESS_QUIT as i32))));
         }
         if stop_reason.is_some() {
             return stop_result;
@@ -2351,9 +2376,7 @@ impl<S: OverlayFrameSubmitter> NativePresentationOwner<S> {
                 desired_visible,
                 visibility_result.is_ok(),
             );
-            visibility_result.map_err(|error| {
-                RuntimeFailure::OpenVr(format!("stage=reconcile_visibility {error}"))
-            })?;
+            visibility_result.map_err(|error| RuntimeFailure::OpenVr(error.native_failure().at("reconcile_visibility")))?;
             self.runtime.visibility_request_pending = Some(desired_visible);
         }
         Ok(())
@@ -2594,15 +2617,12 @@ impl<S: OverlayFrameSubmitter> NativePresentationOwner<S> {
             let release_result = openvr.release_resources();
             match (hide_result, release_result) {
                 (Ok(()), Ok(())) => Ok(()),
-                (Err(hide), Ok(())) => Err(RuntimeFailure::OpenVr(format!(
-                    "cleanup hide failed: {hide}"
-                ))),
-                (Ok(()), Err(release)) => Err(RuntimeFailure::OpenVr(format!(
-                    "cleanup release failed: {release}"
-                ))),
-                (Err(hide), Err(release)) => Err(RuntimeFailure::OpenVr(format!(
-                    "cleanup hide failed: {hide}; cleanup release failed: {release}"
-                ))),
+                (Err(hide), Ok(())) => Err(RuntimeFailure::OpenVr(hide.native_failure().at("cleanup_hide"))),
+                (Ok(()), Err(release)) => Err(RuntimeFailure::OpenVr(release.native_failure().at("cleanup_release"))),
+                (Err(hide), Err(release)) => Err(RuntimeFailure::OpenVr(
+                    hide.native_failure().at("cleanup_hide")
+                        .with_secondary(release.native_failure().at("cleanup_release"))
+                )),
             }
         } else {
             Ok(())
@@ -2668,7 +2688,8 @@ fn startup_error_from_preflight(error: OpenVrStartupPreflightError) -> StartupEr
 }
 
 pub async fn run_with_manifest(manifest: OverlayManifest) -> i32 {
-    run_with_manifest_and_profile(manifest, QuietTailProfile::P05, HandoffExperiment::Off).await
+    let profile = manifest.caption_quiet_tail_profile();
+    run_with_manifest_and_profile(manifest, profile, HandoffExperiment::Off).await
 }
 
 async fn run_with_manifest_and_profile(
@@ -2747,6 +2768,7 @@ async fn run_with_manifest_and_profile(
                     .emit_stdout_event(&json!({
                         "type": "runtime_error",
                         "failure_reason": error.failure_reason(),
+                        "native_failure": error.native_failure(),
                     }))
                     .await;
                 1
@@ -2793,6 +2815,9 @@ pub async fn run_cli(args: &[String]) -> i32 {
             }
         };
     }
+    if args.get(1).is_some_and(|argument| argument == "--role") {
+        return crate::photo::run_cli(args).await;
+    }
     if args.len() == 2 && args[1] == "--version" {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return 0;
@@ -2830,9 +2855,12 @@ pub async fn run_cli(args: &[String]) -> i32 {
             return error.exit_code();
         }
     };
+    if manifest.vr_compatibility_mode {
+        return run_with_manifest(manifest).await;
+    }
 
-    let quiet_tail_profile = match resolve_quiet_tail_profile_from_env() {
-        Ok(profile) => profile,
+    let handoff_experiment = match resolve_handoff_experiment_from_env() {
+        Ok(experiment) => experiment,
         Err(error) => {
             eprintln!(
                 "[overlay][ERROR] startup_failure reason={}",
@@ -2842,8 +2870,8 @@ pub async fn run_cli(args: &[String]) -> i32 {
             return error.exit_code();
         }
     };
-    let handoff_experiment = match resolve_handoff_experiment_from_env() {
-        Ok(experiment) => experiment,
+    let quiet_tail_profile = match resolve_quiet_tail_profile_from_env(handoff_experiment) {
+        Ok(profile) => profile,
         Err(error) => {
             eprintln!(
                 "[overlay][ERROR] startup_failure reason={}",
@@ -2863,6 +2891,7 @@ fn startup_error_from_runtime_failure(error: RuntimeFailure) -> StartupError {
         RuntimeFailure::ReadinessTimedOut => StartupError::ReadinessTimedOut,
         RuntimeFailure::ReadinessCancelled => StartupError::ReadinessCancelled,
         RuntimeFailure::ReadinessFailed => StartupError::ReadinessFailed,
+        RuntimeFailure::ReadinessNative(failure) => StartupError::ReadinessNative(failure),
         RuntimeFailure::ReadinessStalled => StartupError::ReadinessStalled,
         RuntimeFailure::Bridge(message) => StartupError::RuntimeBridge(message),
         RuntimeFailure::RuntimeDisconnected => StartupError::RuntimeDisconnected,
@@ -2871,11 +2900,11 @@ fn startup_error_from_runtime_failure(error: RuntimeFailure) -> StartupError {
 }
 
 fn startup_error_from_openvr(error: crate::openvr::OpenVrError) -> StartupError {
-    StartupError::OpenVrInit(error.to_string())
+    StartupError::OpenVrInit(error.native_failure())
 }
 
 fn startup_error_from_renderer(error: crate::renderer::CaptionRenderError) -> StartupError {
-    StartupError::RendererInit(error.to_string())
+    StartupError::RendererInit(error.native_failure())
 }
 
 async fn initialize_and_connect_runtime<R>(
@@ -2965,6 +2994,7 @@ fn caption_block_for_strip(strip: &OverlaySlot) -> CaptionBlock {
 
 #[cfg(test)]
 mod tests {
+    use crate::NativeFailure;
     use super::{
         initialize_and_connect_runtime, startup_error_from_runtime_failure, FrameCycleOutcome,
         FreshRetryChannel, NativeFreshSchedule, NativePresentationOwner, OverlayRuntime,
@@ -2973,7 +3003,9 @@ mod tests {
     };
     use crate::bridge::{BridgeClient, BridgeIncoming};
     use crate::logging::OverlayLogger;
-    use crate::manifest::{HandoffExperiment, OverlayManifest, EXPECTED_CONTRACT_VERSION};
+    use crate::manifest::{
+        HandoffExperiment, OverlayManifest, QuietTailProfile, EXPECTED_CONTRACT_VERSION,
+    };
 
     #[test]
     fn runtime_and_startup_failure_reasons_preserve_first_distinct_cause() {
@@ -2982,11 +3014,11 @@ mod tests {
             "bridge_failed"
         );
         assert_eq!(
-            RuntimeFailure::Render("draw".into()).failure_reason(),
+            RuntimeFailure::Render(NativeFailure::new("draw", Some(-1))).failure_reason(),
             "render_failed"
         );
         assert_eq!(
-            RuntimeFailure::OpenVr("device".into()).failure_reason(),
+            RuntimeFailure::OpenVr(NativeFailure::new("submit_frame", Some(10))).failure_reason(),
             "openvr_failed"
         );
         assert_eq!(
@@ -3259,10 +3291,11 @@ mod tests {
         }
 
         let logger = OverlayLogger::open(std::env::temp_dir()).await.unwrap();
-        let mut owner = NativePresentationOwner::new(
+        let mut owner = NativePresentationOwner::new_with_profile(
             snapshot(1, 1, "stream", 7),
             CaptionRenderer::new_for_test().unwrap(),
             FakeOpenVr::default(),
+            QuietTailProfile::P05,
         );
         owner.reconcile_fresh_schedules(&logger).await.unwrap();
         let first_schedule = owner
@@ -3390,10 +3423,11 @@ mod tests {
             serde_json::from_slice(&output.stdout).unwrap();
         let logger = OverlayLogger::open(std::env::temp_dir()).await.unwrap();
         let channel = FreshRetryChannel::SelfChannel;
-        let mut owner = NativePresentationOwner::new(
+        let mut owner = NativePresentationOwner::new_with_profile(
             snapshots[0].clone(),
             CaptionRenderer::new_for_test().unwrap(),
             FakeOpenVr::default(),
+            QuietTailProfile::P05,
         );
         owner.reconcile_fresh_schedules(&logger).await.unwrap();
         let first = owner.retry_episodes.schedule(channel).unwrap().clone();
@@ -3875,6 +3909,7 @@ mod tests {
             log_dir: std::env::temp_dir().display().to_string(),
             log_level: "INFO".to_string(),
             locale: "en".to_string(),
+            vr_compatibility_mode: false,
         }
     }
 
@@ -4004,8 +4039,8 @@ mod tests {
     async fn startup_initialization_failures_preserve_cause_without_authentication() {
         for error in [
             StartupError::SteamVrNotRunning,
-            StartupError::OpenVrInit("controlled OpenVR failure".into()),
-            StartupError::RendererInit("controlled renderer failure".into()),
+            StartupError::OpenVrInit(NativeFailure::new("openvr_init", Some(301))),
+            StartupError::RendererInit(NativeFailure::new("renderer_init", Some(-1))),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let manifest = controlled_manifest(listener.local_addr().unwrap());
@@ -4204,7 +4239,10 @@ mod tests {
             .finish_run(
                 &mut bridge,
                 &logger,
-                Err(RuntimeFailure::Render("private-token-body-path".into())),
+                Err(RuntimeFailure::Render(
+                    crate::renderer::CaptionRenderError::Draw("private-token-body-path".into())
+                        .native_failure().at("render_frame")
+                )),
             )
             .await;
         assert!(matches!(result, Err(RuntimeFailure::Render(_))));
@@ -4219,6 +4257,8 @@ mod tests {
         assert_eq!(terminal["failure_reason"], "render_failed");
         assert_eq!(terminal["primary_failure_reason"], "render_failed");
         assert_eq!(terminal["cleanup_failure_reason"], "openvr_failed");
+        assert_eq!(terminal["native_failure"]["native_stage"], "render_frame");
+        assert_eq!(terminal["cleanup_native_failure"]["native_stage"], "cleanup_hide");
         assert_eq!(terminal["diagnostic_dropped"], 0);
         assert_eq!(terminal["reliable_delivery_failures"], 0);
         assert!(!emitted.contains("private-token-body-path"));
@@ -4647,6 +4687,7 @@ mod tests {
                                 log_dir: std::env::temp_dir().display().to_string(),
                                 log_level: "INFO".into(),
                                 locale: "en".into(),
+                                vr_compatibility_mode: false,
                             };
                             let (mut bridge, snapshot) =
                                 BridgeClient::connect(&manifest).await.unwrap();
@@ -4735,7 +4776,7 @@ mod tests {
                                         .any(|value| value["primary_failure_reason"]
                                             == "openvr_failed"));
                                     assert!(
-                                        matches!(&outcome, Err(RuntimeFailure::OpenVr(reason)) if reason == "event=process_quit")
+                                        matches!(&outcome, Err(RuntimeFailure::OpenVr(reason)) if reason.native_stage == "event_process_quit" && reason.native_code == Some(701))
                                     );
                                 }
                             } else {
@@ -4770,6 +4811,7 @@ async fn emit_startup_failure(logger: &OverlayLogger, error: &StartupError) {
         .emit_stderr_event(&json!({
             "type": "startup_error",
             "failure_reason": error.failure_reason(),
+            "native_failure": error.native_failure(),
         }))
         .await;
 }
@@ -4781,6 +4823,7 @@ async fn emit_startup_failure_to_stderr(error: &StartupError) {
         json!({
             "type": "startup_error",
             "failure_reason": error.failure_reason(),
+            "native_failure": error.native_failure(),
         })
     );
     let _ = stderr.write_all(line.as_bytes()).await;

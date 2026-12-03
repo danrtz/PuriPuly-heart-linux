@@ -19,13 +19,17 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from puripuly_heart.app.adapters.agent_relay_auth import AgentRelayTokenOwner
 from puripuly_heart.app.adapters.agent_relay_transport import AgentRelayTransport
-from puripuly_heart.app.ports.agent_chat import AgentServiceError, AgentTransportError
+from puripuly_heart.app.ports.agent_chat import (
+    AGENT_CHAT_PROTOCOL,
+    AgentServiceError,
+    AgentTransportError,
+)
 from puripuly_heart.app.services.agent_chat.context import (
     TOPICS,
     AgentActivity,
     collect_agent_context,
 )
-from puripuly_heart.app.services.agent_chat.modules import setting_values
+from puripuly_heart.app.services.agent_chat.modules import model_context, setting_values
 from puripuly_heart.app.services.agent_chat.owner import AgentChatOwner
 from puripuly_heart.app.services.application_control_events import ControlEvents
 from puripuly_heart.app.wiring.wiring_agent_chat import compose_agent_transport
@@ -121,6 +125,11 @@ class Records:
                     "remote_delivery": "unacknowledged",
                 },
             },
+            "photo.status": {
+                "enabled": True,
+                "route": "managed",
+                "availability": "allowance_unknown",
+            },
             "secrets.presence": {
                 "presence": {"openai_api_key": True, "custom_name": "PRIVATE-SECRET"}
             },
@@ -197,6 +206,7 @@ def answer(text="Translation is off in the current records. Turn it on in the ap
     }
 
 
+OVERVIEW_QUERIES = 11
 OUTPUT_READ_QUERIES = 7
 
 
@@ -241,7 +251,9 @@ def contexts_of(request):
             continue
         catalogs.update(deepcopy(context.get("catalogs", {})))
         for module in context["modules"]:
-            if module in context:
+            if module == "core" and module in context:
+                states["core"] = {**states.get("core", {}), **deepcopy(context["core"])}
+            elif module in context:
                 states[module] = deepcopy(context[module])
         if automatic:
             snapshots.append(
@@ -273,7 +285,7 @@ def tool(call_id="call_1", *, arguments='{"topic":"output"}', status="completed"
         "type": "function_call",
         "id": f"fc_{call_id}",
         "call_id": call_id,
-        "name": "get_app_context",
+        "name": "read_app",
         "arguments": arguments,
         "status": status,
     }
@@ -362,6 +374,22 @@ async def test_context_allowlist_recent_priority_and_initial_supported_choices()
     assert translation["secret_presence"] == context["secret_presence"]
     with pytest.raises(ValueError, match="unsupported"):
         await collect_agent_context(records, activity=AgentActivity(), topic="raw_logs")
+
+
+@pytest.mark.asyncio
+async def test_photo_availability_refreshes_only_on_an_explicit_general_read():
+    records = Records()
+    await collect_agent_context(records, activity=AgentActivity())
+    general = await collect_agent_context(records, activity=AgentActivity(), topic="general")
+    assert [arguments for name, arguments in records.queries if name == "photo.status"] == [
+        {},
+        {"refresh": True},
+    ]
+    assert model_context(general, "general")["general"]["photo"] == {
+        "enabled": True,
+        "route": "managed",
+        "availability": "allowance_unknown",
+    }
 
 
 @pytest.mark.asyncio
@@ -495,9 +523,7 @@ async def test_targeted_diagnostics_find_older_evidence_and_expose_paging_and_ev
                     arguments=json.dumps(
                         {
                             "topic": "diagnostics",
-                            "diagnostic_id": None,
                             "operation_id": operation_id,
-                            "after": None,
                         }
                     ),
                 )
@@ -509,7 +535,7 @@ async def test_targeted_diagnostics_find_older_evidence_and_expose_paging_and_ev
     await owner.start()
     try:
         outcome = await owner.send("Inspect the failed operation.")
-        first = outcome.tool_results[0].result["context"]["core"]["diagnostics"]
+        first = outcome.tool_results[0].result["context"]["diagnostics"]
         assert {item["diagnostic_id"] for item in first["records"]} == set(related_ids[:10])
         assert first["coverage"]["truncated"] is True
         second = await collect_agent_context(
@@ -585,8 +611,8 @@ async def test_text_free_subscription_generations_and_idle_make_no_model_calls()
         assert not transport.requests
         await owner.send("번역이 안 떠")
         context = context_of(transport.requests[0])
-        assert context["core"]["activity"]["self"]["transcript_seconds_ago"] is not None
-        assert context["core"]["activity"]["peer"]["translation_seconds_ago"] is not None
+        assert context["core"]["activity"]["self"]["transcript_observed_monotonic"] is not None
+        assert context["core"]["activity"]["peer"]["translation_observed_monotonic"] is not None
         assert "PRIVATE-" not in json.dumps(transport.requests)
         records.events.publish({"topic": "capture", "channel": "self", "generation": 2})
         await asyncio.sleep(0)
@@ -675,9 +701,7 @@ async def test_history_retains_prior_evidence_when_fresh_query_fails():
         outputs = [item for item in continuation if item.get("type") == "function_call_output"]
         assert [item["call_id"] for item in outputs] == ["settings", "diagnostics"]
         assert (
-            first.tool_results[1].result["context"]["core"]["diagnostics"]["records"][0][
-                "diagnostic_id"
-            ]
+            first.tool_results[1].result["context"]["diagnostics"]["records"][0]["diagnostic_id"]
             == diagnostic["diagnostic_id"]
         )
         records.values["app.status"]["translation_enabled"] = True
@@ -731,7 +755,7 @@ async def test_interrupted_responses_never_execute_tools_or_retain_uncommitted_o
         result = await owner.send("Check output")
         assert result.status == "interrupted"
         assert "interrupted" in result.text
-        assert len(records.queries) == 10
+        assert len(records.queries) == OVERVIEW_QUERIES
         await owner.send("Continue")
         items = transport.requests[1]["input"]
         calls = [item for item in items if item.get("type") == "function_call"]
@@ -782,7 +806,7 @@ async def test_duplicate_call_id_does_not_execute_or_break_followup_pairing():
         result = await owner.send("Check output")
         assert result.status == "interrupted"
         assert len(result.tool_results) == 1
-        assert len(records.queries) == 10 + OUTPUT_READ_QUERIES
+        assert len(records.queries) == OVERVIEW_QUERIES + OUTPUT_READ_QUERIES
         await owner.send("Continue")
         items = transport.requests[-1]["input"]
         calls = [item["call_id"] for item in items if item.get("type") == "function_call"]
@@ -804,7 +828,7 @@ async def test_invalid_singleton_arguments_are_rejected_without_reading():
     try:
         result = await owner.send("Check output")
         assert result.status == "completed"
-        assert len(records.queries) == 10
+        assert len(records.queries) == OVERVIEW_QUERIES
         assert len(result.tool_results) == 1
         assert result.tool_results[0].result == {"status": "rejected", "code": "invalid_tool_call"}
     finally:
@@ -865,7 +889,7 @@ async def test_parallel_context_reads_wait_for_all_and_publish_in_call_order(
         assert result.status == "completed"
         assert [item.call_id for item in result.tool_results] == ["output-read", "accounts-read"]
         assert [item.topic for item in result.tool_results] == ["output", account_topic]
-        assert bool(owner.snapshot.setup_actions) is (account_topic == "accounts")
+        assert not owner.snapshot.setup_actions
         outputs = [
             item
             for item in transport.requests[1]["input"]
@@ -895,9 +919,7 @@ async def test_parallel_context_reads_wait_for_all_and_publish_in_call_order(
     ],
 )
 @pytest.mark.parametrize("invalid_first", [False, True])
-async def test_invalid_context_batch_arguments_reject_every_member_and_continue(
-    arguments, invalid_first
-):
+async def test_invalid_context_batch_member_preserves_independent_read(arguments, invalid_first):
     invalid = tool("invalid", arguments=arguments)
     valid = tool("valid")
     calls = [invalid, valid] if invalid_first else [valid, invalid]
@@ -907,142 +929,12 @@ async def test_invalid_context_batch_arguments_reject_every_member_and_continue(
     try:
         result = await owner.send("Check output")
         assert result.status == "completed"
-        assert len(records.queries) == 10
         assert [item.call_id for item in result.tool_results] == [call["call_id"] for call in calls]
-        assert [item.result["code"] for item in result.tool_results] == ["invalid_tool_batch"] * 2
+        outcomes = {item.call_id: item for item in result.tool_results}
+        assert outcomes["invalid"].result["code"] == "invalid_tool_call"
+        assert outcomes["valid"].status in {"observed", "unchanged"}
         assert len(transport.requests) == 2
         assert not owner.snapshot.setup_actions
-    finally:
-        await owner.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("name", "arguments"),
-    [
-        ("change_settings", {"changes": {"overlay.show_translation": False}}),
-        ("withdraw_confirmation", {"card_id": "pending-card"}),
-        ("open_settings", {"section": "api"}),
-        ("probe_translation", {}),
-        ("probe_self_recognition", {}),
-        ("probe_peer_recognition", {}),
-        ("propose_report", {"summary": "Check the app"}),
-        ("set_capture", {"channel": "self", "enabled": True}),
-        ("set_translation", {"enabled": True}),
-        ("diagnose_microphone", {}),
-        ("get_provider_setup", {"provider": "openrouter"}),
-        ("retry_osc_discovery", {}),
-        ("unsupported_tool", {}),
-        (None, {}),
-        ([], {}),
-        ({}, {}),
-        (123, {}),
-    ],
-)
-@pytest.mark.parametrize("non_read_first", [False, True])
-async def test_mixed_context_batches_continue_without_executing_or_staging_actions(
-    name, arguments, non_read_first
-):
-    non_read = {**tool("non-read"), "arguments": json.dumps(arguments)}
-    if name is None:
-        del non_read["name"]
-    else:
-        non_read["name"] = name
-    read = tool("read")
-    calls = [non_read, read] if non_read_first else [read, non_read]
-    records, transport = Records(), Responses({"status": "completed", "output": calls}, answer())
-    owner = AgentChatOwner(records, transport, localize=str)
-    navigations = []
-    owner.bind_navigation(lambda *args: navigations.append(args) or {"opened": True})
-    await owner.start()
-    try:
-        result = await owner.send("Check output and configure the app")
-        assert result.status == "completed"
-        assert len(records.queries) == 10
-        assert [item.status for item in result.tool_results] == ["rejected"] * 2
-        assert [item.result["code"] for item in result.tool_results] == ["invalid_tool_batch"] * 2
-        assert len(transport.requests) == 2
-        assert not navigations
-        assert not owner.snapshot.setup_actions
-        assert not owner.snapshot.secure_entry_requests
-        assert not owner.snapshot.report_offers
-        assert not owner.snapshot.recent_changes
-        assert owner.snapshot.confirmation is None
-    finally:
-        await owner.close()
-
-
-@pytest.mark.asyncio
-async def test_corrected_tool_after_rejected_batch_executes_once_and_finishes():
-    records = Records()
-    read = tool("read", arguments='{"topic":"diagnostics"}')
-    navigation = {**tool("open"), "name": "open_settings", "arguments": '{"section":"api"}'}
-    transport = Responses(
-        {"status": "completed", "output": [read, navigation]},
-        {"status": "completed", "output": [{**read, "call_id": "read-corrected"}]},
-        {"status": "completed", "output": [{**navigation, "call_id": "open-corrected"}]},
-        answer(),
-    )
-    owner = AgentChatOwner(records, transport, localize=str)
-    navigations = []
-    owner.bind_navigation(lambda *args: navigations.append(args) or {"opened": True})
-    await owner.start()
-    try:
-        result = await owner.send("Check recent errors and open settings")
-        assert result.status == "completed"
-        assert navigations == [("api", None)]
-        assert [item.status for item in result.tool_results] == [
-            "rejected",
-            "rejected",
-            "observed",
-            "opened",
-        ]
-        assert [item.call_id for item in result.tool_results] == [
-            "read",
-            "open",
-            "read-corrected",
-            "open-corrected",
-        ]
-        assert all(message.role != "notice" for message in owner.snapshot.messages)
-    finally:
-        await owner.close()
-
-
-@pytest.mark.asyncio
-async def test_rejected_batches_consume_tool_budget_before_final_answer():
-    batches = [
-        [
-            tool(f"read-{index}"),
-            {
-                **tool(f"open-{index}"),
-                "name": "open_settings",
-                "arguments": '{"section":"api"}',
-            },
-        ]
-        for index in range(5)
-    ]
-    records = Records()
-    transport = Responses(
-        *[{"status": "completed", "output": batch} for batch in batches],
-        answer(),
-    )
-    owner = AgentChatOwner(records, transport, localize=str)
-    navigations = []
-    owner.bind_navigation(lambda *args: navigations.append(args) or {"opened": True})
-    await owner.start()
-    try:
-        result = await owner.send("Check output and open settings")
-        assert result.status == "completed"
-        assert not navigations
-        assert all(item.status == "rejected" for item in result.tool_results)
-        assert [request["allow_tools"] for request in transport.requests] == [
-            True,
-            True,
-            True,
-            True,
-            True,
-            False,
-        ]
     finally:
         await owner.close()
 
@@ -1063,7 +955,7 @@ async def test_four_read_batches_share_the_ten_call_turn_budget():
     try:
         result = await owner.send("Read current app facts")
         assert result.status == "completed"
-        assert len(records.queries) == 10 + 10 * OUTPUT_READ_QUERIES
+        assert len(records.queries) == OVERVIEW_QUERIES + 10 * OUTPUT_READ_QUERIES
         assert [item.call_id for item in result.tool_results] == [call["call_id"] for call in calls]
         assert [request["allow_tools"] for request in transport.requests] == [
             True,
@@ -1092,7 +984,7 @@ async def test_oversized_or_overbudget_batches_execute_no_members(prior_count, b
     try:
         result = await owner.send("Read current app facts")
         assert result.status == "interrupted"
-        assert len(records.queries) == 10 + prior_count * OUTPUT_READ_QUERIES
+        assert len(records.queries) == OVERVIEW_QUERIES + prior_count * OUTPUT_READ_QUERIES
         assert all(item.status == "rejected" for item in result.tool_results[-batch_size:])
         assert [item.result["code"] for item in result.tool_results[-batch_size:]] == [
             "tool_limit"
@@ -1114,7 +1006,7 @@ async def test_invalid_batch_call_ids_never_execute_or_enter_followup_history(ba
         result = await owner.send("Check output")
         assert result.status == "interrupted"
         assert not result.tool_results
-        assert len(records.queries) == 10
+        assert len(records.queries) == OVERVIEW_QUERIES
         await owner.send("Continue")
         assert not [
             item
@@ -1138,7 +1030,7 @@ async def test_batch_cannot_reuse_a_prior_call_id_or_execute_its_valid_sibling()
     try:
         result = await owner.send("Check output")
         assert result.status == "interrupted"
-        assert len(records.queries) == 10 + OUTPUT_READ_QUERIES
+        assert len(records.queries) == OVERVIEW_QUERIES + OUTPUT_READ_QUERIES
         assert [item.call_id for item in result.tool_results] == ["prior"]
         await owner.send("Continue")
         items = transport.requests[-1]["input"]
@@ -1174,14 +1066,14 @@ async def test_one_active_turn_shutdown_rejects_late_response_and_drains():
     release.set()
     await owner.close()
     assert active.cancelled()
-    assert len(records.queries) == 10
+    assert len(records.queries) == OVERVIEW_QUERIES
     assert transport.closed
     assert not owner.snapshot.busy
     assert (await owner.send("Later")).status == "unavailable"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("effort", ["low", "high", "xhigh"])
+@pytest.mark.parametrize("effort", ["low", "medium", "high"])
 async def test_transport_rejects_insecure_routes_authenticates_and_sends_only_fixed_interface(
     monkeypatch, effort
 ):
@@ -1210,7 +1102,6 @@ async def test_transport_rejects_insecure_routes_authenticates_and_sends_only_fi
     transport = AgentRelayTransport(
         "http://127.0.0.1:8788/v1/respond", Tokens(), allow_loopback_http=True
     )
-    await transport._client.aclose()
     seen = []
     response = answer()
 
@@ -1240,7 +1131,7 @@ async def test_transport_rejects_insecure_routes_authenticates_and_sends_only_fi
         ]
         assert events == [{"type": "completed", "response": response}]
         assert json.loads(seen[0].content) == {
-            "agent_protocol": 5,
+            "agent_protocol": AGENT_CHAT_PROTOCOL,
             "input": inputs,
             "turn_id": "0123456789abcdef0123456789abcdef",
             "effort": effort,
@@ -1248,7 +1139,7 @@ async def test_transport_rejects_insecure_routes_authenticates_and_sends_only_fi
             "allow_tools": False,
         }
         assert seen[0].headers["authorization"] == "Bearer synthetic-installation-token"
-        for invalid in ("medium", "extreme"):
+        for invalid in ("xhigh", "extreme"):
             with pytest.raises(AgentTransportError, match="invalid_effort"):
                 await anext(
                     transport.respond(
@@ -1308,7 +1199,7 @@ async def test_composed_owner_read_only_turn_and_agent_chat_view(tmp_path, monke
                 },
             )
         assert request.headers["authorization"] == "Bearer synthetic-installation-token"
-        assert body.pop("agent_protocol") == 5
+        assert body.pop("agent_protocol") == AGENT_CHAT_PROTOCOL
         if request.url.path == "/v1/classify":
             return httpx.Response(200, json=await transport.classify(**body))
         frames = [json.dumps(event) async for event in transport.respond(**body)]
@@ -1318,7 +1209,6 @@ async def test_composed_owner_read_only_turn_and_agent_chat_view(tmp_path, monke
             content="".join("data: " + event + "\n\n" for event in frames),
         )
 
-    await actual_transport._client.aclose()
     actual_transport._client = httpx.AsyncClient(transport=httpx.MockTransport(wire))
     actual_transport._token_owner._client = httpx.AsyncClient(transport=httpx.MockTransport(wire))
     try:
@@ -1365,7 +1255,7 @@ async def test_serial_context_tools_reject_eleventh_call_without_executing_it():
     try:
         result = await owner.send("Read current app facts")
         assert result.status == "interrupted"
-        assert len(records.queries) == 10 + 10 * OUTPUT_READ_QUERIES
+        assert len(records.queries) == OVERVIEW_QUERIES + 10 * OUTPUT_READ_QUERIES
         assert result.tool_results[-1].result["code"] == "tool_limit"
         assert [request["allow_tools"] for request in transport.requests] == [True] * 10 + [False]
     finally:
@@ -1635,7 +1525,6 @@ async def test_composed_chat_and_managed_preflight_share_durable_identity(
         )
 
     transport = captured["transport"]
-    await transport._client.aclose()
     transport._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
     transport._token_owner._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
     try:

@@ -119,10 +119,12 @@ class BlockingPeerOverlay(RecordingOverlay):
         self.started = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def emit_peer_when_admissible(
+    async def register_peer_caption(
         self,
         event: OverlayEventUnion,
         *,
+        publication_generation: int,
+        is_current=None,
         on_wait=None,
         admission_started_at: float | None = None,
     ) -> OverlayApplicationReceipt:
@@ -135,6 +137,12 @@ class BlockingPeerOverlay(RecordingOverlay):
             publication_id=event.event_id,
             scene_revision=1,
         )
+
+    def retire_peer_generation(self, publication_generation: int) -> None:
+        self.retired_generation = publication_generation
+
+    def refresh_peer_caption_currentness(self) -> None:
+        self.currentness_refreshed = True
 
 
 def make_owner(
@@ -451,6 +459,32 @@ async def test_translated_self_projects_ui_overlay_and_chatbox_once() -> None:
     ]
     assert [message.text for message in chatbox.messages] == ["source text (translated)"]
     assert chatbox.messages[0].self_turn_key == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_split_self_translation_reaches_ui_under_its_parent_turn() -> None:
+    owner, _chatbox, ui_messages, config_owner = make_owner(overlay=RecordingOverlay())
+    translation = Translation(
+        utterance_id=uuid4(),
+        text="translated",
+        source_text="source text",
+        source_language="ja",
+        target_language="en",
+        channel="self",
+    )
+    parent = uuid4()
+
+    await admit_and_project_single_translation(
+        owner,
+        replace(
+            submission(config_owner, channel="self", outcome="translated", translation=translation),
+            parent_utterance_id=parent,
+        ),
+    )
+
+    done = next(event for event in ui_messages.events if event.type == UIEventType.TRANSLATION_DONE)
+    assert done.parent_utterance_id == parent
+    assert done.utterance_id == translation.utterance_id
 
 
 @pytest.mark.asyncio

@@ -625,7 +625,7 @@ def test_support_log_snapshot_real_service_smoke_preserves_masked_conversation(t
     )
     service = RuntimeLoggingService(session_service=session)
     owner = ApplicationRuntimeLoggingOwner(
-        presentation=SimpleNamespace(attach_runtime_log_sink=lambda _service: None),
+        presentation=SimpleNamespace(bind_conversation_history=lambda _service: None),
         service_factory=lambda: service,
         fallback_logger=root,
     )
@@ -2093,6 +2093,74 @@ def test_file_delivery_flushes_priority_records_before_ordinary_batch_expiry(
         session.close_terminal_owner()
 
 
+def test_photo_stage_timings_and_failures_survive_without_content_or_live_ui(tmp_path) -> None:
+    root_logger = logging.getLogger(f"test.runtime_logging.photo.{uuid4()}")
+    root_logger.propagate = False
+    session_logger = logging.getLogger(f"test.runtime_logging.photo.session.{uuid4()}")
+    session_logger.propagate = False
+    live = io.StringIO()
+    log_file = tmp_path / "photo.log"
+    file_handler = logging.FileHandler(log_file, encoding="utf-8")
+    file_handler.setFormatter(logging.Formatter("%(message)s"))
+    service = SessionRuntimeLoggingService(
+        root_logger=root_logger,
+        session_logger=session_logger,
+        sinks=RuntimeLoggingSinks(
+            stream_handler=logging.StreamHandler(live),
+            file_handler=file_handler,
+            log_file=log_file,
+        ),
+    )
+    identity = f"photo_id={uuid4()} attempt_id=1"
+    accepted = [
+        f"[Photo] decode {identity} duration_ms=10.250",
+        f"[Photo] source_ready {identity} block_id=0 duration_ms=1400.125",
+        f"[Photo] total {identity} duration_ms=2000.000 model=gemini-3.1-flash-lite",
+        f"[Photo] failed {identity} failure_code=photo_authentication_failed",
+        f"[Photo] cleanup_failed {identity} failure_code=photo_connection_close_failed",
+        "[Photo] process_failed generation=2 failure_code=photo_child_exited",
+        "[Photo] process_failed generation=2 failure_code=photo_child_termination_unconfirmed",
+        f"[Photo] interaction {identity} distance_m=0.131 facing_deg=12.500 forward_deg=30.000"
+        " interaction=grip_ignored reason=out_of_range",
+        f"[Photo] interaction {identity} hand=right interaction=photo_regrab",
+        f"[Photo] result {identity} request_elapsed_ms=5300.250 outcome=completed"
+        " output_blocks=12 corrected_blocks=0 excluded_blocks=1",
+        f"[Photo] preparation {identity} duration_ms=12.000 image_base64_bytes=180224",
+    ]
+    accepted.extend(
+        f"[Photo] image_{stage} {identity} block_id=0 duration_ms=1.250"
+        for stage in ("mask", "erase", "typeset", "roi_upload", "compose_gpu")
+    )
+    rejected = [
+        f"[Photo] failed {identity} failure_code=photo_private_secret",
+        f"[Photo] total {identity} duration_ms=nan",
+        f"[Photo] total {identity} duration_ms=-1",
+        f"[Photo] total {identity} model=private-model-name",
+        f"[Photo] source_ready {identity} source=private-source-text",
+        f"[Photo] preparation {identity} path=C:/private/photo.png",
+        f"[Photo] private-stage {identity}",
+        f"[Photo] image_unrecognized {identity} duration_ms=1",
+        f"[Photo] total {identity} duration_ms=1 duration_ms=2",
+        f"[Photo] interaction {identity} interaction=private_gesture",
+        f"[Photo] interaction {identity} interaction=grab distance_m=-0.100",
+        f"[Photo] interaction {identity} interaction=grab hand=both",
+        f"[Photo] result {identity} outcome=private-outcome",
+    ]
+    try:
+        for message in accepted + rejected:
+            service.emit_diagnostic(message)
+        file_handler.flush()
+        persisted = log_file.read_text(encoding="utf-8")
+        records = persisted.splitlines()
+        assert records[: len(accepted)] == accepted
+        assert all("untrusted_record_redacted" in record for record in records[len(accepted) :])
+        assert "private" not in persisted
+        assert live.getvalue() == ""
+    finally:
+        service.close()
+        file_handler.close()
+
+
 @pytest.mark.asyncio
 async def test_peer_conversation_revisions_share_monotonic_parent_identity() -> None:
     session, stream = _make_runtime_logging_capture()
@@ -2177,3 +2245,72 @@ def test_peer_revision_retention_is_bounded_and_legacy_logging_is_unchanged() ->
         assert len(session._conversation_record_keys) == 2
     finally:
         session.close()
+
+
+def test_recognition_turn_metadata_survives_file_sink_without_content(tmp_path) -> None:
+    recognition_logger = logging.getLogger(f"test.runtime_logging.recognition.{uuid4()}")
+    recognition_logger.propagate = False
+    previous_level = recognition_logger.level
+    sinks = configure_main_logging(root_logger=recognition_logger, log_dir=tmp_path)
+    utterance = str(uuid4())
+    epoch = uuid4().hex
+    turn = uuid4().hex
+    accepted = [
+        f"[Recognition] terminal channel=peer utterance_id={utterance} provider=qwen_audio "
+        f"epoch={epoch} turn={turn} outcome=empty cause=none text_authority=authoritative "
+        "successful_payloads=4 successful_samples=64000 successful_bytes=128000 "
+        "content_bytes=128000 context_bytes=0 activation_generation=16 final_wait_ms=812 "
+        "final_timeout_ms=5000 failure_retryable=0 recovery_pending=0",
+        f"[Recognition] terminal channel=peer utterance_id={utterance} generation=3 "
+        "provider=soniox epoch=none turn=none outcome=expired cause=provider_final_timeout "
+        "text_authority=none successful_payloads=0 successful_samples=0 successful_bytes=0 "
+        "content_bytes=0 context_bytes=0 sealed_wait_ms=1200 ttl_ms=8000",
+        f"[Recognition] payload_received channel=peer utterance_id={utterance} "
+        f"provider=qwen_audio epoch={epoch} turn={turn} successful_payloads=1 "
+        "successful_samples=1600 successful_bytes=3200 context_only=0",
+        f"[Recognition] session_retired channel=peer provider=qwen_audio epoch={epoch} "
+        "cause=provider_final_timeout recovery=none",
+        "[QwenAudio] task_failed channel=peer reason=qwen_final_timeout cause_class=TimeoutError",
+        f"[Recognition] terminal channel=peer utterance_id={utterance} "
+        f"provider=gemini_transcribe epoch={epoch} turn={turn} outcome=submitted cause=none "
+        "text_authority=none successful_payloads=4 successful_samples=6400 "
+        "successful_bytes=12800 content_bytes=12800 context_bytes=0 activation_generation=1 "
+        "final_wait_ms=none final_timeout_ms=12000 failure_retryable=0 recovery_pending=0 "
+        "unit_partials=7 unit_finals=0 open_unit_ms=184000 open_unit_receipts=10",
+        f"[Recognition] unit_final channel=peer provider=gemini_transcribe epoch={epoch} "
+        "seal_reason=delivery_pause after_seal_ms=420 unit_ms=2900 unit_receipts=6",
+        "[VAD] window channel=peer reason=interval generation=3 observed_audio_ms=1000 "
+        "input_rms=0.01234 max_probability=0.9123 threshold_min=0.4000 threshold_max=unknown "
+        "threshold_hits=12 candidate_discarded=0 candidate_max_run_ms=64.0 "
+        "candidate_pending_chunks=0 committed=1 rollovers=0 onset_threshold=0.5 "
+        "continuation_threshold=0.35 start_debounce_chunks=2 start_commit_chunks=3",
+        f"[VAD] committed channel=peer utterance_id={utterance} kind=onset "
+        "applied_threshold=0.5000 onset_threshold=0.5 continuation_threshold=0.35 "
+        "start_commit_chunks=3",
+    ]
+    rejected = [
+        f"[Recognition] terminal channel=peer utterance_id={utterance} cause=private_reason",
+        f"[Recognition] terminal channel=peer utterance_id={utterance} text=private-transcript",
+        "[Recognition] terminal channel=peer provider=private-provider outcome=final",
+        "[Recognition] terminal channel=peer final_wait_ms=-1 outcome=private",
+        "[Recognition] All configured speech recognition services are unavailable private.",
+        "[QwenAudio] task_failed channel=peer reason=private_reason cause_class=TimeoutError",
+        "[QwenAudio] task_failed channel=peer reason=qwen_final_timeout cause_class=private-detail",
+        "[Recognition] unit_final channel=peer seal_reason=private after_seal_ms=1",
+        "[Recognition] unit_final channel=peer text=private-transcript",
+        "[VAD] window channel=peer reason=private input_rms=0.1",
+        "[VAD] committed channel=peer kind=onset kind=rollover private=1",
+    ]
+    try:
+        recognition_logger.setLevel(logging.INFO)
+        for message in accepted + rejected:
+            recognition_logger.info(message)
+    finally:
+        sinks.close()
+        recognition_logger.setLevel(previous_level)
+    records = sinks.log_file.read_text(encoding="utf-8").splitlines()
+    assert len(records) == len(accepted) + len(rejected)
+    for record, message in zip(records, accepted, strict=False):
+        assert record.endswith(f": {message}")
+    assert all("untrusted_record_redacted" in record for record in records[len(accepted) :])
+    assert "private" not in "\n".join(records)

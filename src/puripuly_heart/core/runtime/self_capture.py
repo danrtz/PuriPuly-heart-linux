@@ -23,9 +23,16 @@ from puripuly_heart.core.audio.ownership import (
     PeerAudioSegmentLedger,
 )
 from puripuly_heart.core.audio.source import AudioSourceOpenFailure
-from puripuly_heart.core.diagnostics import current_diagnostic_operation, emit_failure
+from puripuly_heart.core.diagnostics import (
+    current_diagnostic_operation,
+    emit_failure,
+    exception_diagnostics,
+)
 from puripuly_heart.core.error_messages import stt_failure_report
-from puripuly_heart.core.local_asr.local_asr_provider_runtime import ProviderRuntimeBuildRequest
+from puripuly_heart.core.local_asr.local_asr_provider_runtime import (
+    ProviderRuntimeAttachment,
+    ProviderRuntimeBuildRequest,
+)
 from puripuly_heart.core.messages import ErrorDiagnostics
 from puripuly_heart.core.self_capture import (
     SelfCaptureAdmissionPort,
@@ -43,7 +50,11 @@ from puripuly_heart.core.self_capture import (
     SelfCaptureSessionState,
     SelfCaptureTerminalFailureHandler,
 )
-from puripuly_heart.core.stt.backend import STTProviderInputTerminal, STTProviderTurnTerminal
+from puripuly_heart.core.stt.backend import (
+    STTChannelAvailability,
+    STTProviderInputTerminal,
+    STTProviderTurnTerminal,
+)
 from puripuly_heart.core.stt.diagnostics import recognition_cause
 from puripuly_heart.core.vad.gating import SpeechEnd, SpeechStart
 from puripuly_heart.domain.recognition import RecognitionStreamIdentity
@@ -94,7 +105,7 @@ class _CaptureGeneration:
 @dataclass(slots=True)
 class _UnsentRecognitionSegment:
     start: OwnedVadEvent
-    admitted_at_monotonic_s: float
+    sealed_at_monotonic_s: float | None = None
     expiry_task: asyncio.Task[None] | None = None
 
 
@@ -298,6 +309,8 @@ class _GenerationGuardedVadSink:
                 )
                 return
         self._queue.append(owned)
+        if isinstance(event, SpeechEnd):
+            self._arm_unsent_expiry(owned)
         await self._observe_pending_source_work(True)
         worker = self._worker
         if worker is None:
@@ -340,28 +353,31 @@ class _GenerationGuardedVadSink:
                 reason="recognition_admission_overload",
             )
         segment_id = owned.segment.identity.segment_id
-        pending = _UnsentRecognitionSegment(
-            start=owned,
-            admitted_at_monotonic_s=owned.segment.opened_at_monotonic_s,
-        )
-        self._unsent_segments[segment_id] = pending
+        self._unsent_segments[segment_id] = _UnsentRecognitionSegment(start=owned)
+
+    def _arm_unsent_expiry(self, owned: OwnedVadEvent) -> None:
+        segment_id = owned.segment.identity.segment_id
+        pending = self._unsent_segments.get(segment_id)
+        if pending is None or pending.expiry_task is not None:
+            return
+        sealed_at = owned.segment.sealed_at_monotonic_s
+        if sealed_at is None:
+            sealed_at = asyncio.get_running_loop().time()
+        pending.sealed_at_monotonic_s = sealed_at
         pending.expiry_task = asyncio.create_task(
-            self._expire_unsent_segment(
-                segment_id,
-                pending.admitted_at_monotonic_s,
-            ),
+            self._expire_unsent_segment(segment_id, sealed_at),
             name=f"self-recognition-expiry:{segment_id}",
         )
 
     async def _expire_unsent_segment(
         self,
         segment_id: UUID,
-        admitted_at_monotonic_s: float,
+        sealed_at_monotonic_s: float,
     ) -> None:
-        deadline = admitted_at_monotonic_s + self.wholly_unsent_ttl_s
+        deadline = sealed_at_monotonic_s + self.wholly_unsent_ttl_s
         await asyncio.sleep(max(0.0, deadline - asyncio.get_running_loop().time()))
         pending = self._unsent_segments.get(segment_id)
-        if pending is None or pending.admitted_at_monotonic_s != admitted_at_monotonic_s:
+        if pending is None or pending.sealed_at_monotonic_s != sealed_at_monotonic_s:
             return
         await self._reject_unsent_segment(
             segment_id,
@@ -573,6 +589,7 @@ class SelfCaptureSessionOwner:
         self._config: SelfCaptureSessionConfig | None = None
         self._provider_signature: tuple[object, ...] | None = None
         self._provider_attachment_token: object | None = None
+        self._provider_activation: object | None = None
         self._pending_provider_recoveries: dict[
             SelfCaptureTerminalFailureHandler,
             tuple[tuple[object, ...], object, Exception | None],
@@ -593,6 +610,7 @@ class SelfCaptureSessionOwner:
         self._retired_sources: list[object] = []
         self._failure_reason: SelfCaptureFailureReason | None = None
         self._primary_failure: tuple[int, ErrorDiagnostics] | None = None
+        self._diagnostic_delivery_failure: ErrorDiagnostics | None = None
         self._admission_reason: str | None = None
         self._last_cleanup_exception: Exception | None = None
         self._closed = False
@@ -627,6 +645,8 @@ class SelfCaptureSessionOwner:
                 if self._failure_reason is not None and self._primary_failure is not None
                 else None
             ),
+            source_open_diagnostics=getattr(self._source_factory, "last_open_diagnostics", None),
+            source_open_recovered=getattr(self._source_factory, "last_open_recovered", False),
         )
 
     @property
@@ -652,6 +672,10 @@ class SelfCaptureSessionOwner:
     @property
     def last_cleanup_exception(self) -> Exception | None:
         return self._last_cleanup_exception
+
+    @property
+    def diagnostic_delivery_failure(self) -> ErrorDiagnostics | None:
+        return self._diagnostic_delivery_failure
 
     def lifecycle_owner_snapshot(self) -> dict[str, object]:
         return {
@@ -679,12 +703,7 @@ class SelfCaptureSessionOwner:
         return (
             self.is_current_generation(stream.activation_generation)
             and self._current_stream_capture_epoch == stream.capture_epoch
-            and stream.settings_scope
-            == (
-                settings.provider_id,
-                settings.provider_signature,
-                settings.runtime_signature,
-            )
+            and stream.settings_scope == settings.recognition_scope
         )
 
     def invalidate_intent(self) -> SelfCaptureSessionSnapshot:
@@ -716,11 +735,8 @@ class SelfCaptureSessionOwner:
     def note_input_terminal(self, terminal: STTProviderInputTerminal) -> None:
         segment = terminal.identity.segment
         for ledger in reversed(self._segment_ledgers):
-            if not ledger.contains_segment(segment.segment_id):
-                continue
-            if not any(item.identity == segment for item in ledger.snapshots) and not any(
-                receipt.identity == segment for receipt in ledger.terminal_receipts
-            ):
+            snapshot = ledger.segment_snapshot(segment.segment_id)
+            if snapshot is None or snapshot.identity != segment:
                 continue
             if terminal.outcome == "submitted":
                 ledger.terminalize(
@@ -747,11 +763,7 @@ class SelfCaptureSessionOwner:
         for ledger in reversed(self._segment_ledgers):
             if not ledger.contains_segment(segment_id):
                 continue
-            snapshot = next(
-                (item for item in ledger.snapshots if item.identity.segment_id == segment_id),
-                None,
-            )
-            if snapshot is not None and snapshot.state == "open":
+            if ledger.current_open_segment_id == segment_id:
                 ledger.terminalize_for_failure(
                     segment_id,
                     now_monotonic_s=asyncio.get_running_loop().time(),
@@ -778,7 +790,7 @@ class SelfCaptureSessionOwner:
             and not reason.startswith("recognition_admission_")
             and terminal.outcome not in ("final", "empty", "suppressed", "cancelled")
             and terminal.identity.segment.activation_generation == self._generation
-            and not terminal.recovery_pending
+            and terminal.channel_availability is STTChannelAvailability.UNAVAILABLE
         ):
             self.note_recognition_failure(reason, terminal=terminal)
 
@@ -811,7 +823,7 @@ class SelfCaptureSessionOwner:
             name=f"SelfCaptureSessionOwner:recognition-fault:{generation}",
         )
         self._fault_tasks.add(task)
-        task.add_done_callback(self._fault_tasks.discard)
+        task.add_done_callback(self._on_fault_task_done)
 
     def mutation_authority(self, task: asyncio.Task | None) -> bool | None:
         generation = self._intent_generations.get(task)
@@ -981,10 +993,7 @@ class SelfCaptureSessionOwner:
                     result = await self._provider.replace(
                         self._provider_build_request(config, False, generation),
                         start=False,
-                        on_terminal_failure=lambda exc: self._on_terminal_provider_failure(
-                            exc,
-                            attachment_token=attachment_token,
-                        ),
+                        on_terminal_failure=self._provider_failure_handler(attachment_token),
                     )
                 except asyncio.CancelledError:
                     raise
@@ -1079,12 +1088,7 @@ class SelfCaptureSessionOwner:
             raise RuntimeError("SelfCaptureSessionOwner is closed")
         attachment_token = object()
 
-        async def on_terminal_failure(exc: Exception) -> None:
-            await self._on_terminal_provider_failure(
-                exc,
-                attachment_token=attachment_token,
-            )
-
+        on_terminal_failure = self._provider_failure_handler(attachment_token)
         self._pending_provider_recoveries[on_terminal_failure] = (
             config.provider_signature,
             attachment_token,
@@ -1296,10 +1300,7 @@ class SelfCaptureSessionOwner:
                         config, config.local_cpu or config.local_gpu, generation
                     ),
                     start=False,
-                    on_terminal_failure=lambda exc: self._on_terminal_provider_failure(
-                        exc,
-                        attachment_token=attachment_token,
-                    ),
+                    on_terminal_failure=self._provider_failure_handler(attachment_token),
                 )
             except asyncio.CancelledError:
                 raise
@@ -1446,10 +1447,7 @@ class SelfCaptureSessionOwner:
             result = await self._provider.handoff(
                 self._provider_build_request(config, True, generation),
                 start=True,
-                on_terminal_failure=lambda exc: self._on_terminal_provider_failure(
-                    exc,
-                    attachment_token=attachment_token,
-                ),
+                on_terminal_failure=self._provider_failure_handler(attachment_token),
             )
             result_status = result.status
         except asyncio.CancelledError:
@@ -1477,6 +1475,7 @@ class SelfCaptureSessionOwner:
             return
         if result_status is SelfCaptureProviderMutationStatus.APPLIED:
             self._config = config
+            self._commit_provider_attachment(attachment_token)
             dispatch = self._vad_dispatch
             if dispatch is not None:
                 dispatch.ledger.rebind(
@@ -1485,7 +1484,6 @@ class SelfCaptureSessionOwner:
                 )
             self._reconfigure_vad(config)
             self._provider_signature = config.provider_signature
-            self._commit_provider_attachment(attachment_token)
             self._provider_status = SelfCaptureProviderStatus.READY
             self._failure_reason = None
             self._emit(SelfCaptureDiagnosticEvent.PROVIDER_CHANGED, generation=generation)
@@ -1592,7 +1590,43 @@ class SelfCaptureSessionOwner:
             name="SelfCaptureSessionOwner:session-fault",
         )
         self._fault_tasks.add(fault_task)
-        fault_task.add_done_callback(self._fault_tasks.discard)
+        fault_task.add_done_callback(self._on_fault_task_done)
+
+    def _on_fault_task_done(self, task: asyncio.Task[None]) -> None:
+        self._fault_tasks.discard(task)
+        if task.cancelled():
+            return
+        exception = task.exception()
+        if exception is not None:
+            diagnostics = exception_diagnostics(
+                exception,
+                component="capture.self",
+                operation="cleanup",
+                code="capture.self.background_failed",
+                fields={"cleanup_confirmed": False},
+            )
+            self._retain_secondary_failure(diagnostics)
+            emit_failure(logger, diagnostics, disposition="degraded", stage="capture_background")
+
+    def _retain_secondary_failure(self, diagnostics: ErrorDiagnostics) -> None:
+        primary = self._primary_failure
+        if primary is not None:
+            self._primary_failure = (
+                primary[0],
+                replace(
+                    primary[1],
+                    causes=(*primary[1].causes[-15:], diagnostics),
+                    causes_truncated=primary[1].causes_truncated or len(primary[1].causes) >= 16,
+                ),
+            )
+        else:
+            self._primary_failure = (self._generation, diagnostics)
+
+    def _provider_failure_handler(self, attachment_token: object) -> ProviderRuntimeAttachment:
+        return ProviderRuntimeAttachment(
+            attachment_token,
+            lambda exc: self._on_terminal_provider_failure(exc, attachment_token=attachment_token),
+        )
 
     async def _on_terminal_provider_failure(
         self,
@@ -1795,9 +1829,22 @@ class SelfCaptureSessionOwner:
         if loop_task is not None and loop_task is not completed_task:
             if not loop_task.done():
                 loop_task.cancel()
-            await asyncio.gather(loop_task, return_exceptions=True)
+            results = await asyncio.gather(loop_task, return_exceptions=True)
+            for result in results:
+                if isinstance(result, Exception):
+                    self._retain_secondary_failure(
+                        exception_diagnostics(
+                            result,
+                            component="capture.self",
+                            operation="source_read",
+                            code="capture.self.background_failed",
+                        )
+                    )
         if vad_dispatch is not None:
-            await vad_dispatch.abort()
+            try:
+                await vad_dispatch.abort()
+            except Exception as exc:
+                failures.append(exc)
         if source is not None:
             try:
                 await self._close_source(source)
@@ -1824,6 +1871,7 @@ class SelfCaptureSessionOwner:
                 self._provider_status = SelfCaptureProviderStatus.DETACHED
                 self._retire_provider_attachment()
                 if release_mode == "abort":
+                    self._provider_activation = None
                     self._provider_signature = None
         if not preserve_intent:
             self._desired_active = False
@@ -1848,8 +1896,7 @@ class SelfCaptureSessionOwner:
         self._emit(SelfCaptureDiagnosticEvent.SESSION_CHANGED, generation=generation)
         self._notify_state_changed()
 
-    @staticmethod
-    def _segment_settings(config: SelfCaptureSessionConfig) -> AudioSegmentSettingsSnapshot:
+    def _segment_settings(self, config: SelfCaptureSessionConfig) -> AudioSegmentSettingsSnapshot:
         return AudioSegmentSettingsSnapshot(
             provider_id=config.provider_id,
             provider_signature=config.provider_signature,
@@ -1862,6 +1909,7 @@ class SelfCaptureSessionOwner:
             vad_exit_threshold=vad_exit_threshold(config.vad_speech_threshold),
             vad_hangover_ms=config.vad_hangover_ms,
             vad_pre_roll_ms=config.ring_buffer_ms,
+            provider_activation=self._provider_activation,
         )
 
     async def _release_provider(
@@ -1880,6 +1928,7 @@ class SelfCaptureSessionOwner:
             self._provider_status = SelfCaptureProviderStatus.DETACHED
             self._retire_provider_attachment()
             if mode == "abort":
+                self._provider_activation = None
                 self._provider_signature = None
 
     def _commit_provider_attachment(
@@ -1889,6 +1938,8 @@ class SelfCaptureSessionOwner:
         recovery_handler: SelfCaptureTerminalFailureHandler | None = None,
     ) -> None:
         self._provider_attachment_token = attachment_token
+        if attachment_token is not None:
+            self._provider_activation = attachment_token
         if recovery_handler is None:
             self._pending_provider_recoveries.clear()
         else:
@@ -1949,7 +2000,21 @@ class SelfCaptureSessionOwner:
 
     def _notify_state_changed(self) -> None:
         if self._state_changed is not None:
-            self._state_changed(self.snapshot)
+            try:
+                self._state_changed(self.snapshot)
+            except Exception as exc:
+                self._record_delivery_failure(exc)
+
+    def _record_delivery_failure(self, exception: BaseException) -> None:
+        diagnostics = exception_diagnostics(
+            exception,
+            component="capture.self",
+            operation="observe",
+            code="capture.self.diagnostic_sink_failed",
+        )
+        self._diagnostic_delivery_failure = diagnostics
+        self._retain_secondary_failure(diagnostics)
+        emit_failure(logger, diagnostics, disposition="degraded", stage="capture_observer")
 
     def _emit(
         self,
@@ -1985,17 +2050,25 @@ class SelfCaptureSessionOwner:
             if native is None and isinstance(exception, ErrorDiagnostics):
                 native = exception
             if native is None:
-                native = stt_failure_report(
-                    exception,
-                    provider=self._config.provider_id if self._config else "stt",
-                    operation=stage,
-                    channel="self",
-                ).diagnostics
+                code = f"capture.self.{reason.value if reason is not None else 'unknown'}"
+                native = (
+                    exception_diagnostics(
+                        exception, component="capture.self", operation=stage, code=code
+                    )
+                    if isinstance(exception, BaseException)
+                    else stt_failure_report(
+                        None,
+                        provider=self._config.provider_id if self._config else "stt",
+                        operation=stage,
+                        channel="self",
+                    ).diagnostics
+                )
                 native = replace(
                     native,
                     component="capture.self",
                     operation=stage,
-                    code=f"capture.self.{reason.value if reason is not None else 'unknown'}",
+                    code=code,
+                    channel="self",
                     generation=generation,
                     fields={
                         **native.fields,
@@ -2011,8 +2084,12 @@ class SelfCaptureSessionOwner:
                 native = replace(native, **self._generation_operation[1])
             primary = self._primary_failure
             if reason is SelfCaptureFailureReason.CLEANUP_FAILED and primary is not None:
-                if primary[0] == generation and primary[1].diagnostic_id != native.diagnostic_id:
-                    native = replace(native, cause_id=primary[1].diagnostic_id)
+                native = replace(
+                    native,
+                    cause_id=primary[1].diagnostic_id,
+                    fields={**native.fields, "cleanup_confirmed": False},
+                )
+                self._retain_secondary_failure(native)
             elif disposition in {"failed", "degraded"}:
                 self._primary_failure = (generation, native)
             failure_diagnostics = native
@@ -2025,47 +2102,45 @@ class SelfCaptureSessionOwner:
             )
         if self._diagnostic_sink is None:
             return
-        self._diagnostic_sink(
-            SelfCaptureDiagnostic(
-                event=event,
-                generation=generation,
-                state=self._state,
-                provider_id=self._config.provider_id if self._config is not None else None,
-                reason=reason,
-                detail=detail,
-                failure_code=failure_code,
-                failure_type=failure_type,
-                failure_stage=failure_stage,
-                failure_diagnostics=failure_diagnostics,
-                recognition_reason=recognition_reason,
-                utterance_id=(
-                    terminal.identity.segment.segment_id if terminal is not None else None
-                ),
-                epoch=terminal.identity.provider_epoch_id if terminal is not None else None,
-                turn=terminal.identity.provider_turn_id if terminal is not None else None,
-                activation_generation=(
-                    terminal.identity.segment.activation_generation
-                    if terminal is not None
-                    else None
-                ),
-                desired_active_before=(
-                    self._desired_active
-                    if desired_active_before is None and event is SelfCaptureDiagnosticEvent.FAILURE
-                    else desired_active_before
-                ),
-                desired_active_after=(
-                    self._desired_active
-                    if desired_active_after is None and event is SelfCaptureDiagnosticEvent.FAILURE
-                    else desired_active_after
-                ),
-                action=action,
-                target_state=(
-                    self._state
-                    if target_state is None and event is SelfCaptureDiagnosticEvent.FAILURE
-                    else target_state
-                ),
-            )
+        diagnostic = SelfCaptureDiagnostic(
+            event=event,
+            generation=generation,
+            state=self._state,
+            provider_id=self._config.provider_id if self._config is not None else None,
+            reason=reason,
+            detail=detail,
+            failure_code=failure_code,
+            failure_type=failure_type,
+            failure_stage=failure_stage,
+            failure_diagnostics=failure_diagnostics,
+            recognition_reason=recognition_reason,
+            utterance_id=(terminal.identity.segment.segment_id if terminal is not None else None),
+            epoch=terminal.identity.provider_epoch_id if terminal is not None else None,
+            turn=terminal.identity.provider_turn_id if terminal is not None else None,
+            activation_generation=(
+                terminal.identity.segment.activation_generation if terminal is not None else None
+            ),
+            desired_active_before=(
+                self._desired_active
+                if desired_active_before is None and event is SelfCaptureDiagnosticEvent.FAILURE
+                else desired_active_before
+            ),
+            desired_active_after=(
+                self._desired_active
+                if desired_active_after is None and event is SelfCaptureDiagnosticEvent.FAILURE
+                else desired_active_after
+            ),
+            action=action,
+            target_state=(
+                self._state
+                if target_state is None and event is SelfCaptureDiagnosticEvent.FAILURE
+                else target_state
+            ),
         )
+        try:
+            self._diagnostic_sink(diagnostic)
+        except Exception as exc:
+            self._record_delivery_failure(exc)
 
 
 __all__ = ["SelfCaptureSessionOwner"]

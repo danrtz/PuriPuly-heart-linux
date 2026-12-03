@@ -22,11 +22,11 @@ if [[ ! -x .venv/bin/python ]]; then
     "$task_python" -m venv .venv
 fi
 .venv/bin/python -c 'import sys; assert sys.version_info[:2] == (3, 14), "The checkout virtual environment must use Python 3.14"'
-.venv/bin/python -m pip install -e .
+.venv/bin/python -m pip install -e . extensions/puri_scroll/wheels/puri_scroll-0.2.0-py3-none-any.whl
 if (( ! skip_native )); then
     scripts/linux/build-native.sh
 fi
-for native in build/desktop/libpuripuly-gtk-rgba.so build/asr_worker/PuriPulyHeartASRWorker build/overlay/PuriPulyHeartOverlay build/llama.cpp/llama.cpp-b11537/cpu/llama-server build/llama.cpp/llama.cpp-b11537/vulkan/llama-server; do
+for native in build/desktop/libpuripuly-gtk-rgba.so build/asr_worker/PuriPulyHeartASRWorker build/overlay/PuriPulyHeartOverlay build/llama.cpp/llama.cpp-b12774/cpu/llama-server build/llama.cpp/llama.cpp-b12774/vulkan/llama-server; do
     if [[ ! -x "$native" ]]; then
         printf 'Missing native runtime: %s. Run scripts/linux/build-native.sh.\n' "$native" >&2
         exit 1

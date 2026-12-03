@@ -15,7 +15,7 @@ pytestmark = pytest.mark.skipif(os.name != "posix", reason="Linux filesystem beh
 def test_append_changes_ctime_but_keeps_tail_position(tmp_path):
     path = tmp_path / "output_log_2026-10-02_10-00-00.txt"
     path.write_text("first\n")
-    tailer = VrchatSceneLogTailer(tmp_path)
+    tailer = VrchatSceneLogTailer(tmp_path, project_line=lambda line: line)
     assert tailer.begin_replay(path) == ["first"]
     with path.open("a") as output:
         output.write("日本語\n")

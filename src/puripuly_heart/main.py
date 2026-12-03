@@ -4,10 +4,16 @@ import argparse
 import asyncio
 import contextlib
 import logging
+import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+
+from puripuly_heart.core.diagnostics import emit_failure, exception_diagnostics
+from puripuly_heart.core.messages import ErrorDiagnostics
 from puripuly_heart.runtime_layout import current_runtime_layout
 
 if TYPE_CHECKING:
@@ -15,6 +21,31 @@ if TYPE_CHECKING:
     from puripuly_heart.core.runtime_logging import RuntimeLoggingSinks
 
 logger = logging.getLogger(__name__)
+
+
+def _launcher_failure(operation: str, error: BaseException) -> ErrorDiagnostics:
+    diagnostics = exception_diagnostics(
+        error,
+        component="gui_launcher",
+        operation=operation,
+        code={
+            "gui_startup": "gui_startup_failed",
+            "gui_runtime": "gui_runtime_failed",
+            "gui_cleanup": "gui_cleanup_failed",
+        }[operation],
+    )
+    error.failure_diagnostics = diagnostics
+    emit_failure(logger, diagnostics, stage=operation)
+    return diagnostics
+
+
+def _launcher_cleanup_failure(error: Exception, primary: BaseException | None) -> None:
+    diagnostics = _launcher_failure("gui_cleanup", error)
+    if primary is not None:
+        original = getattr(primary, "failure_diagnostics", None)
+        if not isinstance(original, ErrorDiagnostics):
+            original = _launcher_failure("gui_runtime", primary)
+        primary.failure_diagnostics = replace(original, causes=(*original.causes, diagnostics))
 
 
 def configure_main_logging(*, log_dir: Path | None = None):
@@ -61,19 +92,6 @@ def build_parser() -> argparse.ArgumentParser:
         "run-desktop-overlay-preview",
         help="Run the desktop Flet overlay preview",
     )
-    desktop_repro = sub.add_parser(
-        "run-desktop-overlay-repro",
-        help="Run Desktop overlay diagnostic repro",
-    )
-    desktop_repro.add_argument("--cycles", type=int, default=100)
-    desktop_repro.add_argument("--dwell-ms", type=int, default=150)
-    desktop_repro.add_argument("--output-dir", type=Path, required=True)
-    verify_desktop_repro = sub.add_parser(
-        "verify-desktop-overlay-repro",
-        help="Verify Desktop overlay repro artifacts",
-    )
-    verify_desktop_repro.add_argument("--output-dir", type=Path, required=True)
-
     sub.add_parser(
         "local-sherpa-runtime-check",
         help="Verify the Local sherpa Windows runtime DLL directory",
@@ -168,7 +186,7 @@ def run_hf_xet_runtime_check() -> int:
 
     import hf_xet
 
-    if version("huggingface-hub") != "2.3.0" or version("hf-xet") != "1.7.0":
+    if version("huggingface-hub") != "2.3.0" or version("hf-xet") != "1.7.1":
         raise RuntimeError("unexpected packaged Hugging Face runtime versions")
     if not any(
         Path(hf_xet.__file__).with_name("hf_xet" + suffix).is_file()
@@ -222,10 +240,50 @@ def _run_gui(
     debug_ui_preview: bool,
     runtime_logging_sinks: RuntimeLoggingSinks,
 ) -> int:
+    from puripuly_heart.core.control_instance import InstanceAlreadyRunning, acquire
+
+    try:
+        lease = acquire(config_path)
+    except InstanceAlreadyRunning:
+        from puripuly_heart.core.runtime.logging import emit_basic_log
+        from puripuly_heart.ui.running_instance import notify_running_instance
+
+        outcome = notify_running_instance()
+        emit_basic_log(
+            logger,
+            "Another application window already owns these settings · Outcome %s",
+            outcome,
+        )
+        return 0
+    try:
+        return _run_gui_with_lease(
+            config_path,
+            lease,
+            debug_ui_preview=debug_ui_preview,
+            runtime_logging_sinks=runtime_logging_sinks,
+        )
+    finally:
+        primary = sys.exception()
+        try:
+            lease.close()
+        except Exception as exc:
+            _launcher_cleanup_failure(exc, primary)
+            if primary is None:
+                raise
+
+
+def _run_gui_with_lease(
+    config_path: Path,
+    lease: Any,
+    *,
+    debug_ui_preview: bool,
+    runtime_logging_sinks: RuntimeLoggingSinks,
+) -> int:
     ft, vrchat_osc_presence_adapter, compose_ui_application, main_gui, assets_dir = (
         _load_gui_runtime()
     )
-    native_embedded = current_runtime_layout().host_kind == "native"
+    layout = current_runtime_layout()
+    native_embedded = layout.host_kind == "native"
     view_process_owner = None
     patch_hidden_view_launcher = None
     if not native_embedded:
@@ -247,20 +305,13 @@ def _run_gui(
             return await main_gui(
                 page,
                 config_path=config_path,
-                application_factory=gui_control_factory(compose_ui_application),
+                application_factory=gui_control_factory(compose_ui_application, lease),
                 debug_ui_preview=debug_ui_preview,
                 runtime_logging_sinks=runtime_logging_sinks,
                 vrchat_osc_presence=vrchat_osc_presence,
             )
         except Exception as exc:
-            from puripuly_heart.core.runtime_logging import emit_basic_log
-
-            emit_basic_log(
-                logger,
-                "The application window failed to start · Cause %s",
-                type(exc).__name__,
-                level=logging.ERROR,
-            )
+            _launcher_failure("gui_startup", exc)
             raise
 
     try:
@@ -272,29 +323,29 @@ def _run_gui(
             )
         else:
             assert patch_hidden_view_launcher is not None
-            with patch_hidden_view_launcher(process_owner=view_process_owner):
+            with patch_hidden_view_launcher(
+                process_owner=view_process_owner,
+                dev_source_root=layout.app_resource_root if sys.platform == "win32" else None,
+            ):
                 ft.run(
                     main=_target,
                     assets_dir=str(assets_dir()),
                     view=ft.AppView.FLET_APP_HIDDEN,
                 )
     except Exception as exc:
-        from puripuly_heart.core.runtime_logging import emit_basic_log
-
-        emit_basic_log(
-            logger,
-            "The application window stopped after a runtime failure · Cause %s",
-            type(exc).__name__,
-            level=logging.ERROR,
-        )
+        _launcher_failure("gui_runtime", exc)
         if view_process_owner is not None:
             try:
                 asyncio.run(view_process_owner.close())
-            except Exception:
-                logger.exception("The Flet desktop view cleanup also failed")
+            except Exception as cleanup_error:
+                _launcher_cleanup_failure(cleanup_error, exc)
         raise
     if view_process_owner is not None:
-        asyncio.run(view_process_owner.close())
+        try:
+            asyncio.run(view_process_owner.close())
+        except Exception as exc:
+            _launcher_cleanup_failure(exc, None)
+            raise
     return 0
 
 
@@ -310,18 +361,6 @@ def _run_desktop_overlay_preview() -> int:
     return desktop_overlay_main(["--preview"])
 
 
-def _run_desktop_overlay_repro(*, cycles: int, dwell_ms: int, output_dir: Path) -> int:
-    from puripuly_heart.ui.desktop_overlay_repro import run_desktop_overlay_repro
-
-    return run_desktop_overlay_repro(cycles=cycles, dwell_ms=dwell_ms, output_dir=output_dir)
-
-
-def _verify_desktop_overlay_repro(*, output_dir: Path) -> int:
-    from puripuly_heart.core.desktop_overlay_repro_artifacts import verify_desktop_overlay_repro
-
-    return verify_desktop_overlay_repro(output_dir=output_dir)
-
-
 def _load_settings_or_default(
     path: Path,
 ) -> AppSettingsVNext:
@@ -331,9 +370,18 @@ def _load_settings_or_default(
     if path.exists():
         result = load_vnext_settings(path)
         if result.settings is None:
-            raise RuntimeError(
-                result.error.message if result.error is not None else str(result.status)
-            )
+            error = RuntimeError("Settings could not be loaded")
+            if result.error is not None:
+                error.failure_diagnostics = result.error.diagnostics
+                if isinstance(error.failure_diagnostics, ErrorDiagnostics):
+                    error.failure_diagnostics = replace(
+                        error.failure_diagnostics,
+                        causes=(
+                            *error.failure_diagnostics.causes,
+                            *result.error.secondary_diagnostics,
+                        ),
+                    )
+            raise error
         return result.settings
 
     return new_settings_for_first_run()
@@ -400,14 +448,6 @@ def main(argv: list[str] | None = None) -> int:
             request_path=args.request_file,
             event_path=args.event_file,
         )
-    if args.command == "run-desktop-overlay-repro":
-        return _run_desktop_overlay_repro(
-            cycles=args.cycles,
-            dwell_ms=args.dwell_ms,
-            output_dir=args.output_dir,
-        )
-    if args.command == "verify-desktop-overlay-repro":
-        return _verify_desktop_overlay_repro(output_dir=args.output_dir)
     if args.command == "installer-telemetry-preference":
         settings_config_path, _ = _settings_config_path(args)
         return _run_installer_telemetry_preference(settings_config_path, args.action)
@@ -490,7 +530,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return 2
     finally:
-        logging_sinks.close(force=True)
+        primary = sys.exception()
+        try:
+            logging_sinks.close(force=True)
+        except Exception as exc:
+            _launcher_cleanup_failure(exc, primary)
+            if primary is None:
+                raise
 
 
 if __name__ == "__main__":

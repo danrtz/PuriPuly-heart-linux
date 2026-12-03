@@ -20,6 +20,9 @@ _DEFINITIONS = {
     "locale": ("settings.section.ui", "locale", "general"),
     "clipboard.enabled": ("settings.clipboard_auto_translate", "boolean", "general"),
     "performance.high_priority.enabled": ("settings.high_priority", "boolean", "general"),
+    "photo.enabled": ("settings.photo.enabled.title", "boolean", "photo"),
+    "photo.route": ("settings.photo.route.title", "photo_route", "photo"),
+    "photo.delete_translated": ("settings.photo.delete_translated.title", "boolean", "photo"),
     "chatbox.source.enabled": ("settings.chatbox_include_source", "chatbox", "general"),
     "chatbox.activation_notice.enabled": ("settings.activation_notice.title", "boolean", "general"),
     "vrc_mic_intercept.enabled": ("settings.vrc_mic_intercept", "boolean", "general"),
@@ -27,6 +30,11 @@ _DEFINITIONS = {
     "overlay.translation.enabled": ("settings.overlay.show_translation", "boolean", "overlay"),
     "overlay.peer_original.enabled": ("settings.overlay.show_peer_original", "boolean", "overlay"),
     "overlay.furigana.enabled": ("settings.overlay.furigana", "boolean", "overlay"),
+    "overlay.vr_compatibility_mode": (
+        "settings.overlay.target.steamvr_compatibility",
+        "boolean",
+        "overlay",
+    ),
     "overlay.background_alpha": (
         "settings.overlay.desktop.background_alpha.title",
         "transparency",
@@ -50,7 +58,7 @@ _DEFINITIONS = {
         "milliseconds",
         "general",
     ),
-    "peer_expected_languages": ("settings.peer_auto_languages.title", "languages", "prompt"),
+    "peer_expected_languages": ("settings.peer_auto_languages.title", "languages", "api"),
     "stt.gpu_device_id": ("settings.gpu_device.asr", "gpu", "api"),
     "translation.gpu_device_id": ("settings.gpu_device.llm", "gpu", "api"),
     "translation.qwen.region": ("settings.qwen_region", "region", "api"),
@@ -63,12 +71,22 @@ _DEFINITIONS = {
     "stt.custom.endpoint": ("settings.custom_stt.endpoint", "private", "api"),
     "stt.custom.model": ("settings.custom_stt.model", "private", "api"),
     "stt.custom.extra_json": ("settings.custom_stt.extra", "private", "api"),
-    "stt.soniox.enable_speaker_diarization": (
-        "settings.soniox_speaker_diarization",
+    "stt.custom.realtime_profile": (
+        "settings.custom_stt.realtime_profile",
+        "realtime_profile",
+        "api",
+    ),
+    "stt.elevenlabs_scribe.enable_speaker_diarization": (
+        "settings.speaker_diarization",
         "boolean",
         "api",
     ),
-    "prompts.system_prompt_override": ("settings.section.persona", "private", "prompt"),
+    "stt.soniox.enable_speaker_diarization": (
+        "settings.speaker_diarization",
+        "boolean",
+        "api",
+    ),
+    "prompts.system_prompt_override": ("settings.section.persona", "private", "api"),
     "stt.provider": ("settings.section.stt", "provider", "api"),
     "peer_stt.provider": ("settings.section.peer_stt", "provider", "api"),
     "stt.cloud_free_tier_providers": ("settings.cloud_free_tier", "providers", "api"),
@@ -79,9 +97,9 @@ _DEFINITIONS = {
     "translation.connection": ("settings.translation_connection", "connection", "api"),
     "translation.connection_history": ("settings.translation_connection", "connections", "api"),
     "translation.previous_llm_model": ("settings.section.translation", "provider", "api"),
-    "prompts.value": ("settings.section.persona", "private", "prompt"),
+    "prompts.value": ("settings.section.persona", "private", "api"),
     "osc.connection": ("settings.osc.connection.title", "osc", "general"),
-    "custom_vocabulary": ("settings.section.custom_vocabulary", "private", "prompt"),
+    "custom_vocabulary": ("settings.section.custom_vocabulary", "private", "api"),
     "languages": ("settings.presentation.languages", "language_group", "general"),
     "telemetry.enabled": ("settings.telemetry.title", "boolean", "general"),
     "audio": ("settings.section.microphone_audio", "device", "general"),
@@ -105,6 +123,9 @@ _CANONICAL_PATHS = {
     "locale": "ui.locale",
     "clipboard.enabled": "clipboard.auto_translate_enabled",
     "performance.high_priority.enabled": "performance.high_priority",
+    "photo.enabled": "photo.enabled",
+    "photo.route": "photo.route",
+    "photo.delete_translated": "photo.delete_translated",
     "chatbox.source.enabled": "osc.chatbox_include_source",
     "chatbox.activation_notice.enabled": "osc.activation_notice_enabled",
     "vrc_mic_intercept.enabled": "osc.vrc_mic_intercept",
@@ -112,6 +133,7 @@ _CANONICAL_PATHS = {
     "overlay.translation.enabled": "overlay.show_translation",
     "overlay.peer_original.enabled": "overlay.show_peer_original",
     "overlay.furigana.enabled": "overlay.japanese_furigana",
+    "overlay.vr_compatibility_mode": "overlay.vr_compatibility_mode",
     "overlay.background_alpha": "overlay.desktop_flet.visual.background_alpha",
     "overlay.swap_caption_languages": "overlay.desktop_flet.swap_caption_languages",
     "overlay.desktop_size": "overlay.desktop_flet.size_preset",
@@ -124,6 +146,9 @@ _CANONICAL_PATHS = {
     "local_llm.extra_body_json": "local_llm.extra_body",
     "stt.custom.extra_json": "stt.custom.extra",
     "prompts.system_prompt_override": "prompts.system_prompt_override",
+    "stt.elevenlabs_scribe.enable_speaker_diarization": (
+        "stt.elevenlabs_scribe.enable_speaker_diarization"
+    ),
     "stt.soniox.enable_speaker_diarization": "stt.soniox.enable_speaker_diarization",
 }
 for _field in (
@@ -137,6 +162,7 @@ for _field in (
     "local_llm.model",
     "stt.custom.endpoint",
     "stt.custom.model",
+    "stt.custom.realtime_profile",
     "stt.provider",
     "peer_stt.provider",
     "stt.cloud_free_tier_providers",
@@ -324,9 +350,11 @@ def setting_value_text(
         "provider": "provider",
         "locale": "locale",
         "overlay": "settings.overlay.target",
+        "photo_route": "settings.photo.route",
         "size": "settings.overlay.desktop.size.option",
         "connection": "settings.translation_connection",
         "region": "region",
+        "realtime_profile": "settings.custom_stt.realtime_profile",
     }
     if kind in prefixes:
         return _translated(f"{prefixes[kind]}.{text}", text, localize)

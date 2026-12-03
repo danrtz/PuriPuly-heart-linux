@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from typing import Protocol, cast
 from uuid import UUID
+from weakref import WeakSet
 
 from puripuly_heart.core.clock import Clock
 from puripuly_heart.core.orchestrator.configuration import (
@@ -38,6 +39,7 @@ from puripuly_heart.core.overlay.sink import (
     OverlayEventUnion,
     OverlayPublicationScope,
     OverlaySink,
+    PeerPreviewLifetime,
 )
 from puripuly_heart.core.overlay.state import ActiveSelfOverlayMetadata
 from puripuly_heart.core.runtime.output import OutputPublicationResult, OutputRuntime
@@ -98,6 +100,7 @@ class TranslationUiMessage:
     presentation_is_current: Callable[[], bool] | None = field(
         default=None, repr=False, compare=False
     )
+    transcript_language: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -294,6 +297,9 @@ class TranslationUiMessageQueue:
     _completed_order: deque[tuple[int, str]] = field(default_factory=deque, init=False)
     _peer_parent_identities: dict[tuple[int, UUID], int] = field(default_factory=dict, init=False)
     _peer_parent_identity_order: deque[tuple[int, UUID]] = field(default_factory=deque, init=False)
+    _observed_failed_workers: WeakSet[asyncio.Task[None]] = field(
+        default_factory=WeakSet, init=False, repr=False
+    )
     _active_generation: int | None = field(default=None, init=False)
     _latest_source_order: int = field(default=-1, init=False)
     _closed: bool = field(default=False, init=False)
@@ -598,6 +604,7 @@ class TranslationUiMessageQueue:
             self._self_worker.add_done_callback(self._finish_self_writer)
 
     def _finish_self_writer(self, worker: asyncio.Task[None]) -> None:
+        self._observe_writer_completion(worker, channel="self")
         if self._self_worker is worker:
             self._active_self_event = None
             self._self_worker = None
@@ -616,8 +623,8 @@ class TranslationUiMessageQueue:
                     continue
                 try:
                     await asyncio.wait_for(self.queue.put(event), timeout=self.write_timeout_s)
-                except TimeoutError:
-                    self._record_self(event, "destination_write_timeout")
+                except TimeoutError as exc:
+                    self._record_self(event, "destination_write_timeout", exception=exc)
                 except asyncio.CancelledError:
                     authority = cast(_UiDeliveryAuthority, event.delivery_authority)
                     reason = (
@@ -631,8 +638,8 @@ class TranslationUiMessageQueue:
                     )
                     self._record_self(event, reason)
                     raise
-                except Exception:
-                    self._record_self(event, "destination_publish_failed")
+                except Exception as exc:
+                    self._record_self(event, "destination_publish_failed", exception=exc)
                 else:
                     self._record_self(event, "ui_queue_submitted")
                 finally:
@@ -641,7 +648,9 @@ class TranslationUiMessageQueue:
             if self._self_worker is asyncio.current_task():
                 self._active_self_event = None
 
-    def _record_self(self, event: UIEvent, reason: str) -> OutputPublicationResult:
+    def _record_self(
+        self, event: UIEvent, reason: str, *, exception: BaseException | None = None
+    ) -> OutputPublicationResult:
         accepted = reason in {"accepted_handoff", "ui_queue_submitted"}
         authority = cast(_UiDeliveryAuthority, event.delivery_authority)
         return self.output_runtime.record_ui_publication(
@@ -659,6 +668,7 @@ class TranslationUiMessageQueue:
             ui_queue_submitted=reason == "ui_queue_submitted",
             operation_id=event.operation_id,
             request_id=event.request_id,
+            exception=exception,
         )
 
     def _ensure_peer_writer(self) -> None:
@@ -667,6 +677,7 @@ class TranslationUiMessageQueue:
             self._peer_worker.add_done_callback(self._finish_peer_writer)
 
     def _finish_peer_writer(self, worker: asyncio.Task[None]) -> None:
+        self._observe_writer_completion(worker, channel="peer")
         if self._peer_worker is worker:
             self._active_peer_batch = None
             self._writer_cancel_reason = None
@@ -698,12 +709,13 @@ class TranslationUiMessageQueue:
                             self.queue.put(event),
                             timeout=self.write_timeout_s,
                         )
-                    except TimeoutError:
+                    except TimeoutError as exc:
                         self._reject_event(
                             batch,
                             event,
                             publication_id,
                             "destination_write_timeout",
+                            exception=exc,
                         )
                     except asyncio.CancelledError:
                         reason = self._writer_cancel_reason or "output_runtime_closing"
@@ -717,9 +729,13 @@ class TranslationUiMessageQueue:
                             )
                         batch.events.clear()
                         raise
-                    except Exception:
+                    except Exception as exc:
                         self._reject_event(
-                            batch, event, publication_id, "destination_publish_failed"
+                            batch,
+                            event,
+                            publication_id,
+                            "destination_publish_failed",
+                            exception=exc,
                         )
                     else:
                         self._complete_key(batch.publication_generation, publication_id)
@@ -847,6 +863,8 @@ class TranslationUiMessageQueue:
         event: UIEvent,
         publication_id: str,
         reason: str,
+        *,
+        exception: BaseException | None = None,
     ) -> None:
         self._in_flight_keys.discard((batch.publication_generation, publication_id))
         self._record(
@@ -857,6 +875,7 @@ class TranslationUiMessageQueue:
             source_order=batch.source_order,
             status=OUTPUT_ROUTING_DECISION_SKIPPED,
             reason=reason,
+            exception=exception,
         )
 
     def _complete_key(self, generation: int, publication_id: str) -> None:
@@ -881,6 +900,7 @@ class TranslationUiMessageQueue:
         reason: str,
         accepted_handoff: bool = False,
         ui_queue_submitted: bool = False,
+        exception: BaseException | None = None,
     ) -> OutputPublicationResult:
         return self.output_runtime.record_ui_publication(
             channel="peer",
@@ -895,6 +915,30 @@ class TranslationUiMessageQueue:
             ui_queue_submitted=ui_queue_submitted,
             operation_id=event.operation_id,
             request_id=event.request_id,
+            exception=exception,
+        )
+
+    def _observe_writer_completion(self, worker: asyncio.Task[None], *, channel: str) -> None:
+        if worker in self._observed_failed_workers:
+            return
+        if worker.cancelled():
+            return
+        exception = worker.exception()
+        if exception is None:
+            return
+        self._observed_failed_workers.add(worker)
+        self.output_runtime.record_ui_publication(
+            channel=channel,
+            status=OUTPUT_ROUTING_DECISION_SKIPPED,
+            publication_id=f"{channel}-ui-writer",
+            reason="destination_publish_failed",
+            publication_generation=None,
+            source_order=None,
+            parent_utterance_id=None,
+            event_type=UIEventType.ERROR.value,
+            accepted_handoff=False,
+            ui_queue_submitted=False,
+            exception=exception,
         )
 
     @staticmethod
@@ -950,6 +994,7 @@ class TranslationOutputProjectionOwner:
     )
     _self_caption_order: tuple[int, int] | None = None
     _self_caption_retired: OrderedDict[tuple[int, UUID], None] = field(default_factory=OrderedDict)
+    _early_peer_overlays: set[tuple[UUID, int]] = field(default_factory=set)
 
     def __post_init__(self) -> None:
         if self.self_turn_tombstone_capacity < 1:
@@ -1188,6 +1233,94 @@ class TranslationOutputProjectionOwner:
             destination_targets=destination_targets,
         )
 
+    def peer_overlay_was_projected(self, parent_id: UUID, sequence: int) -> bool:
+        return (parent_id, sequence) in self._early_peer_overlays
+
+    async def project_peer_overlay(
+        self,
+        submission: TranslationOutputSubmission,
+        *,
+        early: bool = False,
+        cancellation_requested: Callable[[], bool] | None = None,
+        peer_preview_is_current: Callable[[], bool] | None = None,
+        peer_preview_lifetime: PeerPreviewLifetime | None = None,
+    ) -> None:
+        if submission.peer_caption_revision > 0:
+            if cancellation_requested is not None and cancellation_requested():
+                raise asyncio.CancelledError
+            await self._project_peer_caption_overlay(
+                submission,
+                peer_preview_is_current=peer_preview_is_current,
+                peer_preview_lifetime=peer_preview_lifetime,
+            )
+            return
+        key = (submission.parent_utterance_id, submission.sequence)
+        if not early and key in self._early_peer_overlays:
+            self._early_peer_overlays.remove(key)
+            return
+        if not self.has_overlay_destination or submission.channel != "peer":
+            return
+        if (
+            submission.outcome == "failed"
+            and submission.failure_code == "stale_provider_completion"
+        ):
+            return
+        if cancellation_requested is not None and cancellation_requested():
+            raise asyncio.CancelledError
+        if early:
+            self._early_peer_overlays.add(key)
+        configuration = submission.config_snapshot.value
+        source_language = self._source_language_for("peer", configuration)
+        target_language = self._target_language_for("peer", configuration)
+        output_scope = self._overlay_publication_scope(submission)
+        translation = submission.translation
+        if submission.outcome == "translated" and translation is not None:
+            await self.emit_translation(
+                TranslationOverlayProjection(
+                    translation=translation,
+                    source_text=translation.source_text,
+                    source_language=self._language_or_fallback(
+                        translation.source_language, source_language
+                    ),
+                    target_language=self._language_or_fallback(
+                        translation.target_language, target_language
+                    ),
+                    applied_context_mode=submission.applied_context_mode,
+                    record_peer_first_emit=True,
+                    publication_generation=submission.publication_generation,
+                    source_order=submission.source_order,
+                    output_scope=output_scope,
+                )
+            )
+            await self.close_overlay_utterance(
+                utterance_id=submission.child_utterance_id,
+                channel="peer",
+                is_final=True,
+                publication_generation=submission.publication_generation,
+                source_order=submission.source_order,
+                finalize_latency=False,
+                output_scope=output_scope,
+            )
+        elif submission.outcome in {"source_only", "failed"}:
+            await self.project_peer_source_only(
+                transcript=Transcript(
+                    utterance_id=submission.child_utterance_id,
+                    text=submission.source_text,
+                    is_final=True,
+                    created_at=self.clock.now(),
+                    channel="peer",
+                    publication_generation=submission.publication_generation,
+                    source_order=submission.source_order,
+                ),
+                source_language=source_language,
+                target_language=target_language,
+                close_is_final=submission.outcome == "source_only",
+                finalize_latency=submission.outcome == "source_only"
+                or not configuration.fallback_transcript_only,
+                speaker_assignment=submission.speaker_assignment,
+                output_scope=output_scope,
+            )
+
     async def await_translation_parent_output(
         self,
         submission: TranslationOutputSubmission,
@@ -1233,6 +1366,7 @@ class TranslationOutputProjectionOwner:
         dual_target_self: bool,
         destinations: frozenset[str] | set[str] | None = None,
     ) -> None:
+        self._early_peer_overlays.discard((parent_utterance_id, sequence))
         destination_indexes = self._translation_destination_indexes(
             sequence=sequence,
             target_index=target_index,
@@ -1608,6 +1742,8 @@ class TranslationOutputProjectionOwner:
             operation_id=message.operation_id,
             request_id=message.request_id,
             peer_caption_revision=message.peer_caption_revision,
+            transcript_language=message.transcript_language,
+            parent_utterance_id=message.parent_utterance_id,
         )
         if (
             scoped_peer_event
@@ -2435,13 +2571,15 @@ class TranslationOutputProjectionOwner:
             request_id=submission.request_id,
         )
 
-    async def project_peer_caption(self, submission: TranslationOutputSubmission) -> None:
-        if submission.channel != "peer" or submission.peer_caption_revision < 1:
-            raise ValueError("Peer caption publication requires revision identity")
+    async def _project_peer_caption_overlay(
+        self,
+        submission: TranslationOutputSubmission,
+        *,
+        peer_preview_is_current: Callable[[], bool] | None,
+        peer_preview_lifetime: PeerPreviewLifetime | None,
+    ) -> None:
         preview = submission.peer_request_kind == "preview"
         translation = submission.translation
-        if not preview and submission.source_text.strip():
-            self._record_conversation_submission(submission)
         if translation is not None or not preview:
             if self.has_overlay_destination:
                 self.diagnostics.retain_latency_until_output("peer", submission.child_utterance_id)
@@ -2452,30 +2590,52 @@ class TranslationOutputProjectionOwner:
                 if preview
                 else self.overlay_event_adapter.translation_final
             )
+            event = adapter(
+                utterance_id=submission.child_utterance_id,
+                channel="peer",
+                text=translation.text if translation is not None else "",
+                source_text=submission.source_text,
+                source_language=(
+                    translation.source_language
+                    if translation is not None and translation.source_language
+                    else submission.source_language or ""
+                ),
+                target_language=submission.target_language,
+                applied_context_mode=submission.applied_context_mode,
+                peer_caption_revision=submission.peer_caption_revision,
+                peer_superseded_unit_ids=submission.peer_superseded_unit_ids,
+                **(
+                    self._translation_metadata(translation)
+                    if translation is not None
+                    else {"speaker_assignment": submission.speaker_assignment}
+                ),
+            )
             await self.publish_overlay_event(
-                adapter(
-                    utterance_id=submission.child_utterance_id,
-                    channel="peer",
-                    text=translation.text if translation is not None else "",
-                    source_text=submission.source_text,
-                    source_language=(
-                        translation.source_language
-                        if translation is not None and translation.source_language
-                        else submission.source_language or ""
-                    ),
-                    target_language=submission.target_language,
-                    applied_context_mode=submission.applied_context_mode,
-                    peer_caption_revision=submission.peer_caption_revision,
-                    peer_superseded_unit_ids=submission.peer_superseded_unit_ids,
-                    **(
-                        self._translation_metadata(translation)
-                        if translation is not None
-                        else {"speaker_assignment": submission.speaker_assignment}
-                    ),
+                replace(
+                    event,
+                    peer_lineage_revision=submission.peer_lineage_revision,
+                    peer_preview_is_current=peer_preview_is_current,
+                    peer_preview_lifetime=peer_preview_lifetime,
                 ),
                 publication_generation=submission.publication_generation,
                 source_order=submission.source_order,
             )
+
+    async def project_peer_caption(
+        self,
+        submission: TranslationOutputSubmission,
+        *,
+        overlay_projected: bool = False,
+        peer_preview_lifetime: PeerPreviewLifetime | None = None,
+    ) -> None:
+        if submission.channel != "peer" or submission.peer_caption_revision < 1:
+            raise ValueError("Peer caption publication requires revision identity")
+        preview = submission.peer_request_kind == "preview"
+        translation = submission.translation
+        if not preview and submission.source_text.strip():
+            self._record_conversation_submission(submission)
+        if not overlay_projected:
+            await self.project_peer_overlay(submission, peer_preview_lifetime=peer_preview_lifetime)
         if not preview and submission.source_text.strip():
             transcript = Transcript(
                 utterance_id=submission.child_utterance_id,
@@ -2491,6 +2651,9 @@ class TranslationOutputProjectionOwner:
                     utterance_id=submission.child_utterance_id,
                     payload=transcript,
                     source="Peer",
+                    transcript_language=self.conversation_source_language(
+                        "peer", submission.source_language, submission.config_snapshot.value
+                    ),
                     peer_caption_revision=submission.peer_caption_revision,
                 )
             )
@@ -2537,23 +2700,7 @@ class TranslationOutputProjectionOwner:
 
         if submission.outcome == "source_only":
             if channel == "peer":
-                await self.project_peer_source_only(
-                    transcript=Transcript(
-                        utterance_id=utterance_id,
-                        text=submission.source_text,
-                        is_final=True,
-                        created_at=self.clock.now(),
-                        channel="peer",
-                        publication_generation=submission.publication_generation,
-                        source_order=submission.source_order,
-                    ),
-                    source_language=source_language,
-                    target_language=target_language,
-                    close_is_final=True,
-                    finalize_latency=True,
-                    speaker_assignment=submission.speaker_assignment,
-                    output_scope=output_scope,
-                )
+                await self.project_peer_overlay(submission)
                 await self.publish_peer_chatbox_denial(utterance_id)
             elif dual_target_self:
                 if (
@@ -2649,9 +2796,6 @@ class TranslationOutputProjectionOwner:
                 return TranslationResultProjectionReceipt(True)
 
             fallback_to_chatbox = configuration.fallback_transcript_only and publish_to_chatbox
-            denied_fallback_to_chatbox = (
-                configuration.fallback_transcript_only and deny_peer_chatbox_attempt
-            )
             if channel == "self":
                 await self.close_overlay_utterance(
                     utterance_id=utterance_id,
@@ -2661,23 +2805,7 @@ class TranslationOutputProjectionOwner:
                     output_scope=output_scope,
                 )
             else:
-                await self.project_peer_source_only(
-                    transcript=Transcript(
-                        utterance_id=utterance_id,
-                        text=submission.source_text,
-                        is_final=True,
-                        created_at=self.clock.now(),
-                        channel="peer",
-                        publication_generation=submission.publication_generation,
-                        source_order=submission.source_order,
-                    ),
-                    source_language=source_language,
-                    target_language=target_language,
-                    close_is_final=False,
-                    finalize_latency=not denied_fallback_to_chatbox,
-                    speaker_assignment=submission.speaker_assignment,
-                    output_scope=output_scope,
-                )
+                await self.project_peer_overlay(submission)
             if fallback_to_chatbox and await self._await_translation_destination(
                 submission,
                 admitted_destinations,
@@ -2711,35 +2839,8 @@ class TranslationOutputProjectionOwner:
             turn_generation=submission.turn_generation,
             turn_order=submission.turn_order,
         )
-        if channel == "peer" and self.has_overlay_destination:
-            await self.emit_translation(
-                TranslationOverlayProjection(
-                    translation=translation,
-                    source_text=translation.source_text,
-                    source_language=self._language_or_fallback(
-                        translation.source_language,
-                        source_language,
-                    ),
-                    target_language=self._language_or_fallback(
-                        translation.target_language,
-                        target_language,
-                    ),
-                    applied_context_mode=submission.applied_context_mode,
-                    record_peer_first_emit=True,
-                    publication_generation=submission.publication_generation,
-                    source_order=submission.source_order,
-                    output_scope=output_scope,
-                )
-            )
-            await self.close_overlay_utterance(
-                utterance_id=utterance_id,
-                channel=channel,
-                is_final=True,
-                publication_generation=submission.publication_generation,
-                source_order=submission.source_order,
-                finalize_latency=not (publish_to_chatbox or deny_peer_chatbox_attempt),
-                output_scope=output_scope,
-            )
+        if channel == "peer":
+            await self.project_peer_overlay(submission)
         self_turn_key = (submission.turn_generation, submission.turn_order)
         parent_utterance_id = submission.parent_utterance_id
         if channel != "self":
@@ -2772,6 +2873,7 @@ class TranslationOutputProjectionOwner:
                             utterance_id=utterance_id,
                             payload=translation,
                             source=submission.source,
+                            parent_utterance_id=submission.parent_utterance_id,
                             operation_id=submission.operation_id,
                             request_id=submission.request_id,
                             presentation_is_current=lambda: self._self_presentation_is_current(
@@ -2809,6 +2911,7 @@ class TranslationOutputProjectionOwner:
                     utterance_id=utterance_id,
                     payload=translation,
                     source=submission.source,
+                    parent_utterance_id=submission.parent_utterance_id,
                     operation_id=submission.operation_id,
                     request_id=submission.request_id,
                     presentation_is_current=lambda: self._self_presentation_is_current(
@@ -2917,7 +3020,7 @@ class TranslationOutputProjectionOwner:
             channel=child.channel,
             source_text=child.transcript.text,
             translation_text=None,
-            source_language=self._conversation_source_language(
+            source_language=self.conversation_source_language(
                 child.channel,
                 child.detected_language,
                 child.config_snapshot.value,
@@ -2954,15 +3057,16 @@ class TranslationOutputProjectionOwner:
             disposition = "overloaded"
         translation = submission.translation
         origin_wall_clock_ms = translation.origin_wall_clock_ms if translation is not None else None
+        configuration = submission.config_snapshot.value
         segment_index = self._conversation_segment_index(
             sequence=submission.sequence,
             channel=submission.channel,
-            configuration=submission.config_snapshot.value,
+            configuration=configuration,
         )
-        source_language = self._conversation_source_language(
+        source_language = self.conversation_source_language(
             submission.channel,
             submission.source_language,
-            submission.config_snapshot.value,
+            configuration,
         )
         self._record_conversation(
             utterance_id=submission.parent_utterance_id,
@@ -2984,6 +3088,8 @@ class TranslationOutputProjectionOwner:
             source_order=submission.source_order,
             origin_wall_clock_ms=origin_wall_clock_ms,
             peer_caption_revision=submission.peer_caption_revision,
+            peer_history_after=submission.peer_history_after,
+            peer_history_removals=submission.peer_history_removals,
         )
         self._record_request_context(
             utterance_id=submission.parent_utterance_id,
@@ -2998,7 +3104,12 @@ class TranslationOutputProjectionOwner:
             channel=submission.channel,
             source_text=None,
             translation_text=translation.text,
-            source_language=translation.source_language or source_language,
+            source_language=self.conversation_source_language(
+                submission.channel,
+                submission.source_language,
+                configuration,
+                translation_source_language=translation.source_language,
+            ),
             target_language=translation.target_language or submission.target_language,
             source=submission.source,
             turn_kind=submission.turn_kind or submission.channel,
@@ -3012,6 +3123,7 @@ class TranslationOutputProjectionOwner:
             source_order=submission.source_order,
             origin_wall_clock_ms=translation.origin_wall_clock_ms,
             peer_caption_revision=submission.peer_caption_revision,
+            peer_history_after=submission.peer_history_after,
         )
 
     @staticmethod
@@ -3047,6 +3159,8 @@ class TranslationOutputProjectionOwner:
         source_order: int | None,
         origin_wall_clock_ms: int | None,
         peer_caption_revision: int = 0,
+        peer_history_after: UUID | None = None,
+        peer_history_removals: tuple[UUID, ...] = (),
     ) -> None:
         runtime_logging = self.diagnostics.runtime_logging
         record = getattr(runtime_logging, "record_conversation_observation", None)
@@ -3069,6 +3183,10 @@ class TranslationOutputProjectionOwner:
             metadata["target_index"] = target_index
         if peer_caption_revision:
             metadata["peer_caption_revision"] = peer_caption_revision
+        if peer_history_after is not None:
+            metadata["peer_history_after"] = str(peer_history_after)
+        if peer_history_removals:
+            metadata["peer_history_removals"] = ",".join(map(str, peer_history_removals))
         record(
             utterance_id=str(utterance_id),
             speaker_channel=channel,
@@ -3225,16 +3343,23 @@ class TranslationOutputProjectionOwner:
         return fallback
 
     @classmethod
-    def _conversation_source_language(
+    def conversation_source_language(
         cls,
         channel: ChannelId,
         detected_language: str | None,
         configuration: TranslationRuntimeConfig,
+        *,
+        translation_source_language: str | None = None,
     ) -> str | None:
+        if channel == "peer" and configuration.peer_source_mode == "auto":
+            for language in (translation_source_language, detected_language):
+                if language is not None and language.strip() not in ("", "auto"):
+                    return language
+            return None
+        if translation_source_language:
+            return translation_source_language
         if detected_language is not None and detected_language.strip():
             return detected_language
-        if channel == "peer" and configuration.peer_source_mode == "auto":
-            return None
         return cls._source_language_for(channel, configuration)
 
     @staticmethod

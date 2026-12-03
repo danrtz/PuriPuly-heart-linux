@@ -11,11 +11,11 @@ from uuid import UUID
 import httpx
 
 from puripuly_heart.config.llm_profiles import (
-    OPENROUTER_MODEL_DEEPSEEK_V4_FLASH,
     OPENROUTER_MODEL_DEEPSEEK_V4_FLASH_41,
     OPENROUTER_MODEL_GPT_6_LUNA,
 )
 from puripuly_heart.core import network_clients
+from puripuly_heart.core.error_messages import provider_failure_report
 from puripuly_heart.core.llm.latency import current_attempt
 from puripuly_heart.core.observability import ProviderObservationPort
 from puripuly_heart.core.openrouter.authentication import OpenRouterAuthenticationError
@@ -185,78 +185,41 @@ def _build_provider_preferences(
     model: str | None = None,
     models: tuple[str, ...] = (),
 ) -> dict[str, object]:
-    if (
-        model == OPENROUTER_MODEL_DEEPSEEK_V4_FLASH
-        and provider_routing == OpenRouterProviderRouting.DEEPSEEK_V4_FLASH_CHINA
-    ):
-        return {
-            "only": ["baidu/fp8"],
-            "allow_fallbacks": False,
-        }
     if model == OPENROUTER_MODEL_DEEPSEEK_V4_FLASH_41:
         return {
-            "only": ["inference-net", "deepseek"],
+            "only": ["inference-net", "morph"],
             "allow_fallbacks": False,
-        }
-    if model == OPENROUTER_MODEL_DEEPSEEK_V4_FLASH:
-        return {
-            "only": [
-                "makora",
-                "together",
-                "wafer/fast",
-                "baidu/fp8",
-            ],
-            "sort": {"by": "latency", "partition": "none"},
-            "allow_fallbacks": True,
         }
     if provider_routing == OpenRouterProviderRouting.GEMMA4_26B_31B_LATENCY:
         return {
             "only": [
-                "cloudflare",
-                "coreweave/fp4",
-                "deepinfra/turbo",
-                "dekallm/bf16",
-                "nextbit/bf16",
                 "makora",
+                "deepinfra/fp8",
+                "kt",
             ],
+            "max_price": {"prompt": 0.19, "completion": 0.39},
             "sort": {"by": "latency", "partition": "none"},
             "allow_fallbacks": True,
+        }
+    if provider_routing == OpenRouterProviderRouting.GEMMA4_31B_KOREA:
+        return {
+            "only": ["kt"],
+            "allow_fallbacks": False,
         }
     if provider_routing == OpenRouterProviderRouting.GEMMA4_31B_MODELRUN_ONLY:
         return {
-            "only": ["modelrun/fp4"],
+            "only": ["modelrun"],
             "allow_fallbacks": False,
-        }
-    if provider_routing in (
-        OpenRouterProviderRouting.DEEPSEEK_ONLY,
-        OpenRouterProviderRouting.DEEPSEEK_V4_FLASH_LATENCY,
-    ):
-        return {
-            "only": [
-                "makora",
-                "together",
-                "wafer/fast",
-                "baidu/fp8",
-            ],
-            "sort": {"by": "latency", "partition": "none"},
-            "allow_fallbacks": True,
         }
     if provider_routing == OpenRouterProviderRouting.DEEPSEEK_V4_FLASH_41_STRICT:
         return {
-            "only": ["inference-net", "deepseek"],
+            "only": ["inference-net", "morph"],
             "allow_fallbacks": False,
-        }
-    if provider_routing == OpenRouterProviderRouting.GOOGLE_GEMINI_LATENCY:
-        return {
-            "sort": "latency",
-            "only": ["google-vertex", "google-ai-studio"],
-            "allow_fallbacks": True,
-            "data_collection": "deny",
         }
     if model == "google/gemma-4-26b-a4b-it" and len(models) <= 1:
         return {
             "sort": {"by": "latency"},
-            "only": ["cloudflare", "dekallm/bf16", "nextbit/bf16", "makora"],
+            "only": ["makora", "deepinfra/fp8"],
             "allow_fallbacks": True,
         }
     return {
@@ -376,8 +339,6 @@ class OpenRouterLLMProvider:
             ) from None
         if response.status_code == 200:
             return True
-        if response.status_code == 401:
-            return False
         raise OpenRouterAuthenticationError.from_status(
             response.status_code, stage="key_verification"
         )
@@ -394,14 +355,25 @@ class OpenRouterLLMProvider:
                 )
                 response.raise_for_status()
                 payload = response.json()
-        except Exception:
-            return None
+        except Exception as exc:
+            exc.failure_diagnostics = provider_failure_report(
+                exc, provider="openrouter", operation="probe"
+            ).diagnostics
+            raise
 
         if not isinstance(payload, dict):
-            return None
+            raise LLMResponseError(
+                "OpenRouter key metadata was not an object",
+                provider="openrouter",
+                operation="probe",
+            )
         data = payload.get("data")
         if not isinstance(data, dict):
-            return None
+            raise LLMResponseError(
+                "OpenRouter key metadata did not contain data",
+                provider="openrouter",
+                operation="probe",
+            )
         return OpenRouterKeyMetadata(
             limit_usd=_optional_number(data.get("limit")),
             remaining_usd=_optional_number(data.get("limit_remaining")),

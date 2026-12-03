@@ -5,11 +5,18 @@ import json
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from math import isfinite
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import flet as ft
+import msgpack
 import pytest
+from flet.messaging.connection import Connection
+from flet.messaging.protocol import PatchControlBody, configure_encode_object_for_msgpack
+from flet.messaging.session import Session
+from flet.pubsub.pubsub_hub import PubSubHub
 
 pytest.importorskip("flet")
 
@@ -17,9 +24,13 @@ from puripuly_heart.app.ports.chatgpt_account import ChatGptAccountSnapshot
 from puripuly_heart.app.ports.provider_verifier import ProviderCredentialVerificationOutcome
 from puripuly_heart.app.ports.settings_view import (
     CustomSttEndpointEdit,
+    OverlayTargetSettingsIntent,
     OverlayTranslationSettingsIntent,
     PeerSttProviderEdit,
+    PhotoStatusSnapshot,
+    ScribeSpeakerDiarizationEdit,
     SelfSttProviderEdit,
+    SonioxSpeakerDiarizationEdit,
     SystemPromptEdit,
     TranslationSelectionEdit,
 )
@@ -41,7 +52,6 @@ from puripuly_heart.config.provider_values import (
     LOCAL_LLM_RESERVED_EXTRA_BODY_KEYS,
     LOCAL_LLM_SENSITIVE_EXTRA_BODY_KEYS,
     DeepSeekLLMModel,
-    GeminiLLMModel,
     LLMProviderName,
     LocalLLMBackend,
     OpenRouterCredentialSource,
@@ -59,6 +69,7 @@ from puripuly_heart.config.settings_vnext.schema import (
 from puripuly_heart.config.translation_values import TranslationConnection, TranslationModel
 from puripuly_heart.core.openrouter_routing import OpenRouterProviderRouting
 from puripuly_heart.ui import i18n as i18n_module
+from puripuly_heart.ui import motion
 from puripuly_heart.ui.app import TranslatorApp
 from puripuly_heart.ui.components import subtab_shell as subtab_shell_module
 from puripuly_heart.ui.components.bottom_nav import BottomNavBar
@@ -66,12 +77,13 @@ from puripuly_heart.ui.fonts import font_for_language
 from puripuly_heart.ui.gpu_device import GpuDeviceOption
 from puripuly_heart.ui.i18n import language_name, t
 from puripuly_heart.ui.overlay_calibration import OverlayCalibration
-from puripuly_heart.ui.theme import COLOR_NEUTRAL_DARK
+from puripuly_heart.ui.theme import COLOR_NEUTRAL_DARK, COLOR_ON_BACKGROUND, COLOR_PRIMARY
 from puripuly_heart.ui.views import settings as settings_view
 from tests.helpers.flet_page import attach_dummy_page
 from tests.helpers.osc_presentation import osc_control_presentation_state
 from tests.helpers.settings_view import apply_provider_intent
 from tests.helpers.ui_application import compose_test_ui_application_boundary
+from tests.ui.test_motion import LoopPage, Mount
 
 
 def _llm(pending) -> str:
@@ -154,7 +166,7 @@ def test_settings_projects_each_osc_owned_field_and_preserves_unrelated_drafts(
     view.on_settings_changed = lambda _settings: emitted.append("settings")
     view.on_providers_changed = lambda: emitted.append("providers")
     canonical = _vnext(
-        model=TranslationModel.GEMINI_FLASH.value,
+        model=TranslationModel.GPT_6_LUNA.value,
         connection=TranslationConnection.OFFICIAL_BYOK.value,
         stt_provider=STTProviderName.SONIOX.value,
         peer_stt_provider=STTProviderName.LOCAL_QWEN_GPU.value,
@@ -231,8 +243,8 @@ def test_settings_projects_each_osc_owned_field_and_preserves_unrelated_drafts(
         assert projected.peer_stt_provider == STTProviderName.LOCAL_QWEN_GPU
         assert projected.custom_stt_mode == canonical.intent.stt.custom.mode
         assert projected.custom_stt_compatibility == canonical.intent.stt.custom.compatibility
-        assert projected.llm_provider == LLMProviderName.GEMINI
-        assert projected.translation.model == TranslationModel.GEMINI_FLASH
+        assert projected.llm_provider == LLMProviderName.OPENAI
+        assert projected.translation.model == TranslationModel.GPT_6_LUNA
         assert projected.translation.connection == TranslationConnection.OFFICIAL_BYOK
     assert view._provider_draft is not None
     assert (
@@ -248,7 +260,7 @@ def test_settings_projects_each_osc_owned_field_and_preserves_unrelated_drafts(
         "https://draft.invalid/v1/audio/transcriptions"
     )
     assert view._provider_edits[TranslationSelectionEdit].selection.model == (
-        TranslationModel.GEMINI_FLASH
+        TranslationModel.GPT_6_LUNA
     )
     assert view._custom_vocab_tag_editor._terms == ["osc-term"]
     assert view._custom_vocab_tag_editor._input_field.value == "unsubmitted vocabulary"
@@ -397,8 +409,8 @@ def _vnext(
     qwen_region = None if qwen_region is None else _enum_value(qwen_region)
     translation = current.intent.translation
     apply_llm_defaults = llm is not None and model is None and connection is None
-    if apply_llm_defaults and llm == "gemini":
-        model = model or "gemini_flash"
+    if apply_llm_defaults and llm == "openai":
+        model = model or "gpt_6_luna"
         connection = connection or "official_byok"
     elif apply_llm_defaults and llm == "qwen":
         model = model or "qwen38_flash"
@@ -598,7 +610,7 @@ def _row_cards(container: ft.Container) -> list[ft.Control]:
 
 
 def _subtab_controls(view: settings_view.SettingsView, key: str) -> list[ft.Control]:
-    return list(view._settings_subtab_shell.body_by_key[key].controls)
+    return list(view._settings_subtab_shell.body_by_key[key].content.controls)
 
 
 def _layout_cards(control: ft.Control) -> list[ft.Control]:
@@ -610,8 +622,8 @@ def _layout_cards(control: ft.Control) -> list[ft.Control]:
     return []
 
 
-def _prompt_tab_cards(view: settings_view.SettingsView) -> list[ft.Control]:
-    return list(_subtab_controls(view, "prompt"))
+def _full_width_cards(view: settings_view.SettingsView) -> list[ft.Control]:
+    return [*_subtab_controls(view, "api"), *_subtab_controls(view, "general")]
 
 
 def _overlay_tab_cards(view: settings_view.SettingsView) -> list[ft.Control]:
@@ -700,11 +712,15 @@ def _row_card_titles(control: ft.Control) -> list[str]:
     return [title for card in _layout_cards(control) if (title := _card_title(card)) is not None]
 
 
-def _prompt_tab_card(view: settings_view.SettingsView, title: str) -> ft.Control:
-    for card in _prompt_tab_cards(view):
-        if _card_title(card) == title:
+def _full_width_card(view: settings_view.SettingsView, title: str) -> ft.Control:
+    for card in _full_width_cards(view):
+        try:
+            card_title = _card_title(card)
+        except Exception:
+            continue
+        if card_title == title:
             return card
-    raise AssertionError(f"prompt tab card not found: {title}")
+    raise AssertionError(f"settings card not found: {title}")
 
 
 def _overlay_tab_card_titles(view: settings_view.SettingsView) -> list[str]:
@@ -722,14 +738,16 @@ def _overlay_tab_card(view: settings_view.SettingsView, title: str) -> ft.Contro
     raise AssertionError(f"overlay tab card not found: {title}")
 
 
-def _iter_control_tree(control: ft.Control):
+def _iter_control_tree(control: ft.Control, *, visible_only: bool = False):
+    if visible_only and not control.visible:
+        return
     yield control
     content = getattr(control, "content", None)
     if content is not None:
-        yield from _iter_control_tree(content)
+        yield from _iter_control_tree(content, visible_only=visible_only)
     controls = getattr(control, "controls", None) or []
     for child in controls:
-        yield from _iter_control_tree(child)
+        yield from _iter_control_tree(child, visible_only=visible_only)
 
 
 def _control_labels(control: ft.Control) -> list[str]:
@@ -867,7 +885,7 @@ def test_clipboard_auto_translate_click_toggles_immediately_without_modal(
 def test_load_from_settings_uses_system_prompt_when_provider_prompt_missing(
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
-    settings = _vnext(llm="gemini", system_prompt="LEGACY PROMPT")
+    settings = _vnext(llm="openai", system_prompt="LEGACY PROMPT")
 
     view, _ = _make_settings_view(monkeypatch, settings_events)
     settings_events.load(view, settings, config_path=Path("settings.json"))
@@ -901,37 +919,11 @@ def test_load_secrets_failure_is_ignored(monkeypatch: pytest.MonkeyPatch, settin
     view.runtime_log_basic = lambda message, *, level=logging.INFO: basic_messages.append(message)
     settings_events.load(view, settings, config_path=Path("settings.json"))
 
-    assert view._google_key.value == ""
+    assert view._gemini_key.value == ""
     assert view._deepgram_key.value == ""
     assert view._soniox_key.value == ""
     assert len(basic_messages) == 1
     assert "boom" not in repr(basic_messages)
-
-
-def test_load_secrets_projects_the_same_prefix_before_read_failure(
-    monkeypatch: pytest.MonkeyPatch, settings_events
-) -> None:
-    settings = AppSettingsVNext()
-    store = DummySecretStore(
-        {
-            "google_api_key": "google-secret",
-            "openrouter_api_key": "openrouter-secret",
-            "deepseek_api_key": "deepseek-secret",
-        }
-    )
-    store.get_failure_key = "deepgram_api_key"
-    view, _ = _make_settings_view(monkeypatch, settings_events, store)
-    view._deepgram_key.value = "unchanged-deepgram"
-    view._soniox_key.value = "unchanged-soniox"
-
-    provider, _general, _prompt, _overlay = settings_view_surface_snapshots(_vnext(settings))
-    view._load_secrets(provider, Path("settings.json"))
-
-    assert view._google_key.value == "google-secret"
-    assert view._openrouter_key.value == "openrouter-secret"
-    assert view._deepseek_key.value == "deepseek-secret"
-    assert view._deepgram_key.value == "unchanged-deepgram"
-    assert view._soniox_key.value == "unchanged-soniox"
 
 
 def test_restore_api_key_icons_sets_idle_success_error(
@@ -941,7 +933,7 @@ def test_restore_api_key_icons_sets_idle_success_error(
 
     view, _ = _make_settings_view(monkeypatch, settings_events)
     view._deepgram_key.value = "deepgram-secret"
-    view._google_key.value = "google-secret"
+    view._gemini_key.value = "google-secret"
     view._soniox_key.value = ""
     view._alibaba_key_beijing.value = ""
     view._alibaba_key_singapore.value = ""
@@ -951,7 +943,7 @@ def test_restore_api_key_icons_sets_idle_success_error(
 
     assert view._deepgram_key._current_status == "success"
     assert view._deepgram_key._last_verified_hash
-    assert view._google_key._current_status == "error"
+    assert view._gemini_key._current_status == "error"
     assert view._soniox_key._current_status == "idle"
 
 
@@ -959,7 +951,7 @@ def test_update_api_visibility_tracks_provider_and_region(
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
     settings = _vnext(
-        llm="gemini",
+        llm="openai",
         stt_provider="qwen_audio",
         qwen_region=QwenRegion.BEIJING.value,
     )
@@ -968,7 +960,6 @@ def test_update_api_visibility_tracks_provider_and_region(
     view._update_api_visibility()
 
     assert view._qwen_region_btn.visible is True
-    assert view._google_key.visible is True
     assert view._alibaba_key_beijing.visible is True
     assert view._alibaba_key_singapore.visible is False
 
@@ -980,9 +971,40 @@ def test_update_api_visibility_tracks_provider_and_region(
     settings_events.load(view, settings, config_path=Path("settings.json"))
     view._update_api_visibility()
 
-    assert view._google_key.visible is False
     assert view._alibaba_key_beijing.visible is False
     assert view._alibaba_key_singapore.visible is True
+
+
+def test_soniox_result_after_provider_hide_and_show_updates_without_motion(
+    monkeypatch: pytest.MonkeyPatch, settings_events
+) -> None:
+    local_provider = STTProviderName.LOCAL_FUN_ASR_MLT_NANO
+    settings = _vnext(stt_provider=STTProviderName.SONIOX, peer_stt_provider=local_provider)
+    view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
+    page = LoopPage()
+    field = view._soniox_key
+    icon = field._status_icon
+    for control in (field, field._text_field, icon):
+        Mount(monkeypatch, control, page)
+
+    async def verify(provider: str, _key: str) -> ProviderCredentialVerificationOutcome:
+        view._on_stt_selected(local_provider.value)
+        assert not field.visible
+        view._on_stt_selected(STTProviderName.SONIOX.value)
+        assert field.visible
+        return ProviderCredentialVerificationOutcome(status="verified", provider=provider)
+
+    view.on_verify_api_key = verify
+    try:
+        assert field.visible
+        field.value = "synthetic-key"
+        page.loop.run_until_complete(field.controller.verify_direct(field.value))
+
+        assert icon.icon == ft.Icons.CHECK_CIRCLE_ROUNDED
+        assert icon.scale == 1.0
+        assert not motion.is_animating(icon)
+    finally:
+        page.loop.close()
 
 
 def test_update_api_visibility_shows_openrouter_key(
@@ -998,7 +1020,6 @@ def test_update_api_visibility_shows_openrouter_key(
     view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
     view._update_api_visibility()
 
-    assert view._google_key.visible is False
     assert view._alibaba_key_beijing.visible is False
     assert view._alibaba_key_singapore.visible is False
     assert view._openrouter_key.visible is True
@@ -1011,14 +1032,13 @@ def test_update_api_visibility_shows_deepseek_key(
 ) -> None:
     settings = _vnext(
         llm="deepseek",
-        model=TranslationModel.DEEPSEEK_V4_FLASH.value,
+        model=TranslationModel.DEEPSEEK_V4_FLASH_41.value,
         connection=TranslationConnection.OFFICIAL_BYOK.value,
     )
 
     view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
     view._update_api_visibility()
 
-    assert view._google_key.visible is False
     assert view._openrouter_key.visible is False
     assert view._deepseek_key.visible is True
     assert view._alibaba_key_beijing.visible is False
@@ -1063,25 +1083,6 @@ def test_load_from_settings_shows_managed_usage_bar_in_managed_key_card(
     assert view._openrouter_pkce_button_row.visible is False
 
 
-def test_load_from_settings_places_managed_key_card_above_provider_fields(
-    monkeypatch: pytest.MonkeyPatch, settings_events
-) -> None:
-    settings = _vnext(llm="openrouter", openrouter_source="managed")
-
-    view, _ = _make_settings_view(monkeypatch, settings_events)
-    settings_events.load(view, settings, config_path=Path("settings.json"))
-
-    api_controls = _subtab_controls(view, "api")
-    api_card = _api_tab_card(view, t("settings.section.api_keys"))
-    assert view._managed_key_card in api_controls
-    assert api_controls.index(view._managed_key_card) < api_controls.index(api_card)
-    assert view._managed_key_card not in view._api_keys_column.controls
-    assert view._managed_trial_usage_bar not in view._api_keys_column.controls
-    assert _card_title(view._managed_key_card) == t("settings.managed_key.title")
-
-    assert _tree_contains_control(view._managed_key_card, view._managed_trial_usage_bar)
-
-
 @pytest.mark.parametrize(
     (
         "model",
@@ -1099,7 +1100,7 @@ def test_load_from_settings_places_managed_key_card_above_provider_fields(
             True,
         ),
         (
-            TranslationModel.DEEPSEEK_V4_FLASH,
+            TranslationModel.DEEPSEEK_V4_FLASH_41,
             TranslationConnection.MANAGED_CHINA,
             OpenRouterCredentialSource.MANAGED,
             None,
@@ -1329,7 +1330,7 @@ def test_update_api_visibility_treats_peer_mlt_as_local_provider(
     settings = AppSettingsVNext()
     settings = _vnext(settings, stt_provider=STTProviderName.LOCAL_FUN_ASR_MLT_NANO)
     settings = _vnext(settings, peer_stt_provider=STTProviderName.LOCAL_FUN_ASR_MLT_NANO)
-    settings = _vnext(settings, llm=LLMProviderName.GEMINI)
+    settings = _vnext(settings, llm=LLMProviderName.OPENAI)
 
     view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
     view._update_api_visibility()
@@ -1339,7 +1340,6 @@ def test_update_api_visibility_treats_peer_mlt_as_local_provider(
     assert view._qwen_region_btn.visible is False
     assert view._alibaba_key_beijing.visible is False
     assert view._alibaba_key_singapore.visible is False
-    assert view._google_key.visible is True
 
 
 def test_deepseek_connection_selection_controls_api_key_visibility(
@@ -1347,8 +1347,8 @@ def test_deepseek_connection_selection_controls_api_key_visibility(
 ) -> None:
     monkeypatch.delenv("PURIPULY_HEART_OPENROUTER_LEGACY_CONNECT", raising=False)
     settings = _vnext(
-        llm="gemini",
-        model=TranslationModel.GEMINI_FLASH.value,
+        llm="openai",
+        model=TranslationModel.GPT_6_LUNA.value,
         connection=TranslationConnection.OFFICIAL_BYOK.value,
     )
 
@@ -1379,8 +1379,8 @@ def test_on_llm_selected_updates_to_local_llms_with_ollama_connection(
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
     settings = _vnext(
-        llm="gemini",
-        model=TranslationModel.GEMINI_FLASH.value,
+        llm="openai",
+        model=TranslationModel.GPT_6_LUNA.value,
         connection=TranslationConnection.OFFICIAL_BYOK.value,
     )
     view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
@@ -1414,10 +1414,10 @@ def test_managed_gemma_selection_auto_applies_and_exposes_only_cpu_gpu(
     settings = AppSettingsVNext()
     settings = _vnext(
         settings,
-        model=TranslationModel.GEMINI_FLASH,
+        model=TranslationModel.GPT_6_LUNA,
         connection=TranslationConnection.OFFICIAL_BYOK,
     )
-    settings = _vnext(settings, llm=LLMProviderName.GEMINI)
+    settings = _vnext(settings, llm=LLMProviderName.OPENAI)
     view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
     applies: list[bool] = []
     view.on_providers_changed = lambda: applies.append(True)
@@ -1547,7 +1547,6 @@ def test_local_llm_visibility_shows_connection_card_with_server_api_key_field(
 
     assert view._local_llm_connection_card.visible is True
     assert view._local_llm_api_key.visible is True
-    assert view._google_key.visible is False
     assert view._openrouter_key.visible is False
     assert view._deepseek_key.visible is False
     assert view._alibaba_key_beijing.visible is False
@@ -1606,7 +1605,7 @@ def test_load_from_settings_without_local_llm_api_key_shows_empty_field(
 def test_load_from_settings_does_not_touch_existing_local_llm_api_key(
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
-    settings = _vnext(llm="gemini")
+    settings = _vnext(llm="openai")
     store = DummySecretStore({"local_llm_api_key": "server-secret"})
     view, _ = _make_settings_view(monkeypatch, settings_events, store)
 
@@ -2505,8 +2504,8 @@ def test_on_llm_selected_updates_model_and_prompt_state(
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
     settings = _vnext(
-        llm="gemini",
-        model=TranslationModel.GEMINI_FLASH.value,
+        llm="openai",
+        model=TranslationModel.GPT_6_LUNA.value,
         connection=TranslationConnection.OFFICIAL_BYOK.value,
     )
     settings = _vnext(settings, system_prompt="G")
@@ -2517,7 +2516,7 @@ def test_on_llm_selected_updates_model_and_prompt_state(
 
     pending = view.build_provider_apply_settings()
 
-    assert _llm(settings) == LLMProviderName.GEMINI.value
+    assert _llm(settings) == LLMProviderName.OPENAI.value
     assert pending is not None
     assert (
         apply_provider_intent(settings_events.settings, pending).intent.translation.model
@@ -2545,8 +2544,8 @@ def test_on_translation_connection_selected_updates_openrouter_model_and_prompt_
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
     settings = _vnext(
-        llm="gemini",
-        model=TranslationModel.GEMINI_FLASH.value,
+        llm="openai",
+        model=TranslationModel.GPT_6_LUNA.value,
         connection=TranslationConnection.OFFICIAL_BYOK.value,
     )
     settings = _vnext(settings, system_prompt="G")
@@ -2561,7 +2560,7 @@ def test_on_translation_connection_selected_updates_openrouter_model_and_prompt_
 
     pending = view.build_provider_apply_settings()
 
-    assert _llm(settings) == LLMProviderName.GEMINI.value
+    assert _llm(settings) == LLMProviderName.OPENAI.value
     assert pending is not None
     assert (
         apply_provider_intent(settings_events.settings, pending).intent.translation.model
@@ -2602,6 +2601,37 @@ def test_on_translation_connection_selected_updates_openrouter_model_and_prompt_
     assert view.has_provider_changes is True
 
 
+def test_settings_view_selects_openrouter_korea_for_gemma(
+    monkeypatch,
+    settings_events,
+) -> None:
+    settings = _vnext(
+        AppSettingsVNext(),
+        llm="openai",
+        model=TranslationModel.GPT_6_LUNA.value,
+        connection=TranslationConnection.OFFICIAL_BYOK.value,
+    )
+    view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
+
+    view._on_llm_selected(TranslationModel.GEMMA4_26B_31B.value)
+    view._on_translation_connection_selected(TranslationConnection.OPENROUTER_KOREA.value)
+
+    pending = view.build_provider_apply_settings()
+    assert pending is not None
+    applied = apply_provider_intent(settings_events.settings, pending)
+    translation = applied.intent.translation
+    assert translation.model == TranslationModel.GEMMA4_26B_31B.value
+    assert translation.connection == TranslationConnection.OPENROUTER_KOREA.value
+    assert translation.openrouter_model == OpenRouterLLMModel.GEMMA_4_31B_IT.value
+    assert (
+        translation.openrouter_provider_routing == OpenRouterProviderRouting.GEMMA4_31B_KOREA.value
+    )
+    assert translation.openrouter_selected_source == OpenRouterCredentialSource.BYOK.value
+    assert (
+        translation.openrouter_selection_alias == OpenRouterSelectionAlias.GEMMA4_26B_31B_BYOK.value
+    )
+
+
 def test_translation_selection_preserves_all_staged_history_and_unrelated_latest_entry(
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
@@ -2613,7 +2643,7 @@ def test_translation_selection_preserves_all_staged_history_and_unrelated_latest
         connection_history={
             TranslationModel.GEMMA4_26B_31B.value: TranslationConnection.MANAGED,
             TranslationModel.DEEPSEEK_V4_FLASH_41.value: TranslationConnection.MANAGED_CHINA,
-            TranslationModel.GEMINI_FLASH.value: TranslationConnection.OFFICIAL_BYOK,
+            TranslationModel.GPT_6_LUNA.value: TranslationConnection.OFFICIAL_BYOK,
         },
     )
     view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
@@ -2625,7 +2655,7 @@ def test_translation_selection_preserves_all_staged_history_and_unrelated_latest
         settings,
         connection_history={
             **settings.intent.translation.connection_history,
-            TranslationModel.GEMINI_FLASH.value: TranslationConnection.OPENROUTER,
+            TranslationModel.GPT_6_LUNA.value: TranslationConnection.OPENROUTER,
         },
     )
     settings_events.load(view, settings, config_path=Path("settings.json"))
@@ -2645,7 +2675,7 @@ def test_translation_selection_preserves_all_staged_history_and_unrelated_latest
     )
     assert apply_provider_intent(
         settings_events.settings, pending
-    ).intent.translation.connection_history[TranslationModel.GEMINI_FLASH.value] == (
+    ).intent.translation.connection_history[TranslationModel.GPT_6_LUNA.value] == (
         TranslationConnection.OPENROUTER.value
     )
 
@@ -2691,7 +2721,7 @@ def test_on_llm_selected_restores_saved_connection_history(
         apply_provider_intent(
             settings_events.settings, pending
         ).intent.translation.deepseek.llm_model
-        == DeepSeekLLMModel.DEEPSEEK_V4_FLASH.value
+        == DeepSeekLLMModel.FLASH.value
     )
     assert view._llm_text.content.value == t("provider.deepseek_v4_flash_41")
     assert view._translation_connection_text.content.value == t(
@@ -2704,14 +2734,14 @@ def test_on_llm_selected_invalid_value_is_noop(
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
     settings = _vnext(
-        llm="gemini",
-        model=TranslationModel.GEMINI_FLASH.value,
+        llm="openai",
+        model=TranslationModel.GPT_6_LUNA.value,
         connection=TranslationConnection.OFFICIAL_BYOK.value,
     )
     settings = _vnext(settings, system_prompt="G")
 
     view = _make_llm_selection_view(monkeypatch, settings_events, settings)
-    view._llm_text.content.value = "Gemini 3 Flash"
+    view._llm_text.content.value = "selected model label"
     view._translation_connection_text.content.value = "Official BYOK"
 
     view._on_llm_selected(LLMProviderName.DEEPSEEK.value)
@@ -2722,7 +2752,7 @@ def test_on_llm_selected_invalid_value_is_noop(
     assert view._provider_draft is None
     assert (
         apply_provider_intent(settings_events.settings, pending).intent.translation.model
-        == TranslationModel.GEMINI_FLASH.value
+        == TranslationModel.GPT_6_LUNA.value
     )
     assert (
         apply_provider_intent(settings_events.settings, pending).intent.translation.connection
@@ -2730,9 +2760,9 @@ def test_on_llm_selected_invalid_value_is_noop(
     )
     assert (
         _llm(apply_provider_intent(settings_events.settings, pending))
-        == LLMProviderName.GEMINI.value
+        == LLMProviderName.OPENAI.value
     )
-    assert view._llm_text.content.value == "Gemini 3 Flash"
+    assert view._llm_text.content.value == "selected model label"
     assert view._translation_connection_text.content.value == "Official BYOK"
     assert view._prompt_editor.value == "G"
     assert view.has_provider_changes is False
@@ -2786,8 +2816,8 @@ def test_on_llm_selected_stages_byok_with_default_openrouter_prompt_when_unsaved
         settings_view, "load_prompt_for_provider", lambda _provider: "DEFAULT PROMPT"
     )
     settings = _vnext(
-        llm="gemini",
-        model=TranslationModel.GEMINI_FLASH.value,
+        llm="openai",
+        model=TranslationModel.GPT_6_LUNA.value,
         connection=TranslationConnection.OFFICIAL_BYOK.value,
     )
     settings = _vnext(settings, system_prompt="")
@@ -2820,8 +2850,8 @@ def test_on_llm_selected_updates_managed_openrouter_label_and_source(
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
     settings = _vnext(
-        llm="gemini",
-        model=TranslationModel.GEMINI_FLASH.value,
+        llm="openai",
+        model=TranslationModel.GPT_6_LUNA.value,
         connection=TranslationConnection.OFFICIAL_BYOK.value,
     )
     settings = _vnext(settings, system_prompt="G")
@@ -2864,8 +2894,8 @@ def test_on_llm_selected_openrouter_provider_value_defaults_to_gemma_managed(
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
     settings = _vnext(
-        llm="gemini",
-        model=TranslationModel.GEMINI_FLASH.value,
+        llm="openai",
+        model=TranslationModel.GPT_6_LUNA.value,
         connection=TranslationConnection.OFFICIAL_BYOK.value,
     )
 
@@ -2894,55 +2924,20 @@ def test_on_llm_selected_openrouter_provider_value_defaults_to_gemma_managed(
     assert view._llm_text.content.value == t("provider.gemma4_26b_31b")
 
 
-def test_on_llm_selected_sets_deepseek_managed_connection_and_label(
+def test_saved_deepseek_41_displays_its_openrouter_connection(
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
     settings = _vnext(
-        llm="gemini",
-        model=TranslationModel.GEMINI_FLASH.value,
-        connection=TranslationConnection.OFFICIAL_BYOK.value,
+        model=TranslationModel.DEEPSEEK_V4_FLASH_41.value,
+        connection=TranslationConnection.OPENROUTER.value,
     )
-    settings = _vnext(settings, system_prompt="G")
 
     view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
-    view._on_llm_selected(TranslationModel.DEEPSEEK_V4_FLASH.value)
 
-    pending = view.build_provider_apply_settings()
-
-    assert pending is not None
-    assert (
-        apply_provider_intent(settings_events.settings, pending).intent.translation.model
-        == TranslationModel.DEEPSEEK_V4_FLASH.value
-    )
-    assert (
-        apply_provider_intent(settings_events.settings, pending).intent.translation.connection
-        == TranslationConnection.OPENROUTER.value
-    )
-    assert (
-        _llm(apply_provider_intent(settings_events.settings, pending))
-        == LLMProviderName.OPENROUTER.value
-    )
-    assert (
-        apply_provider_intent(
-            settings_events.settings, pending
-        ).intent.translation.openrouter_selection_alias
-        == OpenRouterSelectionAlias.DEEPSEEK_V4_FLASH_BYOK.value
-    )
-    assert (
-        apply_provider_intent(settings_events.settings, pending).intent.translation.openrouter_model
-        == OpenRouterLLMModel.DEEPSEEK_V4_FLASH.value
-    )
-    assert (
-        apply_provider_intent(
-            settings_events.settings, pending
-        ).intent.translation.openrouter_selected_source
-        == OpenRouterCredentialSource.BYOK.value
-    )
-    assert view._llm_text.content.value == t("provider.deepseek_v4_flash")
+    assert view._llm_text.content.value == t("provider.deepseek_v4_flash_41")
     assert view._translation_connection_text.content.value == t(
         "settings.translation_connection.openrouter"
     )
-    assert view._prompt_editor.value == "G"
 
 
 def test_on_llm_selected_stages_byok_without_mutating_managed_identity_snapshot(
@@ -3054,56 +3049,6 @@ def test_on_llm_selected_switching_away_from_openrouter_preserves_saved_selectio
             settings_events.settings, pending
         ).intent.translation.openrouter_selection_alias
         == OpenRouterSelectionAlias.GEMMA4_26B_31B_BYOK.value
-    )
-
-
-def test_on_llm_selected_preserves_default_openrouter_managed_selection_during_gemini_and_qwen_changes(
-    monkeypatch: pytest.MonkeyPatch, settings_events
-) -> None:
-    settings = AppSettingsVNext()
-
-    view, _ = _make_settings_view(monkeypatch, settings_events)
-    settings_events.load(view, settings, config_path=Path("settings.json"))
-
-    view._on_llm_selected(TranslationModel.GEMINI_FLASH.value)
-    pending = view.build_provider_apply_settings()
-
-    assert pending is not None
-    assert (
-        _llm(apply_provider_intent(settings_events.settings, pending))
-        == LLMProviderName.GEMINI.value
-    )
-    assert (
-        apply_provider_intent(
-            settings_events.settings, pending
-        ).intent.translation.openrouter_selected_source
-        == OpenRouterCredentialSource.MANAGED.value
-    )
-    assert (
-        apply_provider_intent(
-            settings_events.settings, pending
-        ).intent.translation.openrouter_selection_alias
-        == OpenRouterSelectionAlias.GEMMA4_26B_31B_MANAGED.value
-    )
-
-    view._on_llm_selected(TranslationModel.QWEN_38_FLASH.value)
-    pending = view.build_provider_apply_settings()
-
-    assert pending is not None
-    assert (
-        _llm(apply_provider_intent(settings_events.settings, pending)) == LLMProviderName.QWEN.value
-    )
-    assert (
-        apply_provider_intent(
-            settings_events.settings, pending
-        ).intent.translation.openrouter_selected_source
-        == OpenRouterCredentialSource.MANAGED.value
-    )
-    assert (
-        apply_provider_intent(
-            settings_events.settings, pending
-        ).intent.translation.openrouter_selection_alias
-        == OpenRouterSelectionAlias.GEMMA4_26B_31B_MANAGED.value
     )
 
 
@@ -3492,7 +3437,7 @@ def test_on_llm_selected_stages_byok_even_when_legacy_openrouter_key_exists(
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
     settings = AppSettingsVNext()
-    settings = _vnext(settings, llm=LLMProviderName.GEMINI)
+    settings = _vnext(settings, llm=LLMProviderName.OPENAI)
     store = DummySecretStore({"openrouter_api_key": "legacy-openrouter-key"})
     view, _ = _make_settings_view(monkeypatch, settings_events, store)
     settings_events.load(view, settings, config_path=Path("settings.json"))
@@ -3509,7 +3454,7 @@ def test_on_llm_selected_stages_byok_even_when_legacy_openrouter_key_exists(
     assert pending is not None
     assert (
         apply_provider_intent(settings_events.settings, pending).intent.translation.model
-        == TranslationModel.GEMINI_FLASH.value
+        == TranslationModel.GPT_6_LUNA.value
     )
     assert (
         apply_provider_intent(settings_events.settings, pending).intent.translation.connection
@@ -3523,16 +3468,28 @@ def test_on_llm_selected_stages_byok_even_when_legacy_openrouter_key_exists(
         apply_provider_intent(
             settings_events.settings, pending
         ).intent.translation.openrouter_selection_alias
-        == OpenRouterSelectionAlias.GEMINI_FLASH_BYOK.value
+        == OpenRouterSelectionAlias.GPT_6_LUNA_BYOK.value
     )
 
 
+@pytest.mark.parametrize(
+    ("model", "expected_alias"),
+    [
+        (TranslationModel.GPT_6_LUNA, OpenRouterSelectionAlias.GPT_6_LUNA_BYOK),
+        (TranslationModel.DEEPSEEK_V4_FLASH_41, OpenRouterSelectionAlias.DEEPSEEK_V4_FLASH_41_BYOK),
+    ],
+)
 def test_openrouter_pkce_button_requests_auth_for_current_byok_selection(
-    monkeypatch: pytest.MonkeyPatch, settings_events
+    monkeypatch: pytest.MonkeyPatch,
+    settings_events,
+    model: TranslationModel,
+    expected_alias: OpenRouterSelectionAlias,
 ) -> None:
-    settings = AppSettingsVNext()
-    settings = _vnext(settings, llm=LLMProviderName.GEMINI)
-    settings = _vnext(settings, system_prompt="G")
+    settings = _vnext(
+        model=model,
+        connection=TranslationConnection.OFFICIAL_BYOK,
+        system_prompt="G",
+    )
     view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
     requested: list[object] = []
     view.on_request_openrouter_pkce = requested.append
@@ -3540,7 +3497,7 @@ def test_openrouter_pkce_button_requests_auth_for_current_byok_selection(
     view._on_translation_connection_selected(TranslationConnection.OPENROUTER.value)
     view._on_openrouter_pkce_click(None)
 
-    assert requested[0].selection_alias == OpenRouterSelectionAlias.GEMINI_FLASH_BYOK
+    assert requested[0].selection_alias == expected_alias
     assert requested[0].system_prompt == "G"
     assert any(
         isinstance(edit, TranslationSelectionEdit) for edit in requested[0].provider_intent.edits
@@ -3551,7 +3508,7 @@ def test_refresh_after_openrouter_pkce_success_preserves_unrelated_drafts(
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
     store = DummySecretStore({"openrouter_api_key": "pkce-openrouter-key"})
-    initial = _vnext(llm="gemini", source_language="ko", system_prompt="G")
+    initial = _vnext(llm="openai", source_language="ko", system_prompt="G")
 
     view, _ = _make_settings_view(monkeypatch, settings_events, store)
     settings_events.load(view, initial, config_path=Path("settings.json"))
@@ -3559,7 +3516,7 @@ def test_refresh_after_openrouter_pkce_success_preserves_unrelated_drafts(
     store.get_calls.clear()
     store.set_calls.clear()
     view._custom_vocab_tag_editor._input_field.value = "VRChat"  # noqa: SLF001
-    view._google_key.value = "typed-google-draft"
+    view._gemini_key.value = "typed-google-draft"
 
     updated = _vnext(
         llm="openrouter",
@@ -3577,7 +3534,7 @@ def test_refresh_after_openrouter_pkce_success_preserves_unrelated_drafts(
 
     assert view._custom_vocab_tag_editor._input_field.value == ""  # noqa: SLF001
     assert _custom_vocab_chip_terms(view) == []
-    assert view._google_key.value == "typed-google-draft"
+    assert view._gemini_key.value == "typed-google-draft"
     assert view._openrouter_key.value == "pkce-openrouter-key"
     assert view._openrouter_key._current_status == "success"
     assert view._llm_text.content.value == view._get_llm_display_label(
@@ -3590,63 +3547,6 @@ def test_refresh_after_openrouter_pkce_success_preserves_unrelated_drafts(
         "deepseek_api_key",
     ]
     assert store.set_calls == []
-
-
-def test_on_llm_selected_updates_gemini_model(
-    monkeypatch: pytest.MonkeyPatch, settings_events
-) -> None:
-    settings = _vnext(
-        llm="deepseek",
-        model=TranslationModel.DEEPSEEK_V4_FLASH.value,
-        connection=TranslationConnection.OFFICIAL_BYOK.value,
-    )
-    settings = _vnext(settings, system_prompt="G")
-
-    view, _ = _make_settings_view(monkeypatch, settings_events)
-    settings_events.load(view, settings, config_path=Path("settings.json"))
-    view._on_llm_selected(TranslationModel.GEMINI_FLASH.value)
-
-    pending = view.build_provider_apply_settings()
-
-    assert _llm(settings) == LLMProviderName.DEEPSEEK.value
-    assert settings.intent.translation.gemini.llm_model == GeminiLLMModel.GEMINI_FLASH.value
-    assert pending is not None
-    assert (
-        apply_provider_intent(settings_events.settings, pending).intent.translation.model
-        == TranslationModel.GEMINI_FLASH.value
-    )
-    assert (
-        apply_provider_intent(settings_events.settings, pending).intent.translation.connection
-        == TranslationConnection.OFFICIAL_BYOK.value
-    )
-    assert (
-        apply_provider_intent(settings_events.settings, pending).intent.translation.gemini.llm_model
-        == GeminiLLMModel.GEMINI_FLASH.value
-    )
-    assert view._prompt_editor.value == "G"
-    assert settings.intent.prompts.system_prompt_override == "G"
-    assert view.has_provider_changes is True
-
-
-def test_on_llm_selected_logs_only_changed_fields_for_provider_switch(
-    monkeypatch: pytest.MonkeyPatch, settings_events
-) -> None:
-    settings = AppSettingsVNext()
-    settings = _vnext(
-        settings,
-        model=TranslationModel.GEMINI_FLASH,
-        connection=TranslationConnection.OFFICIAL_BYOK,
-    )
-    settings = _vnext(settings, llm=LLMProviderName.GEMINI)
-    basic_messages: list[str] = []
-
-    view, _ = _make_settings_view(monkeypatch, settings_events)
-    settings_events.load(view, settings, config_path=Path("settings.json"))
-    view.runtime_log_basic = lambda message, *, level=logging.INFO: basic_messages.append(message)
-
-    view._on_llm_selected(TranslationModel.QWEN_38_FLASH.value)
-
-    assert basic_messages == ["[Settings] LLM provider changed: gemini -> qwen"]
 
 
 def test_on_llm_selected_skips_log_when_selection_is_unchanged(
@@ -3748,13 +3648,13 @@ def test_on_secret_change_saves_and_clears_keys(
     settings_events.load(view, settings, config_path=Path("settings.json"))
     view.on_secret_cleared = lambda key: cleared.append(key)
 
-    view._on_secret_change("google_api_key", "abc")
-    view._on_secret_change("google_api_key", "")
+    view._on_secret_change("gemini_api_key", "abc")
+    view._on_secret_change("gemini_api_key", "")
 
-    assert store.values.get("google_api_key") is None
-    assert store.set_calls == [("google_api_key", "abc")]
-    assert store.delete_calls == ["google_api_key"]
-    assert cleared == ["google_api_key"]
+    assert store.values.get("gemini_api_key") is None
+    assert store.set_calls == [("gemini_api_key", "abc")]
+    assert store.delete_calls == ["gemini_api_key"]
+    assert cleared == ["gemini_api_key"]
 
 
 def test_audio_and_vad_handlers_update_state(
@@ -3878,14 +3778,13 @@ def test_update_api_visibility_shows_selected_peer_deepgram_credentials(
     settings = AppSettingsVNext()
     settings = _vnext(settings, stt_provider=STTProviderName.LOCAL_FUN_ASR_MLT_NANO)
     settings = _vnext(settings, peer_stt_provider=STTProviderName.DEEPGRAM)
-    settings = _vnext(settings, llm=LLMProviderName.GEMINI)
+    settings = _vnext(settings, llm=LLMProviderName.OPENAI)
 
     view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
     view._update_api_visibility()
 
     assert view._deepgram_key.visible is True
     assert view._soniox_key.visible is False
-    assert view._google_key.visible is True
 
 
 def test_update_api_visibility_keeps_peer_qwen_credentials_visible_when_peer_disabled(
@@ -3894,7 +3793,7 @@ def test_update_api_visibility_keeps_peer_qwen_credentials_visible_when_peer_dis
     settings = AppSettingsVNext()
     settings = _vnext(settings, stt_provider=STTProviderName.LOCAL_FUN_ASR_MLT_NANO)
     settings = _vnext(settings, peer_stt_provider=STTProviderName.QWEN_AUDIO)
-    settings = _vnext(settings, llm=LLMProviderName.GEMINI)
+    settings = _vnext(settings, llm=LLMProviderName.OPENAI)
     view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
     view._update_api_visibility()
 
@@ -3923,7 +3822,7 @@ def test_update_api_visibility_shows_shared_qwen_region_for_peer_qwen_only(
     settings = AppSettingsVNext()
     settings = _vnext(settings, stt_provider=STTProviderName.SONIOX)
     settings = _vnext(settings, peer_stt_provider=STTProviderName.QWEN_AUDIO)
-    settings = _vnext(settings, llm=LLMProviderName.GEMINI)
+    settings = _vnext(settings, llm=LLMProviderName.OPENAI)
     settings = _vnext(settings, qwen_region=QwenRegion.BEIJING)
 
     view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
@@ -3979,25 +3878,283 @@ def test_on_peer_stt_selected_refreshes_api_visibility_and_redraws_immediately(
     assert "api_keys_column" in api_key_updates
 
 
-def test_peer_auto_detection_languages_card_stays_on_prompt_tab(
+@pytest.mark.parametrize(
+    ("route", "model", "chatgpt", "openai", "gemini", "remaining"),
+    [
+        ("managed", "luna", False, False, False, True),
+        ("chatgpt", "luna", True, False, False, False),
+        ("openai", "luna", False, True, False, False),
+        ("gemini", "gemini", False, False, True, False),
+    ],
+)
+def test_photo_route_shows_only_its_own_card(
+    monkeypatch: pytest.MonkeyPatch,
+    settings_events,
+    route: str,
+    model: str,
+    chatgpt: bool,
+    openai: bool,
+    gemini: bool,
+    remaining: bool,
+) -> None:
+    settings = AppSettingsVNext()
+    settings = replace(
+        settings,
+        intent=replace(settings.intent, photo=replace(settings.intent.photo, route=route)),
+    )
+    view, _ = _make_settings_view(monkeypatch, settings_events)
+    settings_events.load(view, settings, config_path=Path("settings.json"))
+
+    photo_controls = _subtab_controls(view, "photo")
+    assert view._photo_chatgpt_view.card in photo_controls
+    assert view._photo_openai_card in photo_controls
+    assert view._photo_gemini_card in photo_controls
+    assert view._photo_remaining_card in photo_controls
+    assert view._photo_chatgpt_view.card is not view._chatgpt_account_card
+    assert view._photo_chatgpt_view.card.visible is chatgpt
+    assert view._photo_openai_card.visible is openai
+    assert view._photo_gemini_card.visible is gemini
+    assert view._photo_remaining_card.visible is remaining
+    assert view._photo_model_text.content.value == t(f"settings.photo.model.{model}")
+    assert view._photo_route_text.content.value == t(f"settings.photo.route.{route}")
+    assert _row_card_titles(photo_controls[0]) == [
+        t("settings.photo.enabled.title"),
+        t("settings.photo.model.title"),
+        t("settings.photo.route.title"),
+    ]
+
+
+@pytest.mark.parametrize("route", ["gemini", "openai"])
+def test_photo_result_after_credential_card_hide_and_show_updates_without_motion(
+    monkeypatch: pytest.MonkeyPatch, settings_events, route: str
+) -> None:
+    settings = AppSettingsVNext()
+    settings = replace(
+        settings,
+        intent=replace(settings.intent, photo=replace(settings.intent.photo, route=route)),
+    )
+    view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
+    view._settings_subtab_shell.select_tab("photo")
+    page = LoopPage()
+    field = getattr(view, f"_photo_{route}_key")
+    card = getattr(view, f"_photo_{route}_card")
+    icon = field._status_icon
+    for control in (field, field._text_field, icon):
+        Mount(monkeypatch, control, page)
+
+    async def verify(provider: str, _key: str) -> ProviderCredentialVerificationOutcome:
+        view._on_photo_route_selected("managed")
+        assert not card.visible
+        view._on_photo_route_selected(route)
+        assert card.visible
+        return ProviderCredentialVerificationOutcome(status="verified", provider=provider)
+
+    view.on_verify_api_key = verify
+    try:
+        assert card.visible
+        field.value = "synthetic-key"
+        page.loop.run_until_complete(field.controller.verify_direct(field.value))
+
+        assert icon.icon == ft.Icons.CHECK_CIRCLE_ROUNDED
+        assert icon.scale == 1.0
+        assert not motion.is_animating(icon)
+    finally:
+        page.loop.close()
+
+
+@pytest.mark.parametrize(
+    ("route", "options"),
+    [
+        ("chatgpt", ["managed", "chatgpt", "openai"]),
+        ("gemini", ["gemini"]),
+    ],
+)
+def test_photo_connection_choices_follow_the_selected_model(
+    monkeypatch: pytest.MonkeyPatch, settings_events, route: str, options: list[str]
+) -> None:
+    settings = AppSettingsVNext()
+    settings = replace(
+        settings,
+        intent=replace(settings.intent, photo=replace(settings.intent.photo, route=route)),
+    )
+    view, _ = _make_settings_view(monkeypatch, settings_events)
+    attach_dummy_page(monkeypatch, view)
+    settings_events.load(view, settings, config_path=Path("settings.json"))
+    opened: list[tuple[list[str], str]] = []
+    descriptions: dict[str, str | None] = {}
+
+    class CapturingModal:
+        def __init__(self, page_arg, title, options, on_select, **kwargs):
+            self._values = [option.value for option in options]
+            if kwargs.get("show_description"):
+                descriptions.update({option.value: option.description for option in options})
+
+        def open(self, current: str) -> None:
+            opened.append((self._values, current))
+
+    monkeypatch.setattr(settings_view, "SettingsModal", CapturingModal)
+    view._on_photo_model_click(None)
+    view._on_photo_route_click(None)
+
+    model = "gemini" if route == "gemini" else "luna"
+    assert opened == [(["luna", "gemini"], model), (options, route)]
+    assert descriptions == {
+        option: (t("settings.photo.route.managed.description") if option == "managed" else None)
+        for option in options
+    }
+
+
+def test_photo_model_choice_switches_to_that_models_default_connection(
+    monkeypatch: pytest.MonkeyPatch, settings_events
+) -> None:
+    settings = AppSettingsVNext()
+    settings = replace(
+        settings,
+        intent=replace(settings.intent, photo=replace(settings.intent.photo, route="openai")),
+    )
+    view, _ = _make_settings_view(monkeypatch, settings_events)
+    settings_events.load(view, settings, config_path=Path("settings.json"))
+
+    view._on_photo_model_selected("luna")
+    assert settings_events.settings.intent.photo.route == "openai"
+
+    view._on_photo_model_selected("gemini")
+    assert settings_events.settings.intent.photo.route == "gemini"
+    assert view._photo_model_text.content.value == t("settings.photo.model.gemini")
+    assert view._photo_gemini_card.visible is True
+
+    view._on_photo_model_selected("luna")
+    assert settings_events.settings.intent.photo.route == "managed"
+    assert view._photo_route_text.content.value == t("settings.photo.route.managed")
+    assert view._photo_remaining_card.visible is True
+
+
+def test_photo_remaining_card_uses_the_managed_usage_bar_with_the_daily_count(
+    monkeypatch: pytest.MonkeyPatch, settings_events
+) -> None:
+    from puripuly_heart.ui.components.managed_trial_usage_bar import ManagedTrialUsageBar
+
+    view, _ = _make_settings_view(monkeypatch, settings_events)
+    settings_events.load(view, AppSettingsVNext(), config_path=Path("settings.json"))
+
+    bar = view._photo_remaining_bar
+    assert isinstance(bar, ManagedTrialUsageBar)
+    assert _tree_contains_control(view._photo_remaining_card, bar)
+    assert _tree_contains_control(view._photo_remaining_card, view._photo_remaining_promotion)
+    assert view._photo_remaining_title.value == t("settings.photo.remaining.title")
+    assert view._photo_remaining_promotion.value == t("settings.photo.remaining.promotion")
+    assert bar._remaining_text.value == t("settings.managed_trial_usage.remaining_placeholder")
+
+    view.set_photo_status(PhotoStatusSnapshot(route="managed", remaining=20, allowance=25))
+
+    assert bar.percent == 80
+    assert bar._remaining_text.value == t(
+        "settings.photo.remaining.value", remaining=20, allowance=25
+    )
+
+
+def test_agent_navigation_opens_the_tab_that_holds_each_section(
+    monkeypatch: pytest.MonkeyPatch, settings_events
+) -> None:
+    view, _ = _make_settings_view(monkeypatch, settings_events)
+    opened = []
+
+    for section, tab in (("photo", "photo"), ("prompts", "api"), ("api", "api")):
+        result = view.open_agent_section(section, None, show_settings=lambda: opened.append(1))
+        assert result["opened"] is True
+        assert view._settings_subtab_shell.active_key == tab
+    assert len(opened) == 3
+
+
+def test_photo_gemini_field_shares_the_gemini_secret(
+    monkeypatch: pytest.MonkeyPatch, settings_events
+) -> None:
+    view, _ = _make_settings_view(monkeypatch, settings_events)
+    saved = []
+    monkeypatch.setattr(view, "_on_secret_change", lambda key, value: saved.append((key, value)))
+
+    view._on_gemini_secret_change("gemini_api_key", "synthetic-gemini")
+
+    assert view._gemini_key.value == "synthetic-gemini"
+    assert view._photo_gemini_key.value == "synthetic-gemini"
+    assert saved == [("gemini_api_key", "synthetic-gemini")]
+
+
+def test_photo_openai_field_shares_the_openai_secret(
+    monkeypatch: pytest.MonkeyPatch, settings_events
+) -> None:
+    view, _ = _make_settings_view(monkeypatch, settings_events)
+    saved = []
+    monkeypatch.setattr(view, "_on_secret_change", lambda key, value: saved.append((key, value)))
+
+    view._on_openai_secret_change("openai_api_key", "synthetic-openai")
+
+    assert view._openai_key.value == "synthetic-openai"
+    assert view._photo_openai_key.value == "synthetic-openai"
+    assert saved == [("openai_api_key", "synthetic-openai")]
+
+
+def test_speech_hint_cards_precede_api_keys_and_system_prompt_ends_translation_tab(
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
     settings = AppSettingsVNext()
     view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
 
-    prompt_cards = _prompt_tab_cards(view)
-    assert prompt_cards[0] is _prompt_tab_card(view, t("settings.section.custom_vocabulary"))
-    assert prompt_cards[1] is view._peer_auto_languages_card
-    assert prompt_cards[2] is _prompt_tab_card(view, t("settings.section.persona"))
-    assert view._peer_auto_languages_card.visible is True
-    assert view._peer_auto_languages_card not in _subtab_controls(view, "api")
+    api_controls = _subtab_controls(view, "api")
+    assert api_controls[-4] is _full_width_card(view, t("settings.section.custom_vocabulary"))
+    assert api_controls[-3] is view._peer_auto_languages_card
+    assert _row_card_titles(api_controls[-2]) == [t("settings.section.api_keys")]
+    assert api_controls[-1] is _full_width_card(view, t("settings.section.persona"))
+    general_controls = _subtab_controls(view, "general")
+    assert all(
+        not _tree_contains_control(control, view._persona_card) for control in general_controls
+    )
+    assert settings_view._SETTINGS_SUBTAB_ORDER == ("api", "photo", "general", "overlay")
+
+
+@pytest.mark.parametrize(
+    ("stt_provider", "peer_stt_provider", "peer_source_mode", "vocabulary", "hints"),
+    [
+        (STTProviderName.SONIOX, STTProviderName.SONIOX, "auto", True, True),
+        (STTProviderName.DEEPGRAM, STTProviderName.GEMINI_TRANSCRIBE, "auto", True, True),
+        (STTProviderName.SONIOX, STTProviderName.SONIOX, "manual", True, True),
+        (STTProviderName.DEEPGRAM, STTProviderName.QWEN_AUDIO, "manual", True, True),
+        (STTProviderName.LOCAL_CPU_AUTO, STTProviderName.LOCAL_CPU_AUTO, "auto", False, False),
+        (STTProviderName.LOCAL_CPU_AUTO, STTProviderName.ELEVENLABS_SCRIBE, "auto", False, False),
+    ],
+)
+def test_speech_hint_cards_appear_only_when_the_selected_recognizer_uses_them(
+    monkeypatch: pytest.MonkeyPatch,
+    settings_events,
+    stt_provider: STTProviderName,
+    peer_stt_provider: STTProviderName,
+    peer_source_mode: str,
+    vocabulary: bool,
+    hints: bool,
+) -> None:
+    settings = _vnext(
+        AppSettingsVNext(),
+        stt_provider=stt_provider,
+        peer_stt_provider=peer_stt_provider.value,
+        peer_source_mode=peer_source_mode,
+    )
+    view, _ = _make_settings_view(monkeypatch, settings_events)
+    settings_events.load(view, settings, config_path=Path("settings.json"))
+
+    assert view._custom_vocab_card.visible is vocabulary
+    assert view._peer_auto_languages_card.visible is hints
 
 
 def test_peer_auto_detection_languages_card_loads_saved_hints(
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
     settings = AppSettingsVNext()
-    settings = _vnext(settings, peer_expected_languages=["ja", "zh-TW"])
+    settings = _vnext(
+        settings,
+        peer_expected_languages=["ja", "zh-TW"],
+        peer_stt_provider=STTProviderName.SONIOX.value,
+        peer_source_mode="auto",
+    )
     view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
     settings_events.load(view, settings, config_path=Path("settings.json"))
 
@@ -4231,22 +4388,70 @@ def test_desktop_gui_caption_location_selector_updates_settings_with_localized_c
 
     assert captured["title"] == t("settings.overlay.caption_location")
     assert captured["show_description"] is True
-    assert [option.value for option in captured["options"]] == ["steamvr", "desktop"]
+    assert [option.value for option in captured["options"]] == [
+        "steamvr",
+        "steamvr_compatibility",
+        "desktop",
+    ]
     assert [option.label for option in captured["options"]] == [
         t("settings.overlay.target.steamvr"),
+        t("settings.overlay.target.steamvr_compatibility"),
         t("settings.overlay.target.desktop"),
     ]
+    assert [option.description for option in captured["options"]] == ["", "", ""]
     assert captured["current"] == "steamvr"
+
+    captured_on_select = captured["on_select"]
+    assert callable(captured_on_select)
+    captured_on_select("steamvr_compatibility")
+
+    assert settings.intent.overlay.target == "steamvr"
+    assert settings.intent.overlay.vr_compatibility_mode is False
+    assert settings_events.settings.intent.overlay.target == "steamvr"
+    assert settings_events.settings.intent.overlay.vr_compatibility_mode is True
+    assert view._overlay_target_button.content.value == t(
+        "settings.overlay.target.steamvr_compatibility"
+    )
+    assert len(changed) == 1
+    assert changed[0].intent.overlay.target == "steamvr"
+    assert changed[0].intent.overlay.vr_compatibility_mode is True
+
+    view._on_overlay_target_click(None)
+    assert captured["current"] == "steamvr_compatibility"
 
     captured_on_select = captured["on_select"]
     assert callable(captured_on_select)
     captured_on_select("desktop")
 
-    assert settings.intent.overlay.target == "steamvr"
     assert settings_events.settings.intent.overlay.target == "desktop"
+    assert settings_events.settings.intent.overlay.vr_compatibility_mode is False
     assert view._overlay_target_button.content.value == t("settings.overlay.target.desktop")
+    assert len(changed) == 2
+    assert changed[1].intent.overlay.target == "desktop"
+    assert changed[1].intent.overlay.vr_compatibility_mode is False
+
+
+def test_desktop_reselection_clears_saved_vr_compatibility(
+    monkeypatch: pytest.MonkeyPatch, settings_events
+) -> None:
+    settings = AppSettingsVNext()
+    settings = replace(
+        settings,
+        intent=replace(
+            settings.intent,
+            overlay=replace(settings.intent.overlay, target="desktop", vr_compatibility_mode=True),
+        ),
+    )
+    view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
+    changed: list[AppSettingsVNext] = []
+    settings_events.on_change = changed.append
+
+    view._on_overlay_target_selected("desktop")
+    view._on_overlay_target_selected("desktop")
+
     assert len(changed) == 1
     assert changed[0].intent.overlay.target == "desktop"
+    assert changed[0].intent.overlay.vr_compatibility_mode is False
 
 
 def test_desktop_gui_product_standard_cards_show_current_values_and_desktop_only_controls(
@@ -4340,7 +4545,7 @@ def test_desktop_gui_background_transparency_card_adjusts_in_ten_percent_steps(
 
     assert view._desktop_overlay_background_alpha_value_text.value == "50%"
 
-    view._on_desktop_overlay_background_alpha_step(0.1)
+    view._desktop_overlay_background_alpha_increase_button.on_click(None)
 
     assert settings_events.settings is not None
     assert (
@@ -4351,8 +4556,8 @@ def test_desktop_gui_background_transparency_card_adjusts_in_ten_percent_steps(
     assert settings.intent.overlay.desktop_flet.visual.background_alpha == pytest.approx(0.5)
     assert changed[-1] is not settings
 
-    view._on_desktop_overlay_background_alpha_step(-0.1)
-    view._on_desktop_overlay_background_alpha_step(-0.1)
+    view._desktop_overlay_background_alpha_decrease_button.on_click(None)
+    view._desktop_overlay_background_alpha_decrease_button.on_click(None)
 
     assert (
         settings_events.settings.intent.overlay.desktop_flet.visual.background_alpha
@@ -4391,8 +4596,8 @@ def test_desktop_gui_background_transparency_card_clamps_to_zero_and_one(
     view, _ = _make_settings_view(monkeypatch, settings_events)
     settings_events.load(view, settings, config_path=Path("settings.json"))
 
-    view._on_desktop_overlay_background_alpha_step(0.1)
-    view._on_desktop_overlay_background_alpha_step(0.1)
+    view._desktop_overlay_background_alpha_increase_button.on_click(None)
+    view._desktop_overlay_background_alpha_increase_button.on_click(None)
 
     assert settings_events.settings is not None
     assert (
@@ -4422,14 +4627,328 @@ def test_desktop_gui_background_transparency_card_clamps_to_zero_and_one(
         config_path=Path("settings.json"),
     )
     view._sync_desktop_overlay_main_controls()
-    view._on_desktop_overlay_background_alpha_step(-0.1)
-    view._on_desktop_overlay_background_alpha_step(-0.1)
+    view._desktop_overlay_background_alpha_decrease_button.on_click(None)
+    view._desktop_overlay_background_alpha_decrease_button.on_click(None)
 
     assert (
         settings_events.settings.intent.overlay.desktop_flet.visual.background_alpha
         == pytest.approx(1.0)
     )
     assert view._desktop_overlay_background_alpha_value_text.value == "0%"
+
+
+@pytest.fixture
+def settings_motion_page():
+    page = LoopPage()
+    yield page
+    page.loop.close()
+
+
+@pytest.mark.parametrize("field", ["distance", "background_alpha"])
+def test_stepper_limit_rechecks_and_shakes_without_applying(
+    monkeypatch: pytest.MonkeyPatch, settings_events, settings_motion_page: LoopPage, field: str
+) -> None:
+    settings = _vnext(
+        overlay_target="desktop" if field == "background_alpha" else "steamvr",
+        overlay_background_alpha=0.0,
+        overlay_distance=2.0,
+    )
+    view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
+    card_name = "_overlay_distance" if field == "distance" else "_desktop_overlay_background_alpha"
+    card = getattr(view, f"{card_name}_card")
+    lane = getattr(view, f"{card_name}_increase_button")
+    glyph = getattr(view, f"{card_name}_increase_glyph")
+    label = getattr(view, f"{card_name}_value_text")
+    for control in (card, glyph, label):
+        Mount(monkeypatch, control, settings_motion_page)
+    updates = Mount(monkeypatch, view, settings_motion_page)
+    applies: list[None] = []
+    view.on_overlay_calibration_apply = lambda: applies.append(None) or OverlayCalibration()
+
+    if field == "distance":
+        view.set_overlay_calibration(OverlayCalibration(distance=1.95))
+        lane.on_tap_down(None)
+        assert card.scale == motion.BOUNCE_SCALE
+        view.set_overlay_calibration(OverlayCalibration(distance=2.0))
+        lane.on_click(None)
+        assert card.offset.x == motion.SHAKE_AMPLITUDE
+
+    for _ in range(2):
+        lane.on_tap_down(None)
+        assert card.offset.x == motion.SHAKE_AMPLITUDE
+        assert card.offset.transform_hit_tests is False
+        lane.on_click(None)
+    assert card.scale == 1.0
+    assert glyph.offset == label.offset == ft.Offset(0, 0)
+    assert label.opacity == 1.0
+    assert label.value == ("2.00" if field == "distance" else "100%")
+    assert settings_events.immediate_intents == []
+    assert applies == []
+    assert updates.updates == 0
+
+    settings_motion_page.drain(0.31)
+    assert card.offset == ft.Offset(0, 0)
+
+
+def test_hovered_toggle_keeps_its_label_and_settles_to_pointer_leave(
+    monkeypatch: pytest.MonkeyPatch, settings_events, settings_motion_page: LoopPage
+) -> None:
+    view, _ = _make_settings_view(monkeypatch, settings_events, settings=AppSettingsVNext())
+    card = view._overlay_translation_card
+    action = view._overlay_translation_button
+    label = action.content
+    for control in (card, label):
+        Mount(monkeypatch, control, settings_motion_page)
+    settings_events.on_change = lambda incoming: settings_events.load(
+        view, incoming, config_path=Path("settings.json")
+    )
+    enter = SimpleNamespace(data="true", control=action)
+    leave = SimpleNamespace(data="false", control=action)
+
+    card.on_hover(enter)
+    action.on_hover(enter)
+    assert card.scale == motion.HOVER_LIFT_SCALE
+    assert label.color == COLOR_PRIMARY
+    action.on_click(None)
+    assert card.scale == motion.BOUNCE_SCALE
+    assert action.content is label and isinstance(label, ft.Text)
+    assert label.value == t("settings.option.off")
+    assert label.offset.y == -motion.TEXT_SWAP_OFFSET and label.opacity == 0.0
+    action.on_click(None)
+    assert label.value == t("settings.option.on")
+    assert label.offset.y == motion.TEXT_SWAP_OFFSET and label.opacity == 0.0
+
+    card.on_hover(leave)
+    action.on_hover(leave)
+    settings_motion_page.drain(0.12)
+    assert card.scale == 1.0
+    assert label.color == COLOR_ON_BACKGROUND
+    assert label.offset == ft.Offset(0, 0) and label.opacity == 1.0
+    assert settings_events.immediate_intents == [
+        OverlayTranslationSettingsIntent(False),
+        OverlayTranslationSettingsIntent(True),
+    ]
+
+
+@pytest.mark.parametrize("native_return_started", [False, True])
+def test_vr_reset_retires_step_roll_before_publishing_default(
+    monkeypatch: pytest.MonkeyPatch,
+    settings_events,
+    settings_motion_page: LoopPage,
+    native_return_started: bool,
+) -> None:
+    view, _ = _make_settings_view(monkeypatch, settings_events, settings=AppSettingsVNext())
+    view._settings_subtab_shell.select_tab("overlay")
+    label = view._overlay_distance_value_text
+    glyph = view._overlay_distance_increase_glyph
+    card = view._overlay_distance_card
+    for control in (view, card, label, glyph, view._overlay_vr_reset_card):
+        Mount(monkeypatch, control, settings_motion_page)
+    displayed = []
+    monkeypatch.setattr(
+        label, "update", lambda: displayed.append((label.value, label.offset.x, label.opacity))
+    )
+
+    lane = view._overlay_distance_increase_button
+    lane.on_tap_down(None)
+    lane.on_click(None)
+    assert displayed[-1] == ("1.15", -motion.TEXT_SWAP_OFFSET, 0.0)
+    assert glyph.offset.x == motion.NUDGE_DISTANCE
+    if native_return_started:
+        settings_motion_page.drain(0.11)
+        assert label.animate_offset == motion.TEXT_SWAP
+        assert glyph.animate_offset == motion.NUDGE_RETURN
+
+    view._overlay_vr_reset_button.on_click(None)
+    assert [state for state in displayed if state[0] == "1.10"] == [("1.10", 0.0, 1.0)]
+    assert label.animate_offset == label.animate_opacity == glyph.animate_offset == motion.INSTANT
+    assert glyph.offset == ft.Offset(0, 0)
+    assert card.scale == 1.0
+    assert (
+        settings_events.settings.intent.overlay.calibration.distance
+        == OverlayCalibration().distance
+    )
+
+    settings_motion_page.drain(0.37)
+    assert [state for state in displayed if state[0] == "1.10"] == [
+        ("1.10", 0.0, 1.0),
+        ("1.10", motion.TEXT_SWAP_OFFSET, 0.0),
+        ("1.10", 0.0, 1.0),
+    ]
+
+
+@pytest.mark.parametrize(
+    "superseding", [None, "step", "reset", "snapshot", "locale", "subtab", "unmount"]
+)
+def test_vr_position_reset_cascades_only_current_changed_cards(
+    monkeypatch: pytest.MonkeyPatch,
+    settings_events,
+    settings_motion_page: LoopPage,
+    superseding: str | None,
+) -> None:
+    settings = _vnext(overlay_distance=1.35, overlay_offset_y=0.5)
+    view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
+    view._settings_subtab_shell.select_tab("overlay")
+    distance = view._overlay_distance_value_text
+    vertical = view._overlay_offset_y_value_text
+    down = view._overlay_offset_y_increase_glyph
+    reset = view._overlay_vr_reset_card
+    for control in (view, distance, vertical, down, reset):
+        Mount(monkeypatch, control, settings_motion_page)
+    distance_card = Mount(monkeypatch, view._overlay_distance_card, settings_motion_page)
+    vertical_card = Mount(monkeypatch, view._overlay_offset_y_card, settings_motion_page)
+    untouched_card = Mount(monkeypatch, view._overlay_offset_x_card, settings_motion_page)
+    rolls = []
+
+    def observe_roll(label, field, axis):
+        if label.opacity == 0.0:
+            rolls.append((field, getattr(label.offset, axis), label.value))
+
+    monkeypatch.setattr(distance, "update", lambda: observe_roll(distance, "distance", "x"))
+    monkeypatch.setattr(vertical, "update", lambda: observe_roll(vertical, "vertical", "y"))
+
+    view._overlay_vr_reset_button.on_click(None)
+    assert reset.scale == motion.BOUNCE_SCALE
+    assert distance.value == "1.10" and vertical.value == "-0.45"
+    assert settings_events.settings.intent.overlay.calibration == OverlayCalibration()
+
+    expected = ("1.10", "-0.45")
+    if superseding == "step":
+        lane = view._overlay_offset_y_increase_button
+        lane.on_tap_down(None)
+        lane.on_click(None)
+        assert down.offset.y == motion.NUDGE_DISTANCE
+        assert down.offset.transform_hit_tests is False
+        assert vertical.offset.y == -motion.TEXT_SWAP_OFFSET
+        expected = ("1.10", "-0.40")
+    elif superseding == "reset":
+        view._overlay_vr_reset_button.on_click(None)
+    elif superseding == "snapshot":
+        view.set_overlay_calibration(OverlayCalibration(distance=1.55, offset_y=0.75))
+        expected = ("1.55", "0.75")
+    elif superseding == "locale":
+        view.apply_locale()
+    elif superseding == "subtab":
+        view._settings_subtab_shell.select_tab("general")
+        view._settings_subtab_shell.select_tab("overlay")
+    elif superseding == "unmount":
+        view.will_unmount()
+        view.did_mount()
+
+    settings_motion_page.drain(0.37)
+    assert (distance.value, vertical.value) == expected
+    assert untouched_card.updates == 0
+    if superseding is None:
+        assert rolls == [
+            ("distance", motion.TEXT_SWAP_OFFSET, "1.10"),
+            ("vertical", motion.TEXT_SWAP_OFFSET, "-0.45"),
+        ]
+    elif superseding == "step":
+        assert rolls == [("vertical", -motion.TEXT_SWAP_OFFSET, "-0.40")]
+    else:
+        assert rolls == []
+    assert distance_card.updates == (2 if superseding is None else 0)
+    assert vertical_card.updates == (2 if superseding in {None, "step"} else 0)
+    assert all(
+        label.offset == ft.Offset(0, 0) and label.opacity == 1 for label in (distance, vertical)
+    )
+
+
+@pytest.mark.parametrize("confirmation", ["confirmed", "failed", "superseded", "adjusted"])
+def test_desktop_position_reset_cascades_only_when_unlocking(
+    monkeypatch: pytest.MonkeyPatch,
+    settings_events,
+    settings_motion_page: LoopPage,
+    confirmation: str,
+) -> None:
+    view, _ = _make_settings_view(
+        monkeypatch, settings_events, settings=_vnext(overlay_target="desktop")
+    )
+    label = view._desktop_overlay_lock_button.content
+    card = view._desktop_overlay_lock_card
+    reset = view._overlay_desktop_reset_card
+    for control in (view, reset):
+        Mount(monkeypatch, control, settings_motion_page)
+    lock_motion = Mount(monkeypatch, card, settings_motion_page)
+    offsets = []
+    Mount(monkeypatch, label, settings_motion_page)
+    monkeypatch.setattr(label, "update", lambda: offsets.append(label.offset.y))
+    view.set_overlay_runtime_state(
+        "running", overlay_target="desktop", desktop_captions_locked=True
+    )
+    completion_callbacks = []
+    view.on_desktop_overlay_position_reset = completion_callbacks.append
+
+    view._overlay_desktop_reset_button.on_click(None)
+    assert reset.scale == motion.BOUNCE_SCALE
+    settings_motion_page.drain(0.14)
+    view.sync_desktop_overlay_settings(view._overlay_snapshot)
+    assert label.value == t("settings.overlay.desktop.lock.value.locked")
+    assert lock_motion.updates == 0
+    assert offsets == []
+
+    if confirmation == "superseded":
+        view._overlay_desktop_reset_button.on_click(None)
+    elif confirmation == "adjusted":
+        size_requests = []
+        view.on_desktop_overlay_size_change = size_requests.append
+        view._on_desktop_overlay_size_selected("xlarge")
+        assert size_requests == ["xlarge"]
+    unlocked = confirmation != "failed"
+    view.set_overlay_runtime_state(
+        "running", overlay_target="desktop", desktop_captions_locked=not unlocked
+    )
+    if confirmation == "confirmed":
+        settings_motion_page.drain(0.10)
+        assert offsets == []
+        assert lock_motion.updates == 0
+    completion_callbacks[0](unlocked)
+    if confirmation == "superseded":
+        completion_callbacks[1](False)
+    settings_motion_page.drain(0.20)
+
+    assert label.value == t(
+        "settings.overlay.desktop.lock.value.move"
+        if unlocked
+        else "settings.overlay.desktop.lock.value.locked"
+    )
+    if confirmation == "confirmed":
+        assert offsets == [-motion.TEXT_SWAP_OFFSET, 0]
+        assert lock_motion.updates == 2
+        view._overlay_desktop_reset_button.on_click(None)
+        completion_callbacks[1](False)
+        settings_motion_page.drain(0.20)
+        assert offsets.count(-motion.TEXT_SWAP_OFFSET) == 1 and offsets[-1] == 0
+        assert card.scale == motion.rest_scale(card)
+        assert not motion.is_animating(card)
+    else:
+        assert offsets == []
+        assert lock_motion.updates == 0
+
+
+def test_snapshot_hydration_and_locale_do_not_replay_card_entrances(
+    monkeypatch: pytest.MonkeyPatch, settings_events, settings_motion_page: LoopPage
+) -> None:
+    view, _ = _make_settings_view(monkeypatch, settings_events)
+    label = view._overlay_translation_button.content
+    card = view._overlay_translation_card
+    for control in (view, card):
+        Mount(monkeypatch, control, settings_motion_page)
+    Mount(monkeypatch, label, settings_motion_page)
+    opacities = []
+    monkeypatch.setattr(label, "update", lambda: opacities.append(label.opacity))
+    monkeypatch.setattr(view, "update", lambda: opacities.append(label.opacity))
+    settings = AppSettingsVNext()
+    settings_events.load(view, settings, config_path=Path("settings.json"))
+    view.apply_locale()
+    view.sync_desktop_overlay_settings(replace(view._overlay_snapshot, show_translation=False))
+    view.apply_locale()
+    settings_motion_page.drain()
+
+    assert label.value == t("settings.option.off")
+    assert label.opacity == 1.0
+    assert opacities and set(opacities) == {1.0}
+    assert card.scale == 1.0
 
 
 def test_desktop_gui_size_selection_persists_and_emits_settings(
@@ -4754,7 +5273,7 @@ def test_desktop_gui_runtime_position_reset_defers_to_callback_without_stale_emi
     view, _ = _make_settings_view(monkeypatch, settings_events)
     settings_events.load(view, settings, config_path=Path("settings.json"))
     settings_events.on_change = lambda incoming: changed.append(incoming)
-    view.on_desktop_overlay_position_reset = lambda: desktop_resets.append(True)
+    view.on_desktop_overlay_position_reset = lambda _complete: desktop_resets.append(True)
 
     view._on_desktop_overlay_position_reset(None)
 
@@ -4789,7 +5308,7 @@ def test_overlay_failure_i18n_desktop_gui_recovery_actions_are_user_facing(
         view, _ = _make_settings_view(monkeypatch, settings_events)
         settings_events.load(view, settings, config_path=Path("settings.json"))
         view.on_desktop_overlay_recovery_action = recovery_actions.append
-        view.on_view_logs = lambda: details_opened.append(True)
+        view.on_open_agent = lambda: details_opened.append(True)
 
         view.set_overlay_runtime_state(
             "failed",
@@ -4816,7 +5335,7 @@ def test_overlay_failure_i18n_desktop_gui_recovery_actions_are_user_facing(
         ]
 
         view._on_desktop_overlay_primary_action(None)
-        view._on_desktop_overlay_view_logs(None)
+        view._on_desktop_overlay_open_agent(None)
 
         assert recovery_actions == ["reopen"]
         assert details_opened == [True]
@@ -4876,7 +5395,7 @@ def test_api_translation_connection_row_places_cloud_free_tier_card(
     assert len(cards) == 3
     assert _row_card_titles(view._translation_connection_row) == [
         t("settings.cloud_free_tier"),
-        t("settings.soniox_speaker_diarization"),
+        t("settings.speaker_diarization"),
         t("settings.translation_connection"),
     ]
     assert {card.height for card in cards} == {SettingsUnitCard.DEFAULT_HEIGHT}
@@ -4885,55 +5404,94 @@ def test_api_translation_connection_row_places_cloud_free_tier_card(
     assert view._cloud_free_tier_text.content.value == t("settings.cloud_free_tier.inactive")
     assert view._cloud_free_tier_text.on_click is None
     assert view._cloud_free_tier_card.ignore_interactions is True
-    assert cards[1] is view._soniox_speaker_diarization_card
-    assert view._soniox_speaker_diarization_text.content.value == t(
-        "settings.soniox_speaker_diarization.inactive"
+    assert cards[1] is view._speaker_diarization_card
+    assert view._speaker_diarization_text.content.value == t(
+        "settings.speaker_diarization.inactive"
     )
-    assert view._soniox_speaker_diarization_text.on_click is None
+    assert view._speaker_diarization_text.on_click is None
     assert cards[1].ignore_interactions is True
     assert cards[2] is view._translation_connection_card
 
 
-def test_soniox_speaker_detection_toggle_follows_peer_provider_and_preserves_draft(
+def test_speaker_recognition_card_shares_one_value_across_peer_providers(
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
     view, _ = _make_settings_view(monkeypatch, settings_events)
     settings_events.load(
         view,
-        _vnext(stt_provider="soniox", peer_stt_provider="deepgram"),
+        _vnext(stt_provider="elevenlabs_scribe", peer_stt_provider="deepgram"),
         config_path=Path("settings.json"),
     )
+    title = t("settings.speaker_diarization")
 
-    assert view._soniox_speaker_diarization_text.content.value == t(
-        "settings.soniox_speaker_diarization.inactive"
-    )
-    assert view._soniox_speaker_diarization_text.on_click is None
-    assert view._soniox_speaker_diarization_card.ignore_interactions is True
+    def shown() -> tuple[str, str, bool]:
+        return (
+            view._speaker_diarization_title.value,
+            view._speaker_diarization_text.content.value,
+            view.speaker_diarization_control().ignore_interactions,
+        )
 
-    view._on_soniox_speaker_diarization_click(None)
-    assert view._provider_draft is None
+    inactive = (title, t("settings.speaker_diarization.inactive"), True)
+    assert shown() == inactive
+    view._on_speaker_diarization_click(None)
+    assert view.build_provider_apply_settings().edits == ()
 
-    view._on_peer_stt_selected("soniox")
-    view._on_stt_selected("deepgram")
-    assert view._soniox_speaker_diarization_text.content.value == t("settings.option.on")
-    assert view._soniox_speaker_diarization_card.ignore_interactions is False
-
-    view._on_soniox_speaker_diarization_click(None)
-    assert view._provider_draft is not None
-    assert view._provider_draft.soniox_speaker_diarization_enabled is False
-    assert view._soniox_speaker_diarization_text.content.value == t("settings.option.off")
-
-    view._on_peer_stt_selected("deepgram")
-    view._on_stt_selected("soniox")
-    assert view._soniox_speaker_diarization_text.content.value == t(
-        "settings.soniox_speaker_diarization.inactive"
-    )
-    assert view._soniox_speaker_diarization_text.on_click is None
-    assert view._soniox_speaker_diarization_card.ignore_interactions is True
-    assert view._provider_draft.soniox_speaker_diarization_enabled is False
+    view._on_peer_stt_selected("elevenlabs_scribe")
+    assert shown() == (title, t("settings.option.off"), False)
+    view._on_speaker_diarization_click(None)
+    assert shown() == (title, t("settings.option.on"), False)
 
     view._on_peer_stt_selected("soniox")
-    assert view._soniox_speaker_diarization_text.content.value == t("settings.option.off")
+    assert shown() == (title, t("settings.option.on"), False)
+    view._on_speaker_diarization_click(None)
+    assert shown() == (title, t("settings.option.off"), False)
+
+    view._on_peer_stt_selected("elevenlabs_scribe")
+    assert shown() == (title, t("settings.option.off"), False)
+
+    view._on_peer_stt_selected("rolling_free")
+    assert shown() == inactive
+    view._on_speaker_diarization_click(None)
+
+    intent = view.build_provider_apply_settings()
+    assert intent is not None
+    diarization = {
+        type(edit): edit.enabled
+        for edit in intent.edits
+        if isinstance(edit, ScribeSpeakerDiarizationEdit | SonioxSpeakerDiarizationEdit)
+    }
+    assert diarization == {
+        ScribeSpeakerDiarizationEdit: False,
+        SonioxSpeakerDiarizationEdit: False,
+    }
+
+
+def test_speaker_recognition_card_follows_saved_value_of_selected_provider(
+    monkeypatch: pytest.MonkeyPatch, settings_events
+) -> None:
+    view, _ = _make_settings_view(monkeypatch, settings_events)
+    settings = _vnext(stt_provider="deepgram", peer_stt_provider="soniox")
+    settings = replace(
+        settings,
+        intent=replace(
+            settings.intent,
+            stt=replace(
+                settings.intent.stt,
+                soniox=replace(settings.intent.stt.soniox, enable_speaker_diarization=True),
+            ),
+        ),
+    )
+    settings_events.load(view, settings, config_path=Path("settings.json"))
+
+    assert view._speaker_diarization_text.content.value == t("settings.option.on")
+    view._on_peer_stt_selected("elevenlabs_scribe")
+    assert view._speaker_diarization_text.content.value == t("settings.option.off")
+    view._on_speaker_diarization_click(None)
+    assert view._speaker_diarization_text.content.value == t("settings.option.on")
+    view._on_peer_stt_selected("soniox")
+    assert view._speaker_diarization_text.content.value == t("settings.option.on")
+    assert view._provider_draft.soniox_speaker_diarization_enabled is True
+    assert view._provider_draft.scribe_speaker_diarization_enabled is True
 
 
 @pytest.mark.parametrize("locale", ["en", "ko", "ja", "ru", "zh-CN"])
@@ -4956,7 +5514,7 @@ def test_general_osc_card_is_locale_independent(
         ]
         assert _row_card_titles(api_row) == [
             t("settings.cloud_free_tier"),
-            t("settings.soniox_speaker_diarization"),
+            t("settings.speaker_diarization"),
             t("settings.translation_connection"),
         ]
         assert t("settings.cloud_free_tier") in _control_labels(_row_cards(api_row)[0])
@@ -4989,7 +5547,7 @@ def test_api_tab_places_independent_managed_key_card_above_api_keys(
     view, _ = _make_settings_view(monkeypatch, settings_events)
     api_controls = _subtab_controls(view, "api")
 
-    assert len(api_controls) == 9
+    assert len(api_controls) == 12
     assert _row_card_titles(api_controls[0]) == [
         t("settings.section.stt"),
         t("settings.section.peer_stt"),
@@ -4997,7 +5555,7 @@ def test_api_tab_places_independent_managed_key_card_above_api_keys(
     ]
     assert _row_card_titles(api_controls[1]) == [
         t("settings.cloud_free_tier"),
-        t("settings.soniox_speaker_diarization"),
+        t("settings.speaker_diarization"),
         t("settings.translation_connection"),
     ]
     assert api_controls[2] is view._http_extension_host
@@ -5022,8 +5580,11 @@ def test_api_tab_places_independent_managed_key_card_above_api_keys(
     assert _row_card_titles(api_controls[6]) == [t("settings.chatgpt_account.title")]
     assert api_controls[7] is view._managed_key_card
     assert _row_card_titles(api_controls[7]) == [t("settings.managed_key.title")]
-    assert api_controls[8] is not view._api_keys_column
-    assert _row_card_titles(api_controls[8]) == [t("settings.section.api_keys")]
+    assert api_controls[8] is view._custom_vocab_card
+    assert api_controls[9] is view._peer_auto_languages_card
+    assert api_controls[10] is not view._api_keys_column
+    assert _row_card_titles(api_controls[10]) == [t("settings.section.api_keys")]
+    assert api_controls[11] is view._persona_card
 
 
 def test_api_tab_primary_value_typography_is_consistent_across_rows(
@@ -5099,63 +5660,91 @@ def test_general_tab_peer_vad_card_contains_peer_fields_only(
     assert not _tree_contains_control(peer_vad_card, view._vad_slider)
 
 
-def test_overlay_tab_uses_target_specific_unit_card_rows(
+def test_overlay_tab_exposes_target_controls_and_applies_compatibility_mode_option(
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
-    view, _ = _make_settings_view(monkeypatch, settings_events)
+    settings = AppSettingsVNext()
+    view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
+    assert not hasattr(view, "_overlay_vr_compatibility_card")
+    assert not hasattr(view, "_overlay_vr_compatibility_button")
+    assert t("settings.overlay.target.steamvr_compatibility") not in _overlay_tab_card_titles(view)
 
-    overlay_titles = _overlay_tab_card_titles(view)
-    overlay_controls = _subtab_controls(view, "overlay")
+    shared_controls = (
+        view._overlay_target_button,
+        view._overlay_translation_button,
+        view._overlay_peer_original_button,
+    )
+    steamvr_controls = (
+        view._overlay_anchor_button,
+        view._overlay_distance_increase_button,
+        view._overlay_offset_x_increase_button,
+        view._overlay_offset_y_increase_button,
+        view._overlay_text_scale_text,
+        view._overlay_vr_reset_button,
+    )
+    desktop_controls = (
+        view._desktop_overlay_size_button,
+        view._desktop_overlay_lock_button,
+        view._desktop_overlay_background_alpha_increase_button,
+        view._desktop_overlay_swap_caption_languages_button,
+        view._overlay_desktop_reset_button,
+    )
 
-    assert overlay_titles == [
-        t("settings.overlay.caption_location"),
-        t("settings.overlay.show_translation"),
-        t("settings.overlay.show_peer_original"),
-        t("settings.overlay.furigana"),
-        t("settings.overlay.calibration.anchor"),
-        t("settings.overlay.calibration.distance"),
-        t("settings.overlay.calibration.offset_x"),
-        t("settings.overlay.calibration.offset_y"),
-        t("settings.overlay.calibration.text_scale"),
-        t("settings.overlay.position_reset.vr.title"),
-    ]
-    assert len(overlay_controls) == 7
-    assert _row_card_titles(overlay_controls[0]) == [
-        t("settings.overlay.caption_location"),
-        t("settings.overlay.show_translation"),
-        t("settings.overlay.show_peer_original"),
-    ]
-    assert _row_card_titles(overlay_controls[1]) == [t("settings.overlay.furigana")]
-    assert _row_card_titles(overlay_controls[2]) == [
-        t("settings.overlay.calibration.anchor"),
-        t("settings.overlay.calibration.distance"),
-        t("settings.overlay.calibration.offset_x"),
-    ]
-    assert _row_card_titles(overlay_controls[3]) == [
-        t("settings.overlay.calibration.offset_y"),
-        t("settings.overlay.calibration.text_scale"),
-        t("settings.overlay.position_reset.vr.title"),
-    ]
-    assert _row_card_titles(overlay_controls[4]) == [
-        t("settings.overlay.desktop.size.title"),
-        t("settings.overlay.desktop.lock.title"),
-        t("settings.overlay.desktop.background_alpha.title"),
-    ]
-    assert _row_card_titles(overlay_controls[5]) == [
-        t("settings.overlay.desktop.swap_caption_languages.title"),
-        t("settings.overlay.position_reset.desktop.title"),
-    ]
-    assert len(_layout_cards(overlay_controls[6])) == 3
-    assert [getattr(card, "visible", True) for card in _layout_cards(overlay_controls[6])] == [
-        True,
-        True,
-        True,
-    ]
-    assert overlay_controls[2].visible is True
-    assert overlay_controls[3].visible is True
-    assert overlay_controls[4].visible is False
-    assert overlay_controls[5].visible is False
-    assert overlay_controls[6].visible is False
+    def visible_controls() -> set[int]:
+        return {
+            id(control)
+            for row in _subtab_controls(view, "overlay")
+            for control in _iter_control_tree(row, visible_only=True)
+        }
+
+    steamvr = visible_controls()
+    assert all(id(control) in steamvr for control in (*shared_controls, *steamvr_controls))
+    assert all(id(control) not in steamvr for control in desktop_controls)
+    assert id(view._desktop_overlay_status_card) not in steamvr
+    assert view._overlay_target_button.content.value == t("settings.overlay.target.steamvr")
+
+    view._on_overlay_target_selected("steamvr_compatibility")
+    assert settings_events.immediate_intents[-1] == OverlayTargetSettingsIntent(
+        "steamvr", vr_compatibility_mode=True
+    )
+    assert settings_events.settings.intent.overlay.target == "steamvr"
+    assert settings_events.settings.intent.overlay.vr_compatibility_mode is True
+    assert view._overlay_target_button.content.value == t(
+        "settings.overlay.target.steamvr_compatibility"
+    )
+    steamvr_compat = visible_controls()
+    assert all(id(control) in steamvr_compat for control in (*shared_controls, *steamvr_controls))
+    assert all(id(control) not in steamvr_compat for control in desktop_controls)
+
+    view._on_overlay_target_selected("desktop")
+    assert settings_events.immediate_intents[-1] == OverlayTargetSettingsIntent(
+        "desktop", vr_compatibility_mode=False
+    )
+    desktop = visible_controls()
+    assert all(id(control) in desktop for control in (*shared_controls, *desktop_controls))
+    assert all(id(control) not in desktop for control in steamvr_controls)
+    assert id(view._desktop_overlay_status_card) not in desktop
+    assert settings_events.settings.intent.overlay.target == "desktop"
+    assert settings_events.settings.intent.overlay.vr_compatibility_mode is False
+    assert view._overlay_target_button.content.value == t("settings.overlay.target.desktop")
+
+    view._on_overlay_target_selected("steamvr_compatibility")
+    assert settings_events.immediate_intents[-1] == OverlayTargetSettingsIntent(
+        "steamvr", vr_compatibility_mode=True
+    )
+    assert settings_events.settings.intent.overlay.target == "steamvr"
+    assert settings_events.settings.intent.overlay.vr_compatibility_mode is True
+    assert view._overlay_target_button.content.value == t(
+        "settings.overlay.target.steamvr_compatibility"
+    )
+
+    view._on_overlay_target_selected("steamvr")
+    assert settings_events.immediate_intents[-1] == OverlayTargetSettingsIntent(
+        "steamvr", vr_compatibility_mode=False
+    )
+    assert settings_events.settings.intent.overlay.target == "steamvr"
+    assert settings_events.settings.intent.overlay.vr_compatibility_mode is False
+    assert view._overlay_target_button.content.value == t("settings.overlay.target.steamvr")
 
 
 def test_apply_locale_updates_general_clickable_value_fonts_to_zh_cn(
@@ -5217,7 +5806,7 @@ def test_apply_locale_updates_all_settings_clickable_value_fonts_to_zh_cn(
             view._overlay_vr_reset_button,
             view._overlay_desktop_reset_button,
             view._desktop_overlay_primary_action,
-            view._desktop_overlay_view_logs_action,
+            view._desktop_overlay_open_agent_action,
         ):
             assert control.content.font_family == zh_font
     finally:
@@ -5318,20 +5907,6 @@ def test_overlay_reset_card_restores_defaults_immediately(
     )
 
 
-def test_overlay_tab_cards_use_settings_unit_card_defaults(
-    monkeypatch: pytest.MonkeyPatch, settings_events
-) -> None:
-    from puripuly_heart.ui.components.settings.settings_unit_card import SettingsUnitCard
-    from puripuly_heart.ui.components.shared_card_wrapper import SharedCardWrapper
-
-    view, _ = _make_settings_view(monkeypatch, settings_events)
-
-    overlay_cards = _overlay_tab_cards(view)
-    assert all(isinstance(card, SharedCardWrapper) for card in overlay_cards)
-    assert {card.height for card in overlay_cards} == {SettingsUnitCard.DEFAULT_HEIGHT}
-    assert all(card.expand is True for card in overlay_cards)
-
-
 @pytest.mark.parametrize(
     ("field", "title_key", "left_glyph", "right_glyph", "initial", "decreased"),
     [
@@ -5384,38 +5959,27 @@ def test_overlay_stepper_controls_emit_and_display_both_directions(
     )
 
 
-def test_translation_card_no_longer_contains_translation_connection_row(
-    monkeypatch: pytest.MonkeyPatch, settings_events
-) -> None:
-    view, _ = _make_settings_view(monkeypatch, settings_events)
-
-    translation_card = _api_tab_card(view, t("settings.section.translation"))
-    translation_column = translation_card.content.content
-
-    assert view._translation_connection_row not in translation_column.controls
-
-
 @pytest.mark.asyncio
 async def test_verify_key_reports_unavailable_or_provider_result(
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
     view, _ = _make_settings_view(monkeypatch, settings_events)
-    unavailable = await view._verify_key("google", "abc")
+    unavailable = await view._verify_key("gemini", "abc")
     assert unavailable == ProviderCredentialVerificationOutcome(
-        status="unknown", provider="google", error_text="Verification not available"
+        status="unknown", provider="gemini", error_text="Verification not available"
     )
 
     async def fake_verify(provider: str, key: str) -> ProviderCredentialVerificationOutcome:
         return ProviderCredentialVerificationOutcome(
-            status="verified" if provider == "google" else "failed",
+            status="verified" if provider == "gemini" else "failed",
             provider=provider,
             error_text=key,
         )
 
     view.on_verify_api_key = fake_verify
-    available = await view._verify_key("google", "abc")
+    available = await view._verify_key("gemini", "abc")
     assert available == ProviderCredentialVerificationOutcome(
-        status="verified", provider="google", error_text="abc"
+        status="verified", provider="gemini", error_text="abc"
     )
 
 
@@ -5541,21 +6105,28 @@ def test_refresh_prompt_if_empty_displays_default_without_staging_override(
     )
 
 
-def test_on_text_hover_updates_container_once(
-    monkeypatch: pytest.MonkeyPatch, settings_events
+def test_modal_opening_card_keeps_hover_without_bouncing(
+    monkeypatch: pytest.MonkeyPatch, settings_events, settings_motion_page: LoopPage
 ) -> None:
-    view, _ = _make_settings_view(monkeypatch, settings_events)
-    updates: list[str] = []
-    text_control = SimpleNamespace(color=settings_view.COLOR_ON_BACKGROUND)
-    container = SimpleNamespace(
-        content=text_control,
-        update=lambda: updates.append(text_control.color),
-    )
+    view, _ = _make_settings_view(monkeypatch, settings_events, settings=AppSettingsVNext())
+    card = view._overlay_target_card
+    action = view._overlay_target_button
+    label = action.content
+    for control in (view, card, label):
+        Mount(monkeypatch, control, settings_motion_page)
+    colors = []
+    monkeypatch.setattr(label, "update", lambda: colors.append(label.color))
 
-    view._on_text_hover(SimpleNamespace(control=container, data="true"))
+    hover = SimpleNamespace(control=action, data="true")
+    card.on_hover(hover)
+    action.on_hover(hover)
+    action.on_hover(hover)
+    action.on_click(None)
 
-    assert text_control.color == settings_view.COLOR_PRIMARY
-    assert len(updates) == 1
+    assert settings_motion_page.opened
+    assert card.scale == motion.HOVER_LIFT_SCALE
+    assert label.color == COLOR_PRIMARY
+    assert colors == [COLOR_PRIMARY]
 
 
 def test_apply_locale_refreshes_deepseek_api_key_field(
@@ -5653,7 +6224,7 @@ def test_custom_vocabulary_loads_current_source_language_bucket_as_tags(
 
     view, _ = _make_settings_view(monkeypatch, settings_events)
     settings_events.load(view, settings, config_path=Path("settings.json"))
-    custom_vocab_card = _prompt_tab_card(view, t("settings.section.custom_vocabulary"))
+    custom_vocab_card = _full_width_card(view, t("settings.section.custom_vocabulary"))
 
     assert _tree_contains_control(custom_vocab_card, view._custom_vocab_tag_editor)
     assert not hasattr(view, "_custom_vocab_terms")
@@ -5684,97 +6255,83 @@ def test_custom_vocabulary_loads_empty_tags_for_fresh_settings(
     assert view._custom_vocab_tag_editor._chips_wrap.visible is False  # noqa: SLF001
 
 
-def test_custom_vocabulary_card_shows_one_line_provider_support_helper(
+def test_custom_vocabulary_card_header_is_only_the_title(
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
     view, _ = _make_settings_view(monkeypatch, settings_events)
 
-    custom_vocab_card = _prompt_tab_card(view, t("settings.section.custom_vocabulary"))
+    custom_vocab_card = _full_width_card(view, t("settings.section.custom_vocabulary"))
     custom_vocab_column = _wrapped_card_column(custom_vocab_card)
 
-    assert custom_vocab_column.controls[0] is view._custom_vocab_header
-    assert view._custom_vocab_header.controls[0] is view._custom_vocab_title
-    assert view._custom_vocab_header.controls[-1] is view._custom_vocab_description_text
-    assert view._custom_vocab_description_text not in custom_vocab_column.controls
-    assert view._custom_vocab_description_text.value == t("settings.custom_vocabulary.description")
-    assert "Deepgram, Soniox, Gemini Transcribe, Qwen Audio, Scribe" in (
-        view._custom_vocab_description_text.value
-    )
+    assert custom_vocab_column.controls[0] is view._custom_vocab_title
+    assert _control_labels(custom_vocab_card) == [t("settings.section.custom_vocabulary")]
     assert not hasattr(view, "_custom_vocab_info_icon")
     assert t("settings.custom_vocabulary_tooltip") not in _control_tooltips(custom_vocab_card)
 
 
-def test_prompt_tab_uses_shared_full_width_cards(
+def test_prompt_and_hint_cards_allow_their_content_to_set_height(
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
-    from puripuly_heart.ui.components.shared_card_wrapper import SharedCardWrapper
-
     view, _ = _make_settings_view(monkeypatch, settings_events)
 
-    prompt_cards = _subtab_controls(view, "prompt")
+    prompt_cards = [
+        view._custom_vocab_card,
+        view._peer_auto_languages_card,
+        view._persona_card,
+    ]
 
-    assert len(prompt_cards) == 3
-    assert all(isinstance(card, SharedCardWrapper) for card in prompt_cards)
     assert all(card.height is None for card in prompt_cards)
     assert all(card.expand is False for card in prompt_cards)
 
 
-def test_settings_api_unit_cards_use_settings_unit_card_defaults(
-    monkeypatch: pytest.MonkeyPatch, settings_events
-) -> None:
-    from puripuly_heart.ui.components.settings.settings_unit_card import SettingsUnitCard
-
-    view, _ = _make_settings_view(monkeypatch, settings_events)
-
-    unit_cards = [
-        _api_tab_card(view, t("settings.section.stt")),
-        _api_tab_card(view, t("settings.section.peer_stt")),
-        _api_tab_card(view, t("settings.section.translation")),
-        view._translation_connection_card,
-    ]
-
-    assert all(isinstance(card, SettingsUnitCard) for card in unit_cards)
-    assert {card.height for card in unit_cards} == {SettingsUnitCard.DEFAULT_HEIGHT}
-    assert all(card.expand is True for card in unit_cards)
-
-
-def test_general_cards_use_settings_unit_card_defaults(
-    monkeypatch: pytest.MonkeyPatch, settings_events
-) -> None:
-    from puripuly_heart.ui.components.settings.settings_unit_card import SettingsUnitCard
-
-    view, _ = _make_settings_view(monkeypatch, settings_events)
-
-    general_cards = [
-        _general_tab_card(view, t("settings.section.ui")),
-        _general_tab_card(view, t("settings.chatbox_include_source")),
-        _general_tab_card(view, t("settings.clipboard_auto_translate")),
-        _general_tab_card(view, t("settings.vrc_mic_intercept")),
-        _general_tab_card(view, t("settings.osc.connection.title")),
-        _general_tab_card(view, t("settings.audio_host_api")),
-        _general_tab_card(view, t("settings.section.microphone_audio")),
-        _general_tab_card(view, t("settings.section.loopback_audio")),
-        _general_tab_card(view, t("settings.section.self_vad_sensitivity")),
-        _general_tab_card(view, t("settings.section.peer_vad_sensitivity")),
-    ]
-
-    assert all(isinstance(card, SettingsUnitCard) for card in general_cards)
-    assert {card.height for card in general_cards} == {SettingsUnitCard.DEFAULT_HEIGHT}
-    assert all(card.expand is True for card in general_cards)
-    assert all(getattr(row, "height", None) is None for row in _subtab_controls(view, "general"))
-    assert view._translation_connection_row.height is None
-
-
-def test_api_keys_card_uses_shared_full_width_auto_height(
+def test_fixed_settings_cards_fit_declared_row_bounds(
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
     from puripuly_heart.ui.components.shared_card_wrapper import SharedCardWrapper
 
     view, _ = _make_settings_view(monkeypatch, settings_events)
 
+    for tab in ("api", "general", "overlay"):
+        for row in _subtab_controls(view, tab):
+            row_height = getattr(row, "height", None)
+            if row_height is not None:
+                assert isfinite(row_height) and row_height > 0
+            for card in _iter_control_tree(row):
+                if not isinstance(card, SharedCardWrapper) or card.height is None:
+                    continue
+                assert isfinite(card.height) and card.height > 0
+                if row_height is not None:
+                    assert card.height <= row_height
+
+    for card, action in (
+        (view._overlay_vr_reset_card, view._overlay_vr_reset_button),
+        (view._overlay_desktop_reset_card, view._overlay_desktop_reset_button),
+    ):
+        body = card.content
+        assert _tree_contains_control(body, action)
+        padding = body.padding
+        vertical_padding = (
+            padding.top + padding.bottom if isinstance(padding, ft.Padding) else 2 * (padding or 0)
+        )
+        reserved_height = sum(
+            slot.size if isinstance(slot, ft.Text) else (slot.height or 0)
+            for slot in body.content.controls
+            if slot.visible
+        )
+        action_height = action.height if action.height is not None else action.content.size
+        minimum_height = vertical_padding + reserved_height + action_height
+        assert (
+            card.height >= minimum_height
+        ), f"Action needs at least {minimum_height}px within a {card.height}px card"
+
+
+def test_api_keys_card_allows_its_content_to_set_height(
+    monkeypatch: pytest.MonkeyPatch, settings_events
+) -> None:
+    view, _ = _make_settings_view(monkeypatch, settings_events)
+
     api_card = _api_tab_card(view, t("settings.section.api_keys"))
 
-    assert isinstance(api_card, SharedCardWrapper)
     assert api_card.height is None
     assert api_card.expand is False
 
@@ -6100,6 +6657,48 @@ def test_settings_subtab_shell_preserves_per_tab_scroll_state(
     assert general_body.visible is False
 
 
+async def test_settings_scroll_remembers_offset_without_triggering_page_diff(monkeypatch):
+    ft.context.reset_auto_update()
+    connection = Connection()
+    connection.pubsubhub = PubSubHub()
+    sent = []
+    monkeypatch.setattr(connection, "send_message", sent.append)
+    session = Session(connection)
+    label = ft.Text("Before")
+    button = ft.TextButton("Edit", on_click=lambda: setattr(label, "value", "After"))
+    shell = subtab_shell_module.TextSubtabShell(
+        tabs=[subtab_shell_module.TextSubtab("api", "API", (label, button))]
+    )
+    session.page.controls.append(shell)
+    msgpack.packb(
+        session.get_page_patch(), default=configure_encode_object_for_msgpack(ft.BaseControl)
+    )
+    diff = Mock(wraps=session.patch_control)
+    monkeypatch.setattr(session, "patch_control", diff)
+
+    body = shell.body_by_key["api"]
+    await asyncio.create_task(
+        session.dispatch_event(
+            body._i,
+            "scroll",
+            {
+                "event_type": "update",
+                "pixels": 72.5,
+                "min_scroll_extent": 0,
+                "max_scroll_extent": 300,
+                "viewport_dimension": 100,
+                "scroll_delta": 12.5,
+            },
+        )
+    )
+    assert shell.scroll_offsets["api"] == 72.5
+    diff.assert_not_called()
+
+    await asyncio.create_task(session.dispatch_event(button._i, "click", {}))
+    assert label.value == "After"
+    assert any(isinstance(message.body, PatchControlBody) for message in sent)
+
+
 def test_settings_subtab_shell_restores_scroll_on_tab_switch_for_mounted_body(
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
@@ -6139,7 +6738,7 @@ def test_settings_subtab_bar_matches_bottom_nav_family_structure(
         control for control in nav_row.controls if isinstance(control, ft.VerticalDivider)
     ]
 
-    assert isinstance(shell.subtab_bar.content, ft.Row)
+    assert shell.subtab_bar.content is shell.subtab_row
     assert shell.controls[-1] is shell.subtab_bar
     assert shell.spacing == 0
     assert shell.subtab_row.expand is True
@@ -6176,7 +6775,7 @@ def test_settings_subtab_bar_matches_bottom_nav_family_structure(
     assert _subtab_text_color(buttons[1]) == subtab_shell_module.COLOR_SECONDARY
 
     buttons[1].on_click(SimpleNamespace())
-    assert shell.active_key == "general"
+    assert shell.active_key == "photo"
     assert _subtab_text_color(buttons[0]) == subtab_shell_module.COLOR_SECONDARY
     assert _subtab_text_color(buttons[1]) == subtab_shell_module.COLOR_PRIMARY
 
@@ -6248,13 +6847,33 @@ def test_text_subtab_shell_can_render_without_title_and_pin_subtab_bar_to_bottom
     assert shell.controls == [shell.body_region, shell.subtab_bar]
 
 
+@pytest.mark.parametrize("channel", ["self", "peer"])
+def test_gemini_key_visibility_tracks_stt_selection(
+    monkeypatch: pytest.MonkeyPatch, settings_events, channel: str
+) -> None:
+    view, _ = _make_settings_view(monkeypatch, settings_events, settings=AppSettingsVNext())
+    assert view._gemini_key.visible is False
+    assert view._api_keys_card.visible is False
+    select_provider = view._on_stt_selected if channel == "self" else view._on_peer_stt_selected
+
+    select_provider(STTProviderName.GEMINI_TRANSCRIBE.value)
+
+    assert view._gemini_key.visible is True
+    assert view._api_keys_card.visible is True
+
+    select_provider(STTProviderName.LOCAL_CPU_AUTO.value)
+
+    assert view._gemini_key.visible is False
+    assert view._api_keys_card.visible is False
+
+
 def test_update_api_visibility_shows_selected_cloud_free_tier_keys_when_rolling_on(
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
     settings = _vnext(stt_provider=STTProviderName.ROLLING_FREE.value)
     view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
     settings_events.load(view, settings, config_path=Path("settings.json"))
-    assert view._gemini_transcribe_key.visible is True
+    assert view._gemini_key.visible is True
     assert view._deepgram_key.visible is False
     assert view._elevenlabs_scribe_key.visible is False
     assert view._cloud_free_tier_text.content.value == t(
@@ -6273,7 +6892,7 @@ def test_update_api_visibility_shows_selected_cloud_free_tier_keys_when_rolling_
     )
     view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
     settings_events.load(view, settings, config_path=Path("settings.json"))
-    assert view._gemini_transcribe_key.visible is True
+    assert view._gemini_key.visible is True
     assert view._deepgram_key.visible is True
     assert view._elevenlabs_scribe_key.visible is False
 
@@ -6325,7 +6944,7 @@ def test_update_api_visibility_shows_selected_cloud_free_tier_keys_when_peer_rol
     settings = _vnext(peer_stt_provider=STTProviderName.ROLLING_FREE.value)
     view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
     settings_events.load(view, settings, config_path=Path("settings.json"))
-    assert view._gemini_transcribe_key.visible is True
+    assert view._gemini_key.visible is True
     assert view._deepgram_key.visible is False
     assert view._elevenlabs_scribe_key.visible is False
     assert view._cloud_free_tier_text.on_click is not None
@@ -6390,13 +7009,19 @@ def test_cloud_free_tier_selection_gates_member_api_keys(
         )
     )
 
-    assert view._gemini_transcribe_key.visible is True
+    assert view._gemini_key.visible is True
     assert view._elevenlabs_scribe_key.visible is True
     assert view._deepgram_key.visible is False
     assert view._cloud_free_tier_text.content.value == t(
         "settings.cloud_free_tier.count",
         count=2,
     )
+
+    view._on_cloud_free_tier_changed((STTProviderName.ELEVENLABS_SCRIBE.value,))
+
+    assert view._gemini_key.visible is False
+    assert view._elevenlabs_scribe_key.visible is True
+    assert view._deepgram_key.visible is False
 
 
 def test_cloud_free_tier_change_applies_providers(
@@ -6425,7 +7050,6 @@ def test_dedicated_deepgram_stt_still_shows_deepgram_key(
     settings_events.load(view, settings, config_path=Path("settings.json"))
 
     assert view._deepgram_key.visible is True
-    assert view._gemini_transcribe_key.visible is False
     assert view._cloud_free_tier_text.content.value == t("settings.cloud_free_tier.inactive")
     assert view._cloud_free_tier_text.on_click is None
     assert view._cloud_free_tier_card.ignore_interactions is True
@@ -6448,7 +7072,6 @@ def test_cloud_free_tier_card_is_inactive_without_auto_select(
     monkeypatch.setattr(settings_view, "SettingsModal", DummyModal)
     settings_events.load(view, AppSettingsVNext(), config_path=Path("settings.json"))
 
-    assert view._gemini_transcribe_key.visible is False
     assert view._deepgram_key.visible is False
     assert view._elevenlabs_scribe_key.visible is False
     assert view._cloud_free_tier_text.content.value == t("settings.cloud_free_tier.inactive")
@@ -6504,7 +7127,6 @@ def _make_provider_apply_app(
     app._current_tab = 2
     app.view_settings = view
     app.view_dashboard = object()
-    app.view_logs = object()
     app.view_about = object()
     app.content_area = SimpleNamespace(content=None, padding=None, update=lambda: None)
     app._close_open_dialog_for_navigation = lambda: None
@@ -6609,11 +7231,11 @@ async def test_translation_apply_clears_draft_after_history_order_changes(
     monkeypatch: pytest.MonkeyPatch, settings_events
 ) -> None:
     baseline = _vnext(
-        model=TranslationModel.GEMINI_FLASH,
+        model=TranslationModel.GPT_6_LUNA,
         connection=TranslationConnection.OFFICIAL_BYOK,
         connection_history={
             TranslationModel.GEMMA4_26B_31B.value: TranslationConnection.MANAGED,
-            TranslationModel.GEMINI_FLASH.value: TranslationConnection.OFFICIAL_BYOK,
+            TranslationModel.GPT_6_LUNA.value: TranslationConnection.OFFICIAL_BYOK,
         },
     )
     view, _store = _make_settings_view(monkeypatch, settings_events)
@@ -6628,7 +7250,7 @@ async def test_translation_apply_clears_draft_after_history_order_changes(
     assert backend.settings.intent.translation.model == TranslationModel.DEEPSEEK_V4_FLASH_41.value
     assert backend.settings.intent.translation.connection_history == {
         TranslationModel.GEMMA4_26B_31B.value: TranslationConnection.MANAGED.value,
-        TranslationModel.GEMINI_FLASH.value: TranslationConnection.OFFICIAL_BYOK.value,
+        TranslationModel.GPT_6_LUNA.value: TranslationConnection.OFFICIAL_BYOK.value,
         TranslationModel.DEEPSEEK_V4_FLASH_41.value: TranslationConnection.MANAGED.value,
     }
     assert view.has_provider_changes is False
@@ -7069,3 +7691,162 @@ def test_qwen_api_host_change_reverifies_region_key_after_apply(
     asyncio.run(verification())
     assert verified == [("alibaba_singapore", "sk-singapore")]
     assert view._alibaba_key_singapore._current_status == "success"
+
+
+@pytest.mark.parametrize("failure", ["migration", "read"])
+def test_secret_load_evidence_reaches_real_render_transaction(
+    monkeypatch, settings_events, failure
+):
+    from puripuly_heart.app.services import settings_secrets as secret_module
+    from puripuly_heart.app.services.settings.settings_projection import SettingsProjectionOwner
+    from puripuly_heart.app.services.settings.settings_transaction_result import (
+        SettingsTransactionResultOwner,
+    )
+    from puripuly_heart.core.messages import (
+        TRANSACTION_STATUS_SETTINGS_COMMIT_SUCCESS_RUNTIME_APPLIED,
+        TransactionResult,
+    )
+    from puripuly_heart.ui.presentation_adapter import FletUiPresentationAdapter
+
+    class Store(DummySecretStore):
+        def set(self, key, value):
+            if failure == "migration":
+                raise PermissionError(13, "synthetic-private-path")
+            super().set(key, value)
+
+    store = Store({"alibaba_api_key": "synthetic-private-key"})
+    if failure == "read":
+        store.get_failure_key = "deepgram_api_key"
+    view, _ = _make_settings_view(monkeypatch, settings_events, store=store)
+    view.on_settings_changed = settings_events.record_immediate
+    view.on_prompt_apply_settings = settings_events.record_prompt
+    monkeypatch.setattr(
+        view,
+        "_emit_runtime_basic",
+        lambda *_args, **_kwargs: pytest.fail("secret evidence must not add notifications"),
+    )
+
+    def fail_sink(*_args, **_kwargs):
+        raise RuntimeError("synthetic sink failure")
+
+    monkeypatch.setattr(secret_module.logger, "log", fail_sink)
+    settings = AppSettingsVNext()
+    results = SettingsTransactionResultOwner()
+    projection = SettingsProjectionOwner(
+        presentation=FletUiPresentationAdapter(SimpleNamespace(view_settings=view)),
+        config_path=Path("settings.json"),
+        current_settings=lambda: settings,
+        failure_sink=results.add_presentation_result,
+    )
+    with results.capture() as captured:
+        results.set(
+            TransactionResult(
+                status=TRANSACTION_STATUS_SETTINGS_COMMIT_SUCCESS_RUNTIME_APPLIED,
+                message=None,
+                diagnostics=None,
+            )
+        )
+        rendered = projection.render(settings)
+        assert rendered.loaded is True, (
+            rendered.diagnostics.fields if rendered.diagnostics else None
+        )
+        assert rendered.diagnostics is None
+        assert len(captured.current.secondary_diagnostics) == (2 if failure == "migration" else 1)
+    assert captured.current.status == TRANSACTION_STATUS_SETTINGS_COMMIT_SUCCESS_RUNTIME_APPLIED
+    assert projection.capture(settings).can_rebase is True
+    if failure == "migration":
+        assert view._alibaba_key_beijing.value == "synthetic-private-key"
+        assert view._alibaba_key_singapore.value == "synthetic-private-key"
+    assert "synthetic-private" not in str(rendered)
+    assert "synthetic-private" not in str(captured.current)
+
+
+@pytest.mark.parametrize("pkce", [False, True])
+def test_store_creation_and_basic_log_cofailure_preserves_secret_render_evidence(
+    monkeypatch, settings_events, pkce
+):
+    from puripuly_heart.app.services.settings.settings_projection import SettingsProjectionOwner
+    from puripuly_heart.app.services.settings.settings_transaction_result import (
+        SettingsTransactionResultOwner,
+    )
+    from puripuly_heart.core.diagnostics import exception_diagnostics
+    from puripuly_heart.core.messages import (
+        TRANSACTION_STATUS_SETTINGS_COMMIT_SUCCESS_RUNTIME_APPLIED,
+        TransactionResult,
+    )
+    from puripuly_heart.ui.presentation_adapter import FletUiPresentationAdapter
+
+    settings = AppSettingsVNext()
+    view, _ = _make_settings_view(monkeypatch, settings_events, settings=settings)
+
+    def fail_store():
+        raise PermissionError(13, "synthetic-private-store")
+
+    upstream = exception_diagnostics(
+        OSError(5, "synthetic-private-upstream"),
+        component="settings_secrets",
+        operation="secret_read",
+        code="settings_secret_failed",
+    )
+    method = "load_openrouter_pkce" if pkce else "load"
+    original_load = getattr(SettingsSecretsOwner, method)
+    original_results = []
+
+    def observed_load(owner):
+        result = original_load(owner)
+        original_results.append(result)
+        return replace(
+            result,
+            secondary_diagnostics=(
+                replace(upstream, cause_id=result.diagnostics.diagnostic_id),
+                *result.secondary_diagnostics,
+            ),
+        )
+
+    monkeypatch.setattr(SettingsSecretsOwner, method, observed_load)
+    view._settings_secrets = SettingsSecretsOwner(fail_store)
+    warnings = []
+
+    def fail_basic_log(message, **_kwargs):
+        warnings.append(message)
+        raise RuntimeError("synthetic-private-logger")
+
+    view.runtime_log_basic = fail_basic_log
+    view.show_snackbar = lambda *_args: pytest.fail("cofailure must not add a notification")
+    results = SettingsTransactionResultOwner()
+    projection = SettingsProjectionOwner(
+        presentation=FletUiPresentationAdapter(SimpleNamespace(view_settings=view)),
+        config_path=Path("settings.json"),
+        current_settings=lambda: settings,
+        failure_sink=results.add_presentation_result,
+    )
+    with results.capture() as captured:
+        results.set(
+            TransactionResult(
+                status=TRANSACTION_STATUS_SETTINGS_COMMIT_SUCCESS_RUNTIME_APPLIED,
+                message=None,
+                diagnostics=None,
+            )
+        )
+        if pkce:
+            provider, _, prompt, _ = settings_view_surface_snapshots(settings)
+            rendered = projection.refresh_after_openrouter_pkce_success(
+                provider=provider, prompt=prompt, compatibility_settings=settings
+            )
+        else:
+            rendered = projection.render(settings)
+        assert rendered.loaded is True
+        assert rendered.diagnostics is None
+        retained = captured.current.secondary_diagnostics
+        assert retained[0].diagnostic_id == original_results[0].diagnostics.diagnostic_id
+        assert retained[0].code == "settings_secret_failed"
+        assert retained[0].fields["errno"] == 13
+        assert retained[1].diagnostic_id == upstream.diagnostic_id
+        assert retained[2].code == "settings_failure_notification_failed"
+        assert retained[2].cause_id == retained[0].diagnostic_id
+        assert retained[2].fields["exception_class"] == "RuntimeError"
+        assert captured.current.status == TRANSACTION_STATUS_SETTINGS_COMMIT_SUCCESS_RUNTIME_APPLIED
+    assert len(warnings) == 1
+    assert projection.capture(settings).can_rebase is True
+    assert "synthetic-private" not in str(rendered)
+    assert "synthetic-private" not in str(captured.current)

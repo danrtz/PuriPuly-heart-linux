@@ -15,11 +15,13 @@ from puripuly_heart.app.ports.settings_view import (
     ImmediateSettingsIntent,
     OpenRouterPkceTarget,
     OverlaySettingsSnapshot,
+    PhotoStatusSnapshot,
     PromptApplyIntent,
     PromptSettingsSnapshot,
     ProviderApplyIntent,
     ProviderSettingsSnapshot,
 )
+from puripuly_heart.app.ports.ui_presentation import SettingsRenderResult
 from puripuly_heart.ui.gpu_device import GpuDeviceOption
 
 
@@ -65,6 +67,7 @@ class SettingsGeneralIntents:
     apply_loopback_capture_option: Callable[[str], None]
     loopback_capture_summary: Callable[[], str]
     osc_effective_ports: Callable[[], tuple[int | None, int | None]] | None = None
+    photo_status: Callable[[], Awaitable[PhotoStatusSnapshot]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,8 +81,8 @@ class SettingsOverlayIntents:
     desktop_overlay_lock_change: Callable[[bool], None]
     desktop_overlay_size_change: Callable[[str], None]
     desktop_overlay_recovery_action: Callable[[str], None]
-    desktop_overlay_position_reset: Callable[[], None]
-    view_logs: Callable[[], None]
+    desktop_overlay_position_reset: Callable[[Callable[[bool], None]], None]
+    open_agent: Callable[[], None]
     calibration_begin: Callable[[], object] | None = None
     calibration_change: Callable[[str, object], object] | None = None
     calibration_apply: Callable[[], object] | None = None
@@ -110,7 +113,7 @@ class SettingsProviderStateSink(Protocol):
         overlay: OverlaySettingsSnapshot,
         config_path: Path,
         preserve_custom_vocab_draft: bool = False,
-    ) -> None: ...
+    ) -> SettingsRenderResult: ...
 
     def refresh_after_openrouter_pkce_success(
         self,
@@ -118,7 +121,7 @@ class SettingsProviderStateSink(Protocol):
         provider: ProviderSettingsSnapshot,
         prompt: PromptSettingsSnapshot,
         config_path: Path,
-    ) -> None: ...
+    ) -> SettingsRenderResult: ...
 
     def set_managed_key_state(
         self,
@@ -161,7 +164,7 @@ class SettingsApiSlotProvider(Protocol):
 
     def cloud_free_tier_control(self) -> ft.Control: ...
 
-    def soniox_speaker_diarization_control(self) -> ft.Control: ...
+    def speaker_diarization_control(self) -> ft.Control: ...
 
     def gpu_device_control(self) -> ft.Control: ...
 
@@ -185,7 +188,7 @@ class SettingsApiSurfaceSlots:
     translation_provider: ft.Control
     translation_connection: ft.Control
     cloud_free_tier: ft.Control
-    soniox_speaker_diarization: ft.Control
+    speaker_diarization: ft.Control
     gpu_device: ft.Control
     gpu_llm: ft.Control
     model_assets: ft.Control
@@ -195,6 +198,9 @@ class SettingsApiSurfaceSlots:
     api_keys: ft.Control
     http_extension: ft.Control | None = None
     chatgpt_account: ft.Control | None = None
+    custom_vocabulary: ft.Control | None = None
+    peer_expected_language: ft.Control | None = None
+    system_prompt: ft.Control | None = None
 
     @classmethod
     def from_slot_provider(cls, provider: SettingsApiSlotProvider) -> SettingsApiSurfaceSlots:
@@ -206,7 +212,7 @@ class SettingsApiSurfaceSlots:
             translation_provider=provider.translation_provider_control(),
             translation_connection=provider.translation_connection_control(),
             cloud_free_tier=provider.cloud_free_tier_control(),
-            soniox_speaker_diarization=provider.soniox_speaker_diarization_control(),
+            speaker_diarization=provider.speaker_diarization_control(),
             gpu_device=provider.gpu_device_control(),
             gpu_llm=provider.gpu_llm_control(),
             model_assets=provider.model_assets_control(),
@@ -250,10 +256,15 @@ class SettingsGeneralSurfaceSlots:
 
 
 @dataclass(frozen=True, slots=True)
-class SettingsPromptSurfaceSlots:
-    custom_vocabulary: ft.Control
-    peer_expected_language: ft.Control
-    persona: ft.Control
+class SettingsPhotoSurfaceSlots:
+    enabled: ft.Control
+    model: ft.Control
+    route: ft.Control
+    remaining: ft.Control
+    delete_translated: ft.Control
+    chatgpt_account: ft.Control | None = None
+    openai_key: ft.Control | None = None
+    gemini_key: ft.Control | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,7 +301,7 @@ class SettingsGeneralSurfaceRegions:
 
 
 @dataclass(frozen=True, slots=True)
-class SettingsPromptSurfaceRegions:
+class SettingsPhotoSurfaceRegions:
     rows: tuple[ft.Control, ...]
 
 
@@ -316,9 +327,9 @@ __all__ = [
     "SettingsOverlayIntents",
     "SettingsOverlaySurfaceRegions",
     "SettingsOverlaySurfaceSlots",
+    "SettingsPhotoSurfaceRegions",
+    "SettingsPhotoSurfaceSlots",
     "SettingsPromptIntents",
-    "SettingsPromptSurfaceRegions",
-    "SettingsPromptSurfaceSlots",
     "SettingsChatGptIntents",
     "SettingsProviderIntents",
     "SettingsProviderStateSink",

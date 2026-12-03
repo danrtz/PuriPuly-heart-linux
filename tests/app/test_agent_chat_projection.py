@@ -9,6 +9,7 @@ from puripuly_heart.app.services.agent_chat.execution import project_catalog
 from puripuly_heart.app.services.agent_chat.modules import model_context
 from puripuly_heart.app.services.agent_chat.tools import LANGUAGE_FIELD_PATHS, SETTINGS_FIELD_PATHS
 from puripuly_heart.core.messages import ErrorDiagnostics
+from puripuly_heart.ui.i18n import t_for_locale
 from tests.app.test_agent_chat import Records
 
 
@@ -60,6 +61,8 @@ def test_projection_preserves_values_labels_units_and_nested_static_choices():
         "settings.subtab.general": "General",
         "settings.presentation.languages.source": "Source language",
         "settings.description.languages.source": "Language spoken by Self.",
+        "settings.presentation.languages.target": "Target language",
+        "settings.description.languages.target": "Target language",
         "language.ko": "Korean",
         "language.en": "English",
         "dashboard.language.secondary_target.none": "No secondary language",
@@ -103,6 +106,10 @@ def test_projection_preserves_values_labels_units_and_nested_static_choices():
     source = view["catalogs"]["languages"]["General"]["languages.source"]
     assert source["label"] == "Source language"
     assert source["description"] == "Language spoken by Self."
+    assert _catalog(view, "languages", "languages.target") == {
+        "label": "Target language",
+        "options_from": "languages.source",
+    }
     assert _choices(view, "languages", "languages.source") == {"ko": "Korean", "en": "English"}
     assert _catalog(view, "languages", "languages.secondary_target")["empty_label"] == (
         "No secondary language"
@@ -113,6 +120,24 @@ def test_projection_preserves_values_labels_units_and_nested_static_choices():
     }
     assert view["core"]["revision"] == 17
     assert view["observed_at"] == snapshot["observed_at"]
+
+
+def test_output_catalog_names_the_localized_overlay_picker_and_compatibility_option():
+    def localize(key: str) -> str:
+        return t_for_locale("ko", key)
+
+    snapshot = _snapshot(
+        values={"overlay.target": "steamvr", "overlay.vr_compatibility_mode": True},
+        choices={"overlay.target": ["steamvr", "desktop"]},
+        localize=localize,
+    )
+    view = model_context(snapshot, "output", localize=localize)
+
+    overlay = view["catalogs"]["output"][localize("settings.subtab.overlay")]
+    assert overlay["overlay.target"]["label"] == localize("settings.overlay.caption_location")
+    assert overlay["overlay.vr_compatibility_mode"]["label"] == localize(
+        "settings.overlay.target.steamvr_compatibility"
+    )
 
 
 def test_static_choices_share_module_local_references_and_keep_subset_labels():
@@ -432,17 +457,15 @@ async def test_filtered_diagnostics_are_a_marked_query_view_not_an_ordinary_core
 
     assert "view" not in baseline
     assert filtered["view"] == "diagnostics"
-    assert filtered["modules"] == ["core"]
-    assert "output" not in filtered and "catalogs" not in filtered
+    assert filtered["modules"] == []
+    assert not {"core", "output", "catalogs"} & filtered.keys()
     assert {item["diagnostic_id"] for item in baseline["core"]["diagnostics"]["records"]} == {
         item["diagnostic_id"] for item in retained
     }
-    assert [item["diagnostic_id"] for item in filtered["core"]["diagnostics"]["records"]] == [
+    assert [item["diagnostic_id"] for item in filtered["diagnostics"]["records"]] == [
         retained[2]["diagnostic_id"]
     ]
-    assert filtered["core"]["diagnostics"]["coverage"]["filters"] == {
+    assert filtered["diagnostics"]["coverage"]["filters"] == {
         "operation_id": operation_id,
         "after": cursor,
     }
-    assert filtered["core"]["app"] == baseline["core"]["app"]
-    assert filtered["core"]["revision"] == baseline["core"]["revision"]

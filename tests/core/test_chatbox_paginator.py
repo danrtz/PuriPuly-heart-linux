@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 
@@ -277,6 +278,10 @@ def test_failed_page_is_dropped_without_retrying_or_blocking_later_pages(
         runtime_logging=runtime_logging,
     )
 
+    deliveries = []
+    paginator.bind_delivery_observer(
+        lambda message, status, diagnostics: deliveries.append((status, diagnostics))
+    )
     paginator.enqueue(_message("abcdefghijklmnop", clock))
     assert sender.attempted == ["abcde"]
     assert sender.sent == ["abcde"]
@@ -309,6 +314,11 @@ def test_failed_page_is_dropped_without_retrying_or_blocking_later_pages(
     assert failure["fields"]["remote_delivery"] == "unacknowledged"
     assert failure["fields"]["publication_id"] is not None
     assert failure["severity"] == "warning"
+    assert [status for status, _diagnostics in deliveries] == [
+        "first_page_sent",
+        "page_send_failed",
+    ]
+    assert deliveries[1][1].diagnostic_id == failure["diagnostic_id"]
 
 
 def test_send_immediate_failure_returns_false_and_logs_basic_warning(
@@ -506,6 +516,43 @@ def test_chatbox_stage_recorder_separates_enqueue_from_udp_page_send() -> None:
     assert first_pages[1]["remaining_parts"] == 0
 
 
+async def test_waiting_scheduler_delivers_only_the_replacement_tail() -> None:
+    clock = FakeClock()
+    tail_sent = asyncio.Event()
+
+    class Sender(FakeSender):
+        def send_chatbox(self, text: str) -> None:
+            super().send_chatbox(text)
+            if text == "5678":
+                tail_sent.set()
+
+    sender = Sender()
+    paginator = ChatboxPaginator(sender, clock, max_chars=4, page_interval_s=30.0)
+    parent = _message("abcdefgh", clock, turn_generation=2, turn_order=7, presentation_revision=1)
+    scheduler = asyncio.create_task(paginator.run_flush_loop())
+    try:
+        await asyncio.sleep(0)
+        paginator.enqueue(parent)
+        await asyncio.sleep(0)
+        clock.advance(30.0)
+        paginator.enqueue(
+            _message(
+                "12345678",
+                clock,
+                utterance_id=parent.utterance_id,
+                turn_generation=2,
+                turn_order=7,
+                presentation_revision=2,
+            )
+        )
+        clock.advance(30.0)
+        await asyncio.wait_for(tail_sent.wait(), timeout=2.0)
+        assert sender.sent == ["abcd", "1234", "5678"]
+    finally:
+        scheduler.cancel()
+        await asyncio.gather(scheduler, return_exceptions=True)
+
+
 def test_newer_active_revision_replaces_all_unsent_pages() -> None:
     clock = FakeClock()
     sender = FakeSender()
@@ -583,7 +630,9 @@ def test_newer_pending_revision_replaces_in_place_behind_system_message() -> Non
     paginator.enqueue(_message("system!!", clock))
     receipts: list[tuple[int, str]] = []
     paginator.bind_delivery_observer(
-        lambda message, status: receipts.append((message.presentation_revision, status))
+        lambda message, status, diagnostics: receipts.append(
+            (message.presentation_revision, status)
+        )
     )
     paginator.enqueue(
         _message(
@@ -628,10 +677,21 @@ def test_newer_pending_revision_replaces_in_place_behind_system_message() -> Non
     ]
 
 
-def test_newer_turn_prunes_active_pages_and_preserves_system_disclosure() -> None:
+@pytest.mark.parametrize(
+    ("elapsed_s", "old_text", "due_pages", "pruned_pages"),
+    [
+        pytest.param(2.5, "old-turn", [], 1, id="before-deadline"),
+        pytest.param(3.0, "old-turn", ["turn"], 0, id="at-deadline"),
+        pytest.param(12.0, "old-turnwide", ["turn"], 1, id="overdue-with-more-pages"),
+    ],
+)
+def test_newer_turn_sends_only_one_due_final_page_before_pruning(
+    elapsed_s: float, old_text: str, due_pages: list[str], pruned_pages: int
+) -> None:
     clock = FakeClock()
     sender = FakeSender()
     stages: list[tuple[str, dict[str, object]]] = []
+    deliveries: list[tuple[uuid.UUID, str]] = []
     paginator = ChatboxPaginator(
         sender=sender,
         clock=clock,
@@ -639,39 +699,54 @@ def test_newer_turn_prunes_active_pages_and_preserves_system_disclosure() -> Non
         page_interval_s=3.0,
         stage_recorder=lambda event, **fields: stages.append((event, fields)),
     )
+    paginator.bind_delivery_observer(
+        lambda message, status, diagnostics: deliveries.append((message.utterance_id, status))
+    )
+    old = _message(old_text, clock, turn_generation=0, turn_order=4, presentation_revision=1)
+    notice = _message("notice", clock)
+    new = _message(
+        "new",
+        clock,
+        turn_generation=0,
+        turn_order=5,
+        presentation_revision=1,
+        target_indexes=(0,),
+        target_languages=("zh-CN",),
+    )
+    paginator.enqueue_self_turn(old, final=True)
+    paginator.enqueue(notice)
+    clock.advance(elapsed_s)
+    paginator.enqueue_self_turn(new, final=True)
 
-    paginator.enqueue(
-        _message(
-            "old-turn",
-            clock,
-            turn_generation=0,
-            turn_order=4,
-            presentation_revision=1,
-        )
+    assert sender.sent == ["old-", *due_pages, "new", "noti"]
+    expected_deliveries = [(old.utterance_id, "first_page_sent")]
+    if pruned_pages:
+        expected_deliveries.append((old.utterance_id, "output_superseded"))
+    expected_deliveries.extend(
+        [(new.utterance_id, "first_page_sent"), (notice.utterance_id, "first_page_sent")]
     )
-    paginator.enqueue(_message("notice", clock))
-    paginator.enqueue(
-        _message(
-            "new",
-            clock,
-            turn_generation=0,
-            turn_order=5,
-            presentation_revision=1,
-            target_indexes=(0,),
-            target_languages=("zh-CN",),
-        )
-    )
-    clock.advance(3.0)
+    assert deliveries == expected_deliveries
+
+    clock.advance(2.5)
+    paginator.process_due()
+    assert sender.sent == ["old-", *due_pages, "new", "noti"]
+    clock.advance(0.5)
     paginator.process_due()
 
-    assert sender.sent == ["old-", "new", "noti", "ce"]
-    prune = next(fields for event, fields in stages if event == "chatbox_older_turn_pruned")
-    assert prune["pruned_pages"] == 1
-    assert prune["pruned_messages"] == 0
-    assert prune["turn_order"] == 5
-    assert prune["target_indexes"] == (0,)
-    assert prune["target_languages"] == ("zh-CN",)
-    assert all("old-turn" not in str(fields) for _event, fields in stages)
+    assert sender.sent == ["old-", *due_pages, "new", "noti", "ce"]
+    assert deliveries == expected_deliveries
+    prunes = [fields for event, fields in stages if event == "chatbox_older_turn_pruned"]
+    if pruned_pages:
+        assert len(prunes) == 1
+        prune = prunes[0]
+        assert prune["pruned_pages"] == pruned_pages
+        assert prune["pruned_messages"] == 0
+        assert prune["turn_order"] == 5
+        assert prune["target_indexes"] == (0,)
+        assert prune["target_languages"] == ("zh-CN",)
+    else:
+        assert prunes == []
+    assert all(old_text not in str(fields) for _event, fields in stages)
 
 
 def test_newer_turn_replaces_pending_older_turn_without_dropping_system_routes() -> None:
@@ -695,6 +770,7 @@ def test_newer_turn_replaces_pending_older_turn_without_dropping_system_routes()
         )
     )
     paginator.enqueue(_message("note", clock))
+    clock.advance(3.0)
     paginator.enqueue(
         _message(
             "new",
@@ -704,7 +780,7 @@ def test_newer_turn_replaces_pending_older_turn_without_dropping_system_routes()
             presentation_revision=1,
         )
     )
-    clock.advance(3.0)
+    assert sender.sent == ["syst"]
     paginator.process_due()
 
     assert sender.sent == ["syst", "em!!", "new", "note"]
@@ -738,24 +814,13 @@ def test_two_line_translation_preserves_newline_across_pagination() -> None:
     assert all(len(page) <= 5 for page in sender.sent)
 
 
-def test_metadata_free_multiline_message_keeps_legacy_wrapping() -> None:
-    clock = FakeClock()
-    sender = FakeSender()
-    paginator = ChatboxPaginator(
-        sender=sender,
-        clock=clock,
-        max_chars=5,
-        page_interval_s=3.0,
-    )
-
-    paginator.enqueue(_message("abcd\nefgh", clock))
-    clock.advance(3.0)
-    paginator.process_due()
-
-    assert sender.sent == ["abcd", "efgh"]
-
-
-def test_single_target_turn_identity_keeps_legacy_multiline_wrapping() -> None:
+@pytest.mark.parametrize(
+    ("turn_generation", "turn_order"),
+    [pytest.param(None, None, id="no-turn-identity"), pytest.param(1, 0, id="single-target-turn")],
+)
+def test_single_target_multiline_messages_keep_legacy_wrapping(
+    turn_generation: int | None, turn_order: int | None
+) -> None:
     clock = FakeClock()
     sender = FakeSender()
     paginator = ChatboxPaginator(
@@ -769,9 +834,8 @@ def test_single_target_turn_identity_keeps_legacy_multiline_wrapping() -> None:
         _message(
             "abcd\nefgh",
             clock,
-            turn_generation=1,
-            turn_order=0,
-            presentation_revision=0,
+            turn_generation=turn_generation,
+            turn_order=turn_order,
         )
     )
     clock.advance(3.0)
@@ -784,7 +848,7 @@ def test_single_target_turn_identity_keeps_legacy_multiline_wrapping() -> None:
     ("older_revision", "newer_revision"),
     [(1, 0), (0, 1)],
 )
-def test_newer_self_turn_prunes_active_pages_across_single_dual_transitions(
+def test_newer_self_turn_sends_due_pages_across_single_dual_transitions(
     older_revision: int,
     newer_revision: int,
 ) -> None:
@@ -806,6 +870,7 @@ def test_newer_self_turn_prunes_active_pages_across_single_dual_transitions(
             presentation_revision=older_revision,
         )
     )
+    clock.advance(3.0)
     paginator.enqueue(
         _message(
             "NEW",
@@ -815,10 +880,37 @@ def test_newer_self_turn_prunes_active_pages_across_single_dual_transitions(
             presentation_revision=newer_revision,
         )
     )
-    clock.advance(3.0)
-    paginator.process_due()
+    assert sender.sent == ["abcd", "efgh", "NEW"]
 
-    assert sender.sent == ["abcd", "NEW"]
+    paginator.process_due()
+    assert sender.sent == ["abcd", "efgh", "NEW"]
+
+
+@pytest.mark.parametrize(
+    ("promoted", "due_pages"),
+    [
+        pytest.param(False, [], id="draft"),
+        pytest.param(True, ["efgh"], id="promoted"),
+    ],
+)
+def test_stale_self_arrival_does_not_send_or_change_draft_eligibility(
+    promoted: bool, due_pages: list[str]
+) -> None:
+    clock = FakeClock()
+    sender = FakeSender()
+    paginator = ChatboxPaginator(sender, clock, max_chars=4, page_interval_s=3.0)
+    old = _message("abcdefgh", clock, turn_generation=1, turn_order=0, presentation_revision=1)
+    paginator.enqueue_self_turn(old, final=False)
+    if promoted:
+        paginator.promote_self_turn(old.utterance_id, old.presentation_revision)
+    clock.advance(4.0)
+
+    paginator.enqueue_self_turn(old, final=not promoted)
+    assert sender.sent == ["abcd"]
+
+    new = _message("NEW", clock, turn_generation=1, turn_order=1, presentation_revision=1)
+    paginator.enqueue_self_turn(new, final=True)
+    assert sender.sent == ["abcd", *due_pages, "NEW"]
 
 
 def test_latest_self_turn_watermark_rejects_stale_messages_after_queue_drains() -> None:
@@ -924,3 +1016,69 @@ def test_self_speech_waiting_ttl_expires_speech_but_preserves_manual() -> None:
     paginator.process_due()
 
     assert sender.sent == ["a", "b", "m"]
+
+
+def test_empty_self_turn_settles_delivery_once_without_sending() -> None:
+    clock = FakeClock()
+    sender = FakeSender()
+    deliveries: list[tuple[uuid.UUID, str]] = []
+    paginator = ChatboxPaginator(sender=sender, clock=clock, page_interval_s=3.0)
+    paginator.bind_delivery_observer(
+        lambda message, status, diagnostics: deliveries.append((message.utterance_id, status))
+    )
+
+    empty = _message(
+        "",
+        clock,
+        turn_generation=1,
+        turn_order=0,
+        presentation_revision=0,
+        self_speech=True,
+    )
+    paginator.enqueue_self_turn(empty, final=True)
+
+    assert sender.sent == []
+    assert deliveries == [(empty.utterance_id, "output_empty")]
+    assert paginator._stream_final_revisions == {}
+
+
+def test_empty_self_turns_do_not_accumulate_bookkeeping() -> None:
+    clock = FakeClock()
+    sender = FakeSender()
+    paginator = ChatboxPaginator(sender=sender, clock=clock, page_interval_s=3.0)
+
+    for order in range(20):
+        paginator.enqueue_self_turn(
+            _message("", clock, turn_generation=1, turn_order=order, self_speech=True),
+            final=True,
+        )
+    assert paginator._stream_final_revisions == {}
+
+    paginator.enqueue_self_turn(
+        _message("hello", clock, turn_generation=1, turn_order=21, self_speech=True),
+        final=True,
+    )
+    assert sender.sent == ["hello"]
+    assert paginator._stream_final_revisions == {}
+
+
+def test_empty_self_turn_settles_after_older_pagination_drains() -> None:
+    clock = FakeClock()
+    sender = FakeSender()
+    deliveries: list[tuple[uuid.UUID, str]] = []
+    paginator = ChatboxPaginator(sender=sender, clock=clock, max_chars=5, page_interval_s=3.0)
+    paginator.bind_delivery_observer(
+        lambda message, status, diagnostics: deliveries.append((message.utterance_id, status))
+    )
+
+    paginator.enqueue(_message("abcde fghij", clock))
+    empty = _message("", clock, turn_generation=1, turn_order=0, self_speech=True)
+    paginator.enqueue_self_turn(empty, final=True)
+    assert (empty.utterance_id, "output_empty") not in deliveries
+
+    clock.advance(3.0)
+    paginator.process_due()
+
+    assert (empty.utterance_id, "output_empty") in deliveries
+    assert sender.sent == ["abcde", "fghij"]
+    assert paginator._stream_final_revisions == {}

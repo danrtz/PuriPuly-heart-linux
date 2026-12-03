@@ -24,6 +24,7 @@ from puripuly_heart.core.audio.source import (
     SelfMicCaptureChannelDecision,
     SoundDeviceInputMetadata,
 )
+from puripuly_heart.core.diagnostics import exception_diagnostics
 
 
 class PulseAudioSource:
@@ -201,8 +202,6 @@ def observe_linux_microphone_test_route(*, saved_host_api="", requested_device="
             hostapi_index=None,
             resolved_device_idx=selected.index,
             resolved_device_name=selected.label,
-            resolution_exception_class=None,
-            resolution_exception_message=None,
             should_attempt_open=True,
         )
     except Exception as exc:
@@ -213,8 +212,12 @@ def observe_linux_microphone_test_route(*, saved_host_api="", requested_device="
             hostapi_index=None,
             resolved_device_idx=None,
             resolved_device_name=None,
-            resolution_exception_class=type(exc).__name__,
-            resolution_exception_message=str(exc),
+            failure_diagnostics=exception_diagnostics(
+                exc,
+                component="capture.self",
+                operation="device_resolution",
+                code="capture.self.device_resolution_failed",
+            ),
             should_attempt_open=False,
         )
 

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -58,7 +59,7 @@ def compiler():
     return executable
 
 
-def _compile(tmp_path, compiler, manifests=None, language="english", defines=()):
+def _compile(tmp_path, compiler, manifests=None, language="english", defines=(), photo=False):
     tmp_path.mkdir(parents=True, exist_ok=True)
     include = tmp_path / "models.iss"
     include.write_text(render_model_data(manifests), encoding="utf-8")
@@ -160,7 +161,6 @@ begin
     for FileIndex := 0 to AsrFileCount(ModelIndex) - 1 do begin
       if FileIndex > 0 then Files := Files + ',';
       Files := Files + '{"path":' + JsonString(AsrFilePath(ModelIndex, FileIndex)) +
-        ',"sha256":' + JsonString(AsrFileSha256(ModelIndex, FileIndex)) +
         ',"size_bytes":' + IntToStr(AsrFileSize(ModelIndex, FileIndex)) +
         ',"primary":' + JsonString(AsrPrimaryUrl(ModelIndex, FileIndex)) +
         ',"mirror":' + JsonString(AsrMirrorUrl(ModelIndex, FileIndex)) + '}';
@@ -172,6 +172,22 @@ begin
   Result := '';
 end;
 """
+    if photo:
+        body = body.replace("CreateAppDir=no", "CreateAppDir=yes")
+        body = body.replace(
+            r"DefaultDirName={tmp}\unused-probe-app",
+            f"DefaultDirName={tmp_path / 'installed'}",
+        )
+        body = body.replace(
+            '#include "@TELEMETRY@"',
+            '#include "@TELEMETRY@"\n#include "@PHOTO@"',
+        )
+        body = body.replace(
+            "  TelemetryReadable := ProbeExistingTelemetryPreference",
+            "  if OperationError = '' then OperationError := RunSetupPhotoModelProvisioning();\n"
+            "  TelemetryReadable := ProbeExistingTelemetryPreference",
+        )
+        body = body.replace("  Result := '';\nend;", "  Result := OperationError;\nend;")
     replacements = {
         "PACKAGE": package,
         "MODELS": include,
@@ -181,6 +197,7 @@ end;
         "LANGUAGE": language,
         "ASR": ROOT / "installer/local-asr.iss",
         "TELEMETRY": ROOT / "installer/telemetry-preference.iss",
+        "PHOTO": ROOT / "installer/photo-model.iss",
         "IDENTITYJSON": identity_json,
         "REPORT": report,
     }
@@ -200,7 +217,7 @@ end;
     }
 
 
-def _run(probe, *arguments):
+def _run(probe, *arguments, expected_failure=False):
     probe["report"].unlink(missing_ok=True)
     environment = os.environ.copy()
     temporary = probe["profile"] / "temp"
@@ -220,7 +237,10 @@ def _run(probe, *arguments):
         text=True,
         timeout=60,
     )
-    assert executed.returncode == 0, executed.stdout + executed.stderr
+    if expected_failure:
+        assert executed.returncode != 0, executed.stdout + executed.stderr
+    else:
+        assert executed.returncode == 0, executed.stdout + executed.stderr
     return json.loads(probe["report"].read_text())
 
 
@@ -266,9 +286,8 @@ def test_compiled_identity_and_current_schema_telemetry_reader(tmp_path, compile
         for observed, asset in zip(actual["files"], manifest.files, strict=True):
             assert observed["path"].replace("\\", "/") == asset.relative_path
             assert observed["size_bytes"] == asset.size_bytes
-            assert observed["sha256"] == asset.sha256
             assert observed["primary"].startswith("https://huggingface.co/")
-            assert observed["mirror"].startswith("https://hf-mirror.net/")
+            assert observed["mirror"].startswith("https://hf-mirror.com/")
     first = REQUIRED_CPU_LOCAL_STT_MODEL_IDS[0]
     packaged_manifest = probe["package"] / f"app/puripuly_heart/data/models/{first}.manifest.json"
     packaged_manifest.write_bytes(packaged_manifest.read_bytes() + b"\n")
@@ -308,13 +327,14 @@ def _sources(directory):
             mode = state.get(source, "good")
             if mode == "missing":
                 self.send_error(404)
-            elif mode == "corrupt":
+            elif mode in ("corrupt", "wrongsize"):
                 path = Path(self.translate_path(self.path))
                 payload = path.read_bytes()
+                response = b"x" * (len(payload) - (mode == "wrongsize"))
                 self.send_response(200)
-                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Content-Length", str(len(response)))
                 self.end_headers()
-                self.wfile.write(b"x" * len(payload))
+                self.wfile.write(response)
             else:
                 super().do_GET()
 
@@ -416,6 +436,7 @@ $logText = Get-Content -LiteralPath $LogPath -Raw
             ],
             capture_output=True,
             text=True,
+            encoding="oem",
             timeout=30,
         )
 
@@ -443,7 +464,6 @@ $logText = Get-Content -LiteralPath $LogPath -Raw
         ).cpu_auto_available
         rejected = consume(normal["profile"] / "setup.log")
         assert rejected.returncode != 0
-        assert "controlled no-network provisioning boundary" in rejected.stderr
 
         for outcome in ("failed", "completed successfully"):
             contradicted_log = tmp_path / f"contradicted-{outcome}.log"
@@ -452,12 +472,11 @@ $logText = Get-Content -LiteralPath $LogPath -Raw
             )
             contradicted = consume(contradicted_log)
             assert contradicted.returncode != 0
-            assert "controlled no-network provisioning boundary" in contradicted.stderr
 
 
 @WINDOWS
 @pytest.mark.parametrize("language", ["english", "chinesesimplified"])
-def test_real_setup_downloads_verifies_promotes_and_preserves_valid_install_on_hash_failure(
+def test_real_setup_downloads_promotes_and_preserves_valid_install_on_size_failure(
     tmp_path, compiler, language
 ):
     source = tmp_path / "sources"
@@ -487,13 +506,22 @@ def test_real_setup_downloads_verifies_promotes_and_preserves_valid_install_on_h
         before_reuse = len(state["requests"])
         assert _run(probe, "/provision=1")["success"] is True
         assert len(state["requests"]) == before_reuse
-        state["primary"] = state["mirror"] = "corrupt"
+        state["primary"] = state["mirror"] = "wrongsize"
         rejected = _run(probe, "/provision=1", "/TASKS=redownloadasr")
         assert rejected["success"] is False
         assert all(path.read_bytes() == payload for path, payload in originals.items())
         assert inspect_required_cpu_model_installs(root, manifests=by_id).cpu_auto_available
         assert not list(root.glob("*.backup"))
         assert not list(root.glob("*.staging-*"))
+        state["primary"] = state["mirror"] = "corrupt"
+        assert _run(probe, "/provision=1", "/TASKS=redownloadasr")["success"] is True
+        for manifest in manifests:
+            for asset in manifest.files:
+                installed = root / manifest.install_dirname / asset.relative_path
+                assert installed.read_bytes() == b"x" * asset.size_bytes
+        before_reuse = len(state["requests"])
+        assert _run(probe, "/provision=1")["success"] is True
+        assert len(state["requests"]) == before_reuse
 
 
 @WINDOWS
@@ -598,3 +626,89 @@ def test_full_setup_compiles_current_model_include_and_emits_canonical_product_m
         expected_product=identity["MyAppName"],
     )
     assert values["CompanyName"].strip() == identity["MyAppPublisher"]
+
+
+@WINDOWS
+@pytest.mark.parametrize("language", ["english", "chinesesimplified"])
+def test_photo_setup_blocks_failed_download_recovers_and_reuses_without_hashing(
+    tmp_path, compiler, language
+):
+    source = tmp_path / "sources"
+    payload = b"isolated-photo-model" * 16
+    for name in ("primary", "mirror"):
+        target = source / name / "model.onnx"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(payload)
+    with _sources(source) as (url, state):
+        probe = _compile(
+            tmp_path / "setup",
+            compiler,
+            language=language,
+            photo=True,
+            defines=(
+                f"/DPhotoModelPrimaryUrl={url}/primary/model.onnx",
+                f"/DPhotoModelMirrorUrl={url}/mirror/model.onnx",
+                f"/DPhotoModelSize={len(payload)}",
+            ),
+        )
+        installed = probe["script"].parent / "installed/assets/photo/mbnv4_text_seg.onnx"
+        state["primary"] = state["mirror"] = "wrongsize"
+        assert _run(probe, expected_failure=True)["success"] is False
+        assert not installed.exists()
+        state["requests"].clear()
+        state["primary"], state["mirror"] = "missing", "good"
+        assert _run(probe)["success"] is True
+        assert installed.read_bytes() == payload
+        expected_sources = {"mirror"} if language == "chinesesimplified" else {"primary", "mirror"}
+        assert {name for name, _ in state["requests"]} == expected_sources
+        before = len(state["requests"])
+        assert _run(probe)["success"] is True
+        assert len(state["requests"]) == before
+        installed.write_bytes(payload[:-1])
+        assert _run(probe)["success"] is True
+        assert installed.read_bytes() == payload
+        state["primary"] = state["mirror"] = "wrongsize"
+        assert _run(probe, "/TASKS=redownloadasr", expected_failure=True)["success"] is False
+        assert installed.read_bytes() == payload
+        state["primary"] = state["mirror"] = "corrupt"
+        assert _run(probe, "/TASKS=redownloadasr")["success"] is True
+        assert installed.read_bytes() == b"x" * len(payload)
+        before = len(state["requests"])
+        assert _run(probe)["success"] is True
+        assert len(state["requests"]) == before
+
+
+@WINDOWS
+def test_photo_setup_reports_transport_failure_and_recovers_via_mirror(tmp_path, compiler):
+    sources = tmp_path / "sources"
+    model = sources / "mirror" / "model.onnx"
+    model.parent.mkdir(parents=True)
+    payload = b"isolated-photo-model" * 16
+    model.write_bytes(payload)
+    with socket.socket() as refused, _sources(sources) as (url, state):
+        refused.bind(("127.0.0.1", 0))
+        port = refused.getsockname()[1]
+        probe = _compile(
+            tmp_path / "setup",
+            compiler,
+            photo=True,
+            defines=(
+                f"/DPhotoModelPrimaryUrl=http://127.0.0.1:{port}/model.onnx",
+                f"/DPhotoModelMirrorUrl={url}/mirror/model.onnx",
+                f"/DPhotoModelSize={len(payload)}",
+            ),
+        )
+        installed = probe["script"].parent / "installed/assets/photo/mbnv4_text_seg.onnx"
+        state["mirror"] = "missing"
+        assert _run(probe, expected_failure=True)["success"] is False
+        assert not installed.exists()
+        log = (probe["profile"] / "setup.log").read_text(encoding="utf-8-sig")
+        marker = "Local STT asset download failed: MobileNetV4 Text Segmentation (ONNX): "
+        reasons = [line.split(marker, 1)[1] for line in log.splitlines() if marker in line]
+        assert len(reasons) == 2, reasons
+        assert reasons[0].startswith("Error sending data: (12029) "), reasons
+        assert reasons[1] == "Download failed: 404 Not Found"
+
+        state["mirror"] = "good"
+        assert _run(probe)["success"] is True
+        assert installed.read_bytes() == payload

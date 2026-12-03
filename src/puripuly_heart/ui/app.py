@@ -8,6 +8,7 @@ import tempfile
 import time
 import webbrowser
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -24,6 +25,7 @@ from puripuly_heart.app.ports.settings_view import (
     ImmediateSettingsIntent,
     LoopbackCaptureSettingsIntent,
     OpenRouterPkceTarget,
+    PhotoStatusSnapshot,
     PromptApplyIntent,
     ProviderApplyIntent,
     TelemetrySettingsIntent,
@@ -43,9 +45,11 @@ from puripuly_heart.app.services.application_shutdown import (
 )
 from puripuly_heart.app.services.telemetry_reporting import TelemetryReportingOwner
 from puripuly_heart.config.provider_values import QwenRegion
+from puripuly_heart.core.conversation_history import ConversationHistory
 from puripuly_heart.core.diagnostics import (
     diagnostic_operation,
     emit_failure,
+    exception_diagnostics,
     safe_exception_fields,
 )
 from puripuly_heart.core.discord.discord_oauth_loopback import (
@@ -57,6 +61,7 @@ from puripuly_heart.core.lifecycle import (
     SHUTDOWN_PHASE_STOP_EXTERNAL_PRODUCERS,
 )
 from puripuly_heart.core.messages import ErrorDiagnostics
+from puripuly_heart.core.owned_thread import wait_for_owned_future
 from puripuly_heart.core.qq_auth_diagnostics import exception_fields, log_qq_auth
 from puripuly_heart.ui.agent_chat_preview import AgentChatPreview, PreviewFamily
 from puripuly_heart.ui.components.agent_secure_entry import AgentSecureEntryController
@@ -84,6 +89,7 @@ from puripuly_heart.ui.foundation.preview import FoundationPreviewSurface
 from puripuly_heart.ui.foundation.resources import DEFAULT_FOUNDATION_RESOURCES
 from puripuly_heart.ui.foundation.runtime import FletFoundationRuntime
 from puripuly_heart.ui.foundation.tokens import FOUNDATION_DESIGN_TOKENS
+from puripuly_heart.ui.foundation.window_appearance import load_dark_mode, save_dark_mode
 from puripuly_heart.ui.gpu_device import GpuDeviceOption
 from puripuly_heart.ui.gpu_notice import GpuDashboardNotice
 from puripuly_heart.ui.i18n import (
@@ -91,6 +97,7 @@ from puripuly_heart.ui.i18n import (
     language_name,
     t,
 )
+from puripuly_heart.ui.log_folder import open_log_folder
 from puripuly_heart.ui.presentation_adapter import FletUiPresentationAdapter
 from puripuly_heart.ui.settings.contract import (
     SettingsChatGptIntents,
@@ -104,20 +111,31 @@ from puripuly_heart.ui.settings_queue import SettingsQueue
 from puripuly_heart.ui.shell.contract import AppShellSlots
 from puripuly_heart.ui.shell.renderer import compose_app_shell
 from puripuly_heart.ui.theme import (
-    COLOR_BACKGROUND,
+    COLOR_ERROR,
+    COLOR_ON_ACCENT,
     COLOR_PRIMARY,
     COLOR_SUCCESS,
     COLOR_WARNING,
+    COLOR_WINDOW_BACKGROUND,
+    WINDOWS_THEME_SUPPORTED,
     get_app_theme,
     text_style,
 )
 from puripuly_heart.ui.views.about import AboutView
 from puripuly_heart.ui.views.agent_chat import AgentChatHooks, AgentChatView
 from puripuly_heart.ui.views.dashboard import DashboardView
-from puripuly_heart.ui.views.logs import LogsView
 from puripuly_heart.ui.views.settings import SettingsView
 
 logger = logging.getLogger(__name__)
+
+
+def _ui_failure(operation: str, error: Exception) -> ErrorDiagnostics:
+    diagnostics = exception_diagnostics(
+        error, component="ui_application", operation=operation, code="ui_boundary_failed"
+    )
+    emit_failure(logger, diagnostics, severity="warning", disposition="degraded", stage=operation)
+    return diagnostics
+
 
 DEFAULT_WINDOW_WIDTH = FOUNDATION_DESIGN_TOKENS.window.width
 DEFAULT_WINDOW_HEIGHT = FOUNDATION_DESIGN_TOKENS.window.height
@@ -163,7 +181,7 @@ class _AgentDictationSource:
             seen.add(identity)
             callback(identity, snapshot.source_text, bool(snapshot.source_closed))
 
-        return self._app.view_logs.observe_self_turns(turn)
+        return self._app.conversation_history.observe_self_turns(turn)
 
     def ensure_capture(self):  # noqa: ANN201
         dashboard = self._app.view_dashboard
@@ -177,20 +195,19 @@ class _AgentDictationSource:
         return restore
 
 
-async def _prepare_and_show_main_window(page: ft.Page) -> None:
+async def _prepare_and_show_main_window(page: ft.Page) -> ErrorDiagnostics | None:
+    diagnostics = None
     try:
         page.update()
 
         await page.window.wait_until_ready_to_show()
         await page.window.center()
-    except Exception:
-        logger.warning(
-            "Failed to center the main window before showing it",
-            exc_info=True,
-        )
+    except Exception as exc:
+        diagnostics = _ui_failure("window_center", exc)
     finally:
         page.window.visible = True
         page.update()
+    return diagnostics
 
 
 def founder_readme_url_for_locale(locale: str | None) -> str:
@@ -226,6 +243,9 @@ class TranslatorApp:
         vrchat_osc_presence=None,
     ):
         self.page = page
+        self._theme_config_path = Path(config_path)
+        self._theme_preference_pending: bool | None = None
+        self._theme_preference_write: asyncio.Task[None] | None = None
         self._presentation_adapter = FletUiPresentationAdapter(self)
         application = application_factory(
             presentation=self._presentation_adapter,
@@ -340,6 +360,7 @@ class TranslatorApp:
                 apply_loopback_capture_option=self._on_apply_loopback_capture_option,
                 loopback_capture_summary=(lambda: self.application.loopback_capture_summary()),
                 osc_effective_ports=self._effective_osc_ports,
+                photo_status=self._photo_status,
             ),
             prompt=SettingsPromptIntents(
                 prompt_apply_settings=self._on_prompt_apply_settings,
@@ -350,7 +371,7 @@ class TranslatorApp:
                 desktop_overlay_size_change=self._on_desktop_overlay_size_change,
                 desktop_overlay_recovery_action=self._on_desktop_overlay_recovery_action,
                 desktop_overlay_position_reset=self._on_desktop_overlay_position_reset,
-                view_logs=self._open_agent_tab,
+                open_agent=self._open_agent_tab,
                 calibration_begin=(calibration_begin if callable(calibration_begin) else None),
                 calibration_change=(calibration_change if callable(calibration_change) else None),
                 calibration_apply=(calibration_apply if callable(calibration_apply) else None),
@@ -367,6 +388,22 @@ class TranslatorApp:
     @property
     def application(self) -> UiApplicationPort:
         return self._ui_application
+
+    @property
+    def boundary_diagnostics(self) -> tuple[ErrorDiagnostics, ...]:
+        return tuple(getattr(self, "_boundary_failures", {}).values())
+
+    def _retain_ui_failure(self, operation: str, error: Exception) -> None:
+        self._retain_ui_diagnostics(operation, _ui_failure(operation, error))
+
+    def _retain_ui_diagnostics(self, operation: str, diagnostics: ErrorDiagnostics | None) -> None:
+        if diagnostics is not None:
+            if not hasattr(self, "_boundary_failures"):
+                self._boundary_failures: dict[str, ErrorDiagnostics] = {}
+            self._boundary_failures[operation] = diagnostics
+
+    async def _photo_status(self) -> PhotoStatusSnapshot:
+        return await self.application.photo_status()
 
     def _effective_osc_ports(self) -> tuple[int | None, int | None]:
         try:
@@ -447,6 +484,13 @@ class TranslatorApp:
                 callback_name="freeze_ui_ingress",
                 callback=self._freeze_ui_ingress,
             ),
+            application_shutdown_callback(
+                phase=SHUTDOWN_PHASE_STOP_EXTERNAL_PRODUCERS,
+                owner_name="TranslatorApp",
+                callback_name="settle_window_theme_write",
+                callback=self._settle_window_theme_write,
+                timeout_seconds=None,
+            ),
             *foundation_runtime.application_shutdown_callbacks(),
             application_shutdown_callback(
                 phase=SHUTDOWN_PHASE_STOP_EXTERNAL_PRODUCERS,
@@ -476,9 +520,12 @@ class TranslatorApp:
     async def close_presentation(self) -> None:
         self._unbind_agent_navigation()
         self._window_close_requested = True
-        result = self.page.window.destroy()
-        if inspect.isawaitable(result):
-            await result
+        try:
+            await self._settle_window_theme_write()
+        finally:
+            result = self.page.window.destroy()
+            if inspect.isawaitable(result):
+                await result
 
     def _on_window_event(self, event) -> None:
         event_type = getattr(event, "type", getattr(event, "data", None))
@@ -495,7 +542,7 @@ class TranslatorApp:
             self.page.window.visible = False
             self.page.update()
         except Exception as exc:
-            logger.warning("Failed to hide the main window during shutdown: %s", type(exc).__name__)
+            self._retain_ui_failure("window_hide", exc)
         self._ensure_foundation_runtime().run_application_shutdown_task(
             self._close_after_window_request
         )
@@ -508,16 +555,18 @@ class TranslatorApp:
                 await self.shutdown()
                 raise
         finally:
-            destroy_result = self.page.window.destroy()
-            if inspect.isawaitable(destroy_result):
-                await destroy_result
+            await self.close_presentation()
 
     def _setup_page(self):
         self.page.title = t("app.title")
-        self.page.theme_mode = ft.ThemeMode.LIGHT
         register_ui_fonts(self.page)
-        self.page.theme = get_app_theme(face=typeface_for_language(get_locale()))
-        self.page.bgcolor = COLOR_BACKGROUND
+        self._configure_page_themes()
+        if WINDOWS_THEME_SUPPORTED:
+            self.page.theme_animation_style = ft.AnimationStyle(
+                duration=220, curve=ft.AnimationCurve.EASE_OUT
+            )
+        self._set_window_theme(WINDOWS_THEME_SUPPORTED and load_dark_mode(self._theme_config_path))
+        self.page.bgcolor = COLOR_WINDOW_BACKGROUND
         self.page.padding = 0
         self.page.window.frameless = FOUNDATION_DESIGN_TOKENS.window.frameless
         self.page.window.resizable = FOUNDATION_DESIGN_TOKENS.window.resizable
@@ -541,13 +590,60 @@ class TranslatorApp:
             self.page.window.icon = DEFAULT_FOUNDATION_RESOURCES.asset_url("icons/icon.png")
         self.page.on_keyboard_event = self._on_keyboard_event
 
+    def _configure_page_themes(self) -> None:
+        face = typeface_for_language(get_locale())
+        self.page.theme = get_app_theme(face=face)
+        if WINDOWS_THEME_SUPPORTED:
+            self.page.dark_theme = get_app_theme(face=face, dark=True)
+
+    def _set_window_theme(self, dark: bool) -> None:
+        self.page.theme_mode = ft.ThemeMode.DARK if dark else ft.ThemeMode.LIGHT
+
+    def _on_window_theme_toggle(self) -> None:
+        if self._window_close_requested or self._shutting_down:
+            return
+        dark = self.page.theme_mode != ft.ThemeMode.DARK
+        self._set_window_theme(dark)
+        self.title_bar.apply_theme(self.page.theme_mode, animate=True)
+        self.page.update()
+
+        was_pending = self._theme_preference_pending is not None
+        self._theme_preference_pending = dark
+        write = self._theme_preference_write
+        if not was_pending and (write is None or write.done()):
+            self._run_page_task(self._settle_window_theme_write)
+
+    async def _save_pending_window_themes(self) -> None:
+        while (dark := self._theme_preference_pending) is not None:
+            self._theme_preference_pending = None
+            await self._save_window_theme(dark)
+
+    async def _save_window_theme(self, dark: bool) -> None:
+        try:
+            await asyncio.to_thread(save_dark_mode, self._theme_config_path, dark)
+        except OSError as error:
+            self._retain_ui_failure("save_window_theme", error)
+            if not (self._window_close_requested or self._shutting_down):
+                self._show_snackbar(t("theme.save_failed"), COLOR_ERROR)
+
+    async def _settle_window_theme_write(self) -> None:
+        write = getattr(self, "_theme_preference_write", None)
+        if write is None or write.done():
+            if getattr(self, "_theme_preference_pending", None) is None:
+                return
+            write = asyncio.create_task(
+                self._save_pending_window_themes(), name="window-theme-write"
+            )
+            self._theme_preference_write = write
+        await wait_for_owned_future(write)
+
     def _build_layout(self):
         self.view_dashboard = DashboardView()
         self.view_settings = SettingsView(
             http_extension_registry=self.application.http_extension_registry()
         )
         self.view_settings.bind_recent_language_queue(self.view_dashboard)
-        self.view_logs = LogsView()
+        self.conversation_history = ConversationHistory()
         agent_chat = self.application.agent_chat()
         if agent_chat is None:
             raise RuntimeError("Agent Chat is not composed")
@@ -555,9 +651,9 @@ class TranslatorApp:
         self.view_agent = AgentChatView(
             agent_chat,
             AgentChatHooks(
-                open_folder=lambda: self.view_logs._open_log_folder(None),
+                open_folder=open_log_folder,
                 show_snackbar=self._show_snackbar,
-                conversation_records=lambda: self.view_logs.conversation_records,
+                conversation_history=self.conversation_history,
                 furigana_enabled=lambda: bool(
                     getattr(
                         self.application.settings_overlay_snapshot(), "japanese_furigana", False
@@ -570,7 +666,11 @@ class TranslatorApp:
         self.view_settings.set_overlay_runtime_state(self.overlay_state)
 
         # Custom title bar
-        self.title_bar = TitleBar(self.page, on_close=self._request_window_close)
+        self.title_bar = TitleBar(
+            self.page,
+            on_close=self._request_window_close,
+            on_toggle_theme=self._on_window_theme_toggle if WINDOWS_THEME_SUPPORTED else None,
+        )
 
         # Bottom navigation: Home, Agent Chat, Settings, About
         self.bottom_nav = BottomNavBar(on_change=self._on_nav_change)
@@ -624,6 +724,7 @@ class TranslatorApp:
             on_audio_fault_clear=self._preview_audio_fault_clear,
             on_gpu_state_cycle=self._cycle_debug_preview_gpu_state,
             on_stt_loading_button_cycle=self._cycle_debug_preview_stt_loading_button,
+            on_photo_limited_toggle=self._preview_photo_limited_toggle,
         )
 
     def _cycle_debug_agent_card(self, family: PreviewFamily) -> None:
@@ -764,10 +865,7 @@ class TranslatorApp:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self._log_diagnostic(
-                f"[Startup] GitHub star prompt failed: {exc!r}",
-                level=logging.WARNING,
-            )
+            self._retain_ui_failure("star_prompt", exc)
 
     async def _refresh_openrouter_usage_after_launch(self) -> bool:
         try:
@@ -775,14 +873,11 @@ class TranslatorApp:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self._log_diagnostic(
-                f"[Startup] OpenRouter usage refresh failed: {exc!r}",
-                level=logging.WARNING,
-            )
+            self._retain_ui_failure("usage_refresh", exc)
             return False
 
     async def _check_for_update_after_launch(self) -> None:
-        update_kwargs = {"log_diagnostic": self._log_diagnostic}
+        update_kwargs = {}
         try:
             update_parameters = inspect.signature(_check_and_notify_update).parameters
         except TypeError, ValueError:
@@ -800,14 +895,12 @@ class TranslatorApp:
                 self._mark_launch_high_priority_feedback_shown("update", snackbar)
             )
         try:
-            await _check_and_notify_update(self.page, **update_kwargs)
+            diagnostics = await _check_and_notify_update(self.page, **update_kwargs)
+            self._retain_ui_diagnostics("update_check", diagnostics)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self._log_diagnostic(
-                f"[Startup] Update check failed: {exc!r}",
-                level=logging.WARNING,
-            )
+            self._retain_ui_failure("update_check", exc)
 
     async def _run_after_launch_runtime_preparation(self) -> None:
         try:
@@ -815,10 +908,7 @@ class TranslatorApp:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self._log_diagnostic(
-                f"[Startup] Runtime preparation failed: {exc!r}",
-                level=logging.WARNING,
-            )
+            self._retain_ui_failure("runtime_preparation", exc)
 
     async def _close_ui_task_handle(self, attribute_name: str) -> None:
         handle = getattr(self, attribute_name, None)
@@ -828,15 +918,18 @@ class TranslatorApp:
             handle.cancel()
         try:
             if isinstance(handle, asyncio.Future):
-                await asyncio.gather(handle, return_exceptions=True)
+                results = await asyncio.gather(handle, return_exceptions=True)
+                for result in results:
+                    if isinstance(result, Exception):
+                        self._retain_ui_failure("ui_task_cleanup", result)
             elif inspect.isawaitable(handle):
                 await handle
             else:
                 await asyncio.wrap_future(handle)
         except asyncio.CancelledError:
             pass
-        except Exception:
-            pass
+        except Exception as exc:
+            self._retain_ui_failure("ui_task_cleanup", exc)
         finally:
             if getattr(self, attribute_name, None) is handle:
                 setattr(self, attribute_name, None)
@@ -881,7 +974,7 @@ class TranslatorApp:
                     ft.Text(
                         t("github_star.snackbar.message"),
                         size=18,
-                        color=ft.Colors.WHITE,
+                        color=COLOR_ON_ACCENT,
                         font_family=font_for_language(get_locale()),
                         expand=True,
                     ),
@@ -889,7 +982,7 @@ class TranslatorApp:
                         content=t("github_star.snackbar.action"),
                         on_click=on_click,
                         style=ft.ButtonStyle(
-                            color=ft.Colors.WHITE,
+                            color=COLOR_ON_ACCENT,
                             text_style=text_style(size=18),
                             overlay_color=COLOR_PRIMARY,
                         ),
@@ -990,6 +1083,13 @@ class TranslatorApp:
         profile = self.application.cycle_debug_stt_fault_profile()
         self._show_snackbar(t("debug_preview.stt_fault_snackbar", profile=profile), COLOR_WARNING)
 
+    def _preview_photo_limited_toggle(self) -> None:
+        enabled = self.application.toggle_debug_photo_limited()
+        self._show_snackbar(
+            t("debug_preview.photo_limited_on" if enabled else "debug_preview.photo_limited_off"),
+            COLOR_WARNING if enabled else COLOR_SUCCESS,
+        )
+
     def _preview_audio_fault_clear(self) -> None:
         self.application.clear_debug_audio_fault_profiles()
         self._show_snackbar(t("debug_preview.audio_fault_clear"), COLOR_SUCCESS)
@@ -1000,7 +1100,7 @@ class TranslatorApp:
         dialog = ft.AlertDialog(
             modal=False,
             content=FoundationPreviewSurface(get_locale()),
-            bgcolor=COLOR_BACKGROUND,
+            bgcolor=COLOR_WINDOW_BACKGROUND,
         )
         self._foundation_preview_dialog = dialog
         self.page.show_dialog(dialog)
@@ -1286,21 +1386,15 @@ class TranslatorApp:
             self._agent_navigation_owner = None
 
     def _set_bottom_nav_selected(self, index: int) -> None:
-        selected_attr = getattr(self.bottom_nav, "_selected", None)
-        if selected_attr != index and hasattr(self.bottom_nav, "_selected"):
-            self.bottom_nav._selected = index
-        update_visuals = getattr(self.bottom_nav, "_update_visuals", None)
-        if callable(update_visuals):
-            with contextlib.suppress(Exception):
-                update_visuals()
+        self.bottom_nav.select(index)
 
     def apply_locale(self) -> None:
         self.page.title = t("app.title")
-        self.page.theme = get_app_theme(face=typeface_for_language(get_locale()))
+        self._configure_page_themes()
+        self.title_bar.apply_theme(self.page.theme_mode)
         self.view_dashboard.apply_locale()
         self.view_settings.apply_locale()
         self.refresh_overlay_peer_contract()
-        self.view_logs.apply_locale()
         debug_preview_panel = getattr(self, "debug_preview_panel", None)
         apply_debug_locale = getattr(debug_preview_panel, "apply_locale", None)
         if callable(apply_debug_locale):
@@ -1408,10 +1502,17 @@ class TranslatorApp:
 
         self._run_page_task(_task)
 
-    def _on_desktop_overlay_position_reset(self) -> None:
+    def _on_desktop_overlay_position_reset(
+        self, on_complete: Callable[[bool], None] | None = None
+    ) -> None:
         async def _task():
+            was_locked = self.application.state().desktop_overlay_captions_locked
             await self.application.reset_desktop_overlay_position()
             self._refresh_settings_desktop_overlay_state()
+            if on_complete is not None:
+                on_complete(
+                    was_locked and not self.application.state().desktop_overlay_captions_locked
+                )
 
         self._run_page_task(_task)
 
@@ -1800,8 +1901,22 @@ class TranslatorApp:
     ) -> None:
         async def _task() -> None:
             self._refresh_chatgpt_account_card()
+            dialog = getattr(self, "_chatgpt_auth_dialog", None)
+            authorization_started = False
+
+            def authorization_url(_url: str) -> None:
+                nonlocal authorization_started
+                if authorization_started:
+                    if dialog is not None and dialog.is_open:
+                        dialog.set_waiting(retrying=True)
+                    else:
+                        self._show_snackbar(t("chatgpt_auth.retrying"), COLOR_PRIMARY)
+                authorization_started = True
+
             try:
-                result = await self.application.connect_chatgpt()
+                result = await self.application.connect_chatgpt(
+                    authorization_url_sink=authorization_url
+                )
             except Exception as exc:
                 emit_failure(
                     logger,
@@ -1818,8 +1933,7 @@ class TranslatorApp:
                     ),
                 )
                 result = ChatGptConnectResult(succeeded=False, failure_code="failed")
-            dialog = getattr(self, "_chatgpt_auth_dialog", None)
-            if dialog is not None:
+            if dialog is not None and result.failure_code != "in_progress":
                 dialog.close()
             self._refresh_chatgpt_account_card()
             if not result.succeeded:
@@ -1966,7 +2080,8 @@ class TranslatorApp:
                 task_name=f"{source}-managed-auth-dialog",
                 generation=generation,
             )
-        except Exception:
+        except Exception as exc:
+            self._retain_ui_failure("managed_auth_admission", exc)
             setattr(self, f"_{source}_managed_auth_generation", previous_generation)
             setattr(self, f"_{source}_managed_auth_cancelled", previous_cancelled)
             set_error = getattr(dialog, "set_error", None)
@@ -2117,7 +2232,8 @@ class TranslatorApp:
                 try:
                     enable_result = await application.set_translation_enabled(True)
                     translation_ready = application.translation_enable_succeeded(enable_result)
-                except Exception:
+                except Exception as exc:
+                    self._retain_ui_failure("discord_translation_start", exc)
                     translation_ready = False
                 if not self._is_current_discord_managed_auth_generation(generation):
                     return
@@ -2134,7 +2250,8 @@ class TranslatorApp:
             except asyncio.CancelledError:
                 if self._is_current_discord_managed_auth_generation(generation):
                     self.mark_discord_managed_auth_failed(generation)
-            except Exception:
+            except Exception as exc:
+                self._retain_ui_failure("discord_auth", exc)
                 self.mark_discord_managed_auth_failed(generation)
             finally:
                 if generation == getattr(self, "_discord_managed_auth_generation", None):
@@ -2290,10 +2407,9 @@ class TranslatorApp:
     def _api_key_verification_matches_current_field(self, provider: str, key: str) -> bool:
         field_by_provider = {
             "deepgram": "_deepgram_key",
-            "gemini_transcribe": "_gemini_transcribe_key",
+            "gemini": "_gemini_key",
             "elevenlabs_scribe": "_elevenlabs_scribe_key",
             "soniox": "_soniox_key",
-            "google": "_google_key",
             "openrouter": "_openrouter_key",
             "deepseek": "_deepseek_key",
             "alibaba_beijing": "_alibaba_key_beijing",
@@ -2333,9 +2449,10 @@ class TranslatorApp:
             return "alibaba_beijing" if region == QwenRegion.BEIJING.value else "alibaba_singapore"
         if peer_provider == "rolling_free":
             return "rolling_free"
+        if peer_provider == "gemini_transcribe":
+            return "gemini"
         if peer_provider in (
             "deepgram",
-            "gemini_transcribe",
             "elevenlabs_scribe",
             "soniox",
         ):
@@ -2361,7 +2478,11 @@ class TranslatorApp:
             selected_members = ("gemini_transcribe",)
         for member in selected_members:
             try:
-                if getattr(getattr(verification, member, None), "status", None) == "verified":
+                verification_provider = "gemini" if member == "gemini_transcribe" else member
+                if (
+                    getattr(getattr(verification, verification_provider, None), "status", None)
+                    == "verified"
+                ):
                     return True
             except Exception:
                 continue
@@ -2393,13 +2514,13 @@ class TranslatorApp:
         # Sync verification result with dashboard needs_key flags (UI update on user click)
         if provider in (
             "deepgram",
-            "gemini_transcribe",
+            "gemini",
             "elevenlabs_scribe",
             "soniox",
             "alibaba_beijing",
             "alibaba_singapore",
         ):
-            if provider in ("deepgram", "gemini_transcribe", "elevenlabs_scribe"):
+            if provider in ("deepgram", "gemini", "elevenlabs_scribe"):
                 if self._is_self_rolling():
                     self.view_dashboard.set_stt_needs_key(
                         not self._rolling_member_verified(), update_ui=False
@@ -2409,7 +2530,6 @@ class TranslatorApp:
             else:
                 self.view_dashboard.set_stt_needs_key(not success, update_ui=False)
         if provider in (
-            "google",
             "openrouter",
             "openai",
             "deepseek",
@@ -2419,8 +2539,7 @@ class TranslatorApp:
             self.view_dashboard.set_translation_needs_key(not success, update_ui=False)
         peer_tag = self._peer_api_key_provider_tag()
         if provider == peer_tag or (
-            peer_tag == "rolling_free"
-            and provider in ("deepgram", "gemini_transcribe", "elevenlabs_scribe")
+            peer_tag == "rolling_free" and provider in ("deepgram", "gemini", "elevenlabs_scribe")
         ):
             if peer_tag == "rolling_free":
                 self.view_dashboard.set_peer_needs_key(
@@ -2437,10 +2556,9 @@ class TranslatorApp:
             return False
         provider = {
             "deepgram_api_key": "deepgram",
-            "gemini_transcribe_api_key": "gemini_transcribe",
+            "gemini_api_key": "gemini",
             "elevenlabs_scribe_api_key": "elevenlabs_scribe",
             "soniox_api_key": "soniox",
-            "google_api_key": "google",
             "openrouter_api_key": "openrouter",
             "openai_api_key": "openai",
             "deepseek_api_key": "deepseek",
@@ -2449,13 +2567,13 @@ class TranslatorApp:
         }.get(key)
         if provider in {
             "deepgram",
-            "gemini_transcribe",
+            "gemini",
             "elevenlabs_scribe",
             "soniox",
             "alibaba_beijing",
             "alibaba_singapore",
         }:
-            if provider in ("deepgram", "gemini_transcribe", "elevenlabs_scribe"):
+            if provider in ("deepgram", "gemini", "elevenlabs_scribe"):
                 if self._is_self_rolling():
                     self.view_dashboard.set_stt_needs_key(
                         not self._rolling_member_verified(), update_ui=False
@@ -2465,7 +2583,6 @@ class TranslatorApp:
             else:
                 self.view_dashboard.set_stt_needs_key(True, update_ui=False)
         if provider in {
-            "google",
             "openrouter",
             "openai",
             "deepseek",
@@ -2478,7 +2595,7 @@ class TranslatorApp:
             provider == peer_tag
             or (
                 peer_tag == "rolling_free"
-                and provider in ("deepgram", "gemini_transcribe", "elevenlabs_scribe")
+                and provider in ("deepgram", "gemini", "elevenlabs_scribe")
             )
         ):
             if peer_tag == "rolling_free":
@@ -2494,10 +2611,9 @@ class TranslatorApp:
         # Map secret key name to provider name
         key_to_provider = {
             "deepgram_api_key": "deepgram",
-            "gemini_transcribe_api_key": "gemini_transcribe",
+            "gemini_api_key": "gemini",
             "elevenlabs_scribe_api_key": "elevenlabs_scribe",
             "soniox_api_key": "soniox",
-            "google_api_key": "google",
             "openrouter_api_key": "openrouter",
             "openai_api_key": "openai",
             "deepseek_api_key": "deepseek",
@@ -2512,13 +2628,13 @@ class TranslatorApp:
             # Update dashboard needs_key flag
             if provider in (
                 "deepgram",
-                "gemini_transcribe",
+                "gemini",
                 "elevenlabs_scribe",
                 "soniox",
                 "alibaba_beijing",
                 "alibaba_singapore",
             ):
-                if provider in ("deepgram", "gemini_transcribe", "elevenlabs_scribe"):
+                if provider in ("deepgram", "gemini", "elevenlabs_scribe"):
                     if self._is_self_rolling():
                         self.view_dashboard.set_stt_needs_key(
                             not self._rolling_member_verified(), update_ui=False
@@ -2528,7 +2644,6 @@ class TranslatorApp:
                 else:
                     self.view_dashboard.set_stt_needs_key(True, update_ui=False)
             if provider in (
-                "google",
                 "openrouter",
                 "openai",
                 "deepseek",
@@ -2539,7 +2654,7 @@ class TranslatorApp:
             peer_tag = self._peer_api_key_provider_tag()
             if provider == peer_tag or (
                 peer_tag == "rolling_free"
-                and provider in ("deepgram", "gemini_transcribe", "elevenlabs_scribe")
+                and provider in ("deepgram", "gemini", "elevenlabs_scribe")
             ):
                 if peer_tag == "rolling_free":
                     self.view_dashboard.set_peer_needs_key(
@@ -2551,7 +2666,7 @@ class TranslatorApp:
     def _show_snackbar(self, message: str, bgcolor, duration: int = 4000) -> None:
         """Show a snackbar above the bottom nav."""
         snackbar = ft.SnackBar(
-            ft.Text(message, size=18, color=ft.Colors.WHITE),
+            ft.Text(message, size=18, color=COLOR_ON_ACCENT),
             bgcolor=bgcolor,
             duration=duration,
             behavior=ft.SnackBarBehavior.FLOATING,
@@ -2592,7 +2707,7 @@ class TranslatorApp:
                     ft.Text(
                         text,
                         size=18,
-                        color=ft.Colors.WHITE,
+                        color=COLOR_ON_ACCENT,
                         font_family=font_for_language(get_locale()),
                         expand=True,
                     ),
@@ -2600,7 +2715,7 @@ class TranslatorApp:
                         content=t("agent_chat.ask_puri"),
                         on_click=on_click,
                         style=ft.ButtonStyle(
-                            color=ft.Colors.WHITE,
+                            color=COLOR_ON_ACCENT,
                             text_style=text_style(size=18),
                             overlay_color=COLOR_PRIMARY,
                         ),
@@ -2691,21 +2806,35 @@ async def main_gui(
     page.on_disconnect = app._on_page_lifecycle_end
     page.on_close = app._on_page_lifecycle_end
     try:
-        await _prepare_and_show_main_window(page)
+        app._window_preparation_diagnostics = await _prepare_and_show_main_window(page)
         await app.application.start()
-    except BaseException:
-        with contextlib.suppress(BaseException):
+    except BaseException as primary:
+        try:
             await app.shutdown()
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            app._startup_cleanup_diagnostics = _ui_failure("startup_cleanup", exc)
+            diagnostics = exception_diagnostics(
+                primary,
+                component="ui_application",
+                operation="gui_startup",
+                code="ui_boundary_failed",
+            )
+            primary.failure_diagnostics = replace(
+                diagnostics,
+                causes=(*diagnostics.causes, app._startup_cleanup_diagnostics),
+            )
         raise
     app.schedule_after_launch_tasks()
 
 
 async def _check_and_notify_update(
     page: ft.Page,
-    log_diagnostic=None,
+    *,
     on_launch_snackbar_shown=None,
     load_update_info=None,
-) -> None:
+) -> ErrorDiagnostics | None:
     """Check for updates and show notification as a toast."""
     try:
         if not callable(load_update_info):
@@ -2724,12 +2853,12 @@ async def _check_and_notify_update(
                 controls=[
                     ft.Icon(
                         icon=ft.Icons.SYSTEM_UPDATE,
-                        color=ft.Colors.WHITE,
+                        color=COLOR_ON_ACCENT,
                         size=28,
                     ),
                     ft.Text(
                         t("update.available", version=update_info.version),
-                        color=ft.Colors.WHITE,
+                        color=COLOR_ON_ACCENT,
                         size=18,
                         font_family=font_for_language(get_locale()),
                         expand=True,
@@ -2738,7 +2867,7 @@ async def _check_and_notify_update(
                         content=t("update.download"),
                         on_click=_open_download,
                         style=ft.ButtonStyle(
-                            color=ft.Colors.WHITE,
+                            color=COLOR_ON_ACCENT,
                             text_style=text_style(size=18),
                             overlay_color=COLOR_PRIMARY,
                         ),
@@ -2755,18 +2884,17 @@ async def _check_and_notify_update(
             padding=20,
             duration=30000,  # 30초
             show_close_icon=True,
-            close_icon_color=ft.Colors.WHITE,
+            close_icon_color=COLOR_ON_ACCENT,
         )
         page.show_dialog(snackbar)
         if callable(on_launch_snackbar_shown):
             on_launch_snackbar_shown(snackbar)
 
     except Exception as exc:
-        message = f"[Update] Check notification failed: {exc}"
-        if callable(log_diagnostic):
-            log_diagnostic(message)
-            return
-        logger.debug(message)
+        diagnostics = getattr(exc, "failure_diagnostics", None)
+        if isinstance(diagnostics, ErrorDiagnostics):
+            return diagnostics
+        return _ui_failure("update_notification", exc)
 
 
 def _chatgpt_failure_message_key(failure_code: str | None) -> str:
@@ -2778,4 +2906,6 @@ def _chatgpt_failure_message_key(failure_code: str | None) -> str:
         return "chatgpt_auth.error.timeout"
     if failure_code == "loopback_unavailable":
         return "chatgpt_auth.error.loopback_unavailable"
+    if failure_code == "invalid_grant":
+        return "chatgpt_auth.error.invalid_grant"
     return "chatgpt_auth.error.retry"

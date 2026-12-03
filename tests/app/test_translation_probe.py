@@ -2,21 +2,27 @@ from __future__ import annotations
 
 import asyncio
 import json
-from pathlib import Path
+from dataclasses import replace
 from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
 import pytest
 
+from puripuly_heart.app.services.agent_chat.execution import validate_app_request
 from puripuly_heart.app.services.agent_chat.tools import AgentTools
 from puripuly_heart.app.services.application_control import ApplicationControlOwner
 from puripuly_heart.app.services.application_control_events import ControlEvents
 from puripuly_heart.app.services.settings.settings_transaction_result import (
     SettingsTransactionResultOwner,
 )
+from puripuly_heart.config.settings_vnext.schema import AppSettingsVNext
 from puripuly_heart.core.local_translation.runtime import ManagedGemmaRuntimeOwner
 from puripuly_heart.core.openrouter.managed_openrouter_release import ManagedOpenRouterLLMProvider
+from puripuly_heart.core.orchestrator.configuration import (
+    TranslationRuntimeConfig,
+    TranslationRuntimeConfigurationOwner,
+)
 from puripuly_heart.core.runtime.provider_handle import ProviderRuntimeHandle
 from puripuly_heart.core.translation_backend import LlmTranslationBackend, TranslationBackend
 from puripuly_heart.domain.models import Translation
@@ -24,10 +30,18 @@ from puripuly_heart.providers.llm.managed_gemma import ManagedGemmaLLMProvider
 
 
 class ControlledBackend(TranslationBackend):
-    def __init__(self, *, text="Hola, que tengas un buen día.", failure=None, hold=False):
+    def __init__(
+        self,
+        *,
+        text="One moment, I'll get a glass of water.",
+        failure=None,
+        hold=False,
+        fail_target=None,
+    ):
         self.text = text
         self.failure = failure
         self.hold = hold
+        self.fail_target = fail_target
         self.requests = []
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
@@ -48,7 +62,9 @@ class ControlledBackend(TranslationBackend):
                     raise
                 await self.release.wait()
         assert not self.closed
-        if self.failure is not None:
+        if self.failure is not None and (
+            self.fail_target is None or request.target_language == self.fail_target
+        ):
             raise self.failure
         return Translation(utterance_id=request.utterance_id, text=self.text)
 
@@ -56,12 +72,48 @@ class ControlledBackend(TranslationBackend):
         self.closed = True
 
 
-def control_for(backend):
+def control_for(
+    backend,
+    *,
+    source_language="ko",
+    target_language="en",
+    secondary_target_language="",
+    peer_source_language="",
+    peer_target_language="",
+):
     runtime = ProviderRuntimeHandle(name="llm", provider=backend)
+    canonical = AppSettingsVNext()
+    canonical = replace(
+        canonical,
+        intent=replace(
+            canonical.intent,
+            languages=replace(
+                canonical.intent.languages,
+                source_language=source_language,
+                target_language=target_language,
+                secondary_target_language=secondary_target_language,
+                peer_source_language=peer_source_language,
+                peer_target_language=peer_target_language,
+            ),
+        ),
+    )
+    configuration = TranslationRuntimeConfigurationOwner(
+        TranslationRuntimeConfig(
+            source_language=source_language,
+            target_language=target_language,
+            self_target_languages=tuple(
+                target for target in (target_language, secondary_target_language) if target
+            ),
+            peer_source_language=peer_source_language,
+            peer_target_language=peer_target_language,
+        )
+    )
     control = ApplicationControlOwner(
-        application=SimpleNamespace(),
+        application=SimpleNamespace(compatibility_settings=lambda: canonical),
         settings=SimpleNamespace(),
-        pipeline=SimpleNamespace(llm_runtime=runtime),
+        pipeline=SimpleNamespace(
+            llm_runtime=runtime, translation_runtime_configuration=configuration
+        ),
         results=SettingsTransactionResultOwner(),
         events=ControlEvents(instance_id="translation-probe-test"),
         provisioning=lambda: pytest.fail("probe accessed model provisioning"),
@@ -94,6 +146,13 @@ def assert_no_output(result):
     assert not {"text", "translation", "prompt", "context", "provider", "model"} & result.keys()
 
 
+def target_outcomes(result):
+    return [
+        {key: item[key] for key in ("target_language", "translation_result")}
+        for item in result["target_results"]
+    ]
+
+
 async def test_probe_invokes_current_backend_and_retains_metadata_only_terminal_receipt():
     backend = ControlledBackend()
     control, runtime = control_for(backend)
@@ -103,18 +162,19 @@ async def test_probe_invokes_current_backend_and_retains_metadata_only_terminal_
         assert result["status"] == "applied"
         assert result["translation_result"] == "succeeded"
         assert result["captured_generation"] == result["current_generation"] == 0
-        assert result["source_language"] == "en"
-        assert result["target_language"] == "es"
+        assert result["channel"] == "self"
+        assert result["source_language"] == "ko"
+        assert result["target_language"] == "en"
+        assert result["target_languages"] == ["en"]
+        assert target_outcomes(result) == [
+            {"target_language": "en", "translation_result": "succeeded"}
+        ]
         assert len(backend.requests) == 1
         request = backend.requests[0]
-        assert request.text == "Hello, have a nice day."
-        assert request.system_prompt == (
-            "Translate from English to Spanish. Return only the translation."
-        )
         assert request.context == ""
         assert request.scene_participant_count is None
-        assert request.source_language == "en"
-        assert request.target_language == "es"
+        assert request.source_language == "ko"
+        assert request.target_language == "en"
         assert await control.operation(result["operation_id"]) == result
         assert [event["topic"] for event in control.events.history] == ["operation"]
         assert backend.text not in json.dumps(result)
@@ -149,6 +209,9 @@ async def test_probe_unavailable_empty_and_failed_backend_are_not_success(backen
         assert result["status"] == status
         assert result["translation_result"] != "succeeded"
         assert result["error"]["code"] == code
+        assert result["source_language"] == "ko"
+        assert result["target_language"] == "en"
+        assert result["target_languages"] == ["en"]
         assert "PRIVATE" not in json.dumps(result)
         if isinstance(getattr(backend, "failure", None), httpx.ConnectError):
             assert result["failure_category"] == "network"
@@ -160,7 +223,7 @@ async def test_probe_unavailable_empty_and_failed_backend_are_not_success(backen
 async def test_replaced_backend_completion_is_stale_and_resources_drain(failure):
     backend = ControlledBackend(hold=True, failure=failure)
     replacement = ControlledBackend()
-    control, runtime = control_for(backend)
+    control, runtime = control_for(backend, secondary_target_language="ja")
     try:
         accepted = await control.submit("translation.probe", {}, request_id=uuid4().hex)
         await asyncio.wait_for(backend.entered.wait(), timeout=1)
@@ -178,6 +241,11 @@ async def test_replaced_backend_completion_is_stale_and_resources_drain(failure)
         assert result["error"]["code"] == "stale_provider_completion"
         assert result["captured_generation"] == 0
         assert result["current_generation"] == 1
+        assert [item["translation_result"] for item in result["target_results"]] == [
+            "stale",
+            "not_started",
+        ]
+        assert len(backend.requests) == 1
         assert backend.closed is True
         recovered = await submit_probe(control)
         assert recovered["translation_result"] == "succeeded"
@@ -189,12 +257,17 @@ async def test_replaced_backend_completion_is_stale_and_resources_drain(failure)
         await runtime.close()
 
 
+@pytest.mark.parametrize("channel", ["self", "peer"])
 @pytest.mark.parametrize("shutdown", [False, True])
-async def test_cancellation_and_shutdown_reject_late_success_and_drain_owned_work(shutdown):
+async def test_cancellation_and_shutdown_reject_late_success_and_drain_owned_work(
+    shutdown, channel
+):
     backend = ControlledBackend(hold=True)
     backend.ignore_cancellation = True
-    control, runtime = control_for(backend)
-    accepted = await control.submit("translation.probe", {}, request_id=uuid4().hex)
+    control, runtime = control_for(backend, secondary_target_language="ja")
+    accepted = await control.submit(
+        "translation.probe", {"channel": channel}, request_id=uuid4().hex
+    )
     await asyncio.wait_for(backend.entered.wait(), timeout=1)
     if shutdown:
         control.freeze_ingress()
@@ -213,16 +286,25 @@ async def test_cancellation_and_shutdown_reject_late_success_and_drain_owned_wor
     result = await control.operation(accepted["operation_id"])
     assert_no_output(result)
     assert result["status"] == ("interrupted" if shutdown else "cancelled")
+    assert result["channel"] == channel
     assert result["translation_result"] == result["status"]
+    assert [item["translation_result"] for item in result["target_results"]] == (
+        ["cancelled", "not_started"] if channel == "self" else ["cancelled"]
+    )
+    assert len(backend.requests) == 1
     assert backend.closed is True
     assert runtime.has_resources is False
 
 
-async def test_probe_strict_arguments_reject_before_backend_invocation():
+@pytest.mark.parametrize(
+    "arguments",
+    [{"text": "do not send"}, {"channel": None}, {"channel": "both"}, {"channel": True}],
+)
+async def test_probe_strict_arguments_reject_before_backend_invocation(arguments):
     backend = ControlledBackend()
     control, runtime = control_for(backend)
     try:
-        result = await submit_probe(control, {"text": "do not send"})
+        result = await submit_probe(control, arguments)
         assert result["status"] == "rejected"
         assert result["error"]["code"] == "invalid_arguments"
         assert backend.requests == []
@@ -230,7 +312,10 @@ async def test_probe_strict_arguments_reject_before_backend_invocation():
         await runtime.close()
 
 
-async def test_probe_does_not_prepare_managed_local_model_or_release_managed_credentials(tmp_path):
+@pytest.mark.parametrize("channel", ["self", "peer"])
+async def test_probe_does_not_prepare_managed_local_model_or_release_managed_credentials(
+    tmp_path, channel
+):
     calls = []
 
     async def provision(**kwargs):
@@ -259,7 +344,7 @@ async def test_probe_does_not_prepare_managed_local_model_or_release_managed_cre
     for backend in (local_backend, managed_backend):
         control, runtime = control_for(backend)
         try:
-            result = await submit_probe(control)
+            result = await submit_probe(control, {"channel": channel})
             assert_no_output(result)
             assert result["status"] == "action_required"
             assert result["translation_result"] == "unavailable"
@@ -272,7 +357,7 @@ async def test_probe_does_not_prepare_managed_local_model_or_release_managed_cre
 
 async def test_agent_probe_waits_for_actual_terminal_receipt_without_settings_actions():
     backend = ControlledBackend(hold=True)
-    control, runtime = control_for(backend)
+    control, runtime = control_for(backend, secondary_target_language="ja")
     actions = []
     tools = AgentTools(
         control,
@@ -281,10 +366,12 @@ async def test_agent_probe_waits_for_actual_terminal_receipt_without_settings_ac
         emit_event=lambda _: pytest.fail("probe emitted a confirmation"),
     )
     try:
-        invalid = await tools.execute("probe_translation", {"text": "private"})
+        invalid = await tools.execute(
+            "probe_app", {"target": "translation.self", "text": "private"}
+        )
         assert invalid["status"] == "rejected"
         assert backend.requests == []
-        task = asyncio.create_task(tools.execute("probe_translation", {}))
+        task = asyncio.create_task(tools.execute("probe_app", {"target": "translation.self"}))
         await asyncio.wait_for(backend.entered.wait(), timeout=1)
         assert task.done() is False
         assert actions[0]["phase"] == "submitted"
@@ -293,6 +380,12 @@ async def test_agent_probe_waits_for_actual_terminal_receipt_without_settings_ac
         assert result["status"] == "applied"
         assert_no_output(result["receipt"])
         assert result["receipt"]["translation_result"] == "succeeded"
+        assert result["receipt"]["source_language"] == "ko"
+        assert result["receipt"]["target_languages"] == ["en", "ja"]
+        assert target_outcomes(result["receipt"]) == [
+            {"target_language": "en", "translation_result": "succeeded"},
+            {"target_language": "ja", "translation_result": "succeeded"},
+        ]
         assert [action["phase"] for action in actions] == ["submitted", "completed"]
         assert tools.confirmation is None
         assert backend.text not in json.dumps(actions)
@@ -315,7 +408,7 @@ async def test_agent_probe_reports_interruption_before_recovery_on_current_runti
         record_action=actions.append,
         emit_event=lambda _: pytest.fail("probe requested confirmation"),
     )
-    task = asyncio.create_task(tools.execute("probe_translation", {}))
+    task = asyncio.create_task(tools.execute("probe_app", {"target": "translation.self"}))
     settling = None
     try:
         await asyncio.wait_for(backend.entered.wait(), 1)
@@ -339,7 +432,7 @@ async def test_agent_probe_reports_interruption_before_recovery_on_current_runti
         if interruption == "cancelled":
             await runtime.replace_provider(replacement, start=False)
         assert backend.closed
-        recovered = await tools.execute("probe_translation", {})
+        recovered = await tools.execute("probe_app", {"target": "translation.self"})
         assert recovered["status"] == "applied"
         assert recovered["receipt"]["translation_result"] == "succeeded"
         assert recovered["receipt"]["captured_generation"] == runtime.generation
@@ -358,31 +451,18 @@ async def test_agent_probe_reports_interruption_before_recovery_on_current_runti
         await runtime.close()
 
 
-def test_relay_probe_schema_is_strict_empty_and_matches_generator():
-    import ast
-
-    root = Path(__file__).resolve().parents[2]
-    generated = (root / "agent-relay/src/action-tools.ts").read_text(encoding="utf-8")
-    tools = json.loads(generated.removeprefix("export const actionTools = ").removesuffix(";\n"))
-    probe = next(tool for tool in tools if tool["name"] == "probe_translation")
-    tree = ast.parse((root / "agent-relay/generate-tools.py").read_text(encoding="utf-8"))
-    declaration = next(
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Dict)
-        and any(
-            isinstance(value, ast.Constant) and value.value == "probe_translation"
-            for value in node.values
-        )
-    )
-    assert ast.literal_eval(declaration) == probe
-    assert probe["strict"] is True
-    assert probe["parameters"] == {
-        "type": "object",
-        "properties": {},
-        "required": [],
-        "additionalProperties": False,
-    }
+@pytest.mark.parametrize("channel", ["self", "peer"])
+def test_translation_probe_action_requires_explicit_scope_and_rejects_extra_fields(channel):
+    request = {"target": f"translation.{channel}"}
+    assert validate_app_request("probe_app", request, {}) == request
+    for invalid in (
+        {},
+        {**request, "text": "hello"},
+        {**request, "channel": channel},
+        {**request, "enabled": None},
+    ):
+        with pytest.raises(ValueError):
+            validate_app_request("probe_app", invalid, {})
 
 
 async def test_probe_cancelled_before_execution_never_invokes_backend():
@@ -455,3 +535,265 @@ async def test_pipeline_runtime_replacement_or_detachment_fences_late_probe(repl
         await runtime.close()
         if replacement is not None:
             await replacement.close()
+
+
+async def test_probe_exercises_both_self_targets_with_separate_isolated_requests():
+    backend = ControlledBackend()
+    control, runtime = control_for(backend, secondary_target_language="ja")
+    try:
+        result = await submit_probe(control)
+        assert_no_output(result)
+        assert result["status"] == "applied"
+        assert result["translation_result"] == "succeeded"
+        assert result["target_language"] == "en"
+        assert result["target_languages"] == ["en", "ja"]
+        assert target_outcomes(result) == [
+            {"target_language": "en", "translation_result": "succeeded"},
+            {"target_language": "ja", "translation_result": "succeeded"},
+        ]
+        assert [request.target_language for request in backend.requests] == ["en", "ja"]
+        assert len({request.utterance_id for request in backend.requests}) == 2
+        for request in backend.requests:
+            assert request.source_language == "ko"
+            assert request.context == ""
+            assert request.scene_participant_count is None
+        assert [event["topic"] for event in control.events.history] == ["operation"]
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.parametrize("failed_target", ["en", "ja"])
+async def test_probe_reports_each_target_without_claiming_partial_success(failed_target):
+    backend = ControlledBackend(
+        failure=RuntimeError("PRIVATE-PROVIDER-DETAIL"), fail_target=failed_target
+    )
+    control, runtime = control_for(backend, secondary_target_language="ja")
+    try:
+        result = await submit_probe(control)
+        assert_no_output(result)
+        assert result["status"] == "failed"
+        assert result["translation_result"] == "failed"
+        assert result["target_languages"] == ["en", "ja"]
+        assert target_outcomes(result) == [
+            {
+                "target_language": "en",
+                "translation_result": "failed" if failed_target == "en" else "succeeded",
+            },
+            {
+                "target_language": "ja",
+                "translation_result": "not_started" if failed_target == "en" else "failed",
+            },
+        ]
+        assert "PRIVATE" not in json.dumps(result)
+    finally:
+        await runtime.close()
+
+
+async def test_probe_captures_effective_direction_after_ordered_settings_work():
+    backend = ControlledBackend()
+    control, runtime = control_for(backend)
+    await control._lock.acquire()
+    try:
+        accepted = await control.submit("translation.probe", {}, request_id=uuid4().hex)
+        assert accepted["source_language"] is None
+        assert accepted["target_language"] is None
+        assert accepted["target_languages"] is None
+        await asyncio.sleep(0)
+        assert backend.requests == []
+        control.pipeline.translation_runtime_configuration.replace(
+            TranslationRuntimeConfig(
+                source_language="ja", target_language="ko", self_target_languages=("ko", "zh-TW")
+            )
+        )
+    finally:
+        control._lock.release()
+    try:
+        result = await control.wait(accepted["operation_id"], timeout=2)
+        assert result["source_language"] == "ja"
+        assert result["target_language"] == "ko"
+        assert result["target_languages"] == ["ko", "zh-TW"]
+        assert [request.target_language for request in backend.requests] == ["ko", "zh-TW"]
+        assert control.application.compatibility_settings().intent.languages.source_language == "ko"
+    finally:
+        control.freeze_ingress()
+        await control.drain_operations()
+        await runtime.close()
+
+
+@pytest.mark.parametrize("failure", [None, RuntimeError("PRIVATE-PROVIDER-DETAIL")])
+async def test_probe_retains_admitted_direction_during_settings_changes(failure):
+    backend = ControlledBackend(hold=True, failure=failure)
+    control, runtime = control_for(backend, secondary_target_language="ja")
+    try:
+        accepted = await control.submit("translation.probe", {}, request_id=uuid4().hex)
+        await asyncio.wait_for(backend.entered.wait(), timeout=1)
+        running = await control.operation(accepted["operation_id"])
+        assert running["source_language"] == "ko"
+        assert running["target_languages"] == ["en", "ja"]
+        control.pipeline.translation_runtime_configuration.replace(
+            TranslationRuntimeConfig(source_language="es", target_language="zh-CN")
+        )
+        backend.release.set()
+        result = await control.wait(accepted["operation_id"], timeout=2)
+        assert result["status"] == ("applied" if failure is None else "failed")
+        assert result["source_language"] == "ko"
+        assert result["target_language"] == "en"
+        assert result["target_languages"] == ["en", "ja"]
+        assert all(request.source_language == "ko" for request in backend.requests)
+        assert [request.target_language for request in backend.requests] == (
+            ["en", "ja"] if failure is None else ["en"]
+        )
+        assert_no_output(result)
+    finally:
+        backend.release.set()
+        control.freeze_ingress()
+        await control.drain_operations()
+        await runtime.close()
+
+
+async def test_probe_uses_canonical_direction_when_no_effective_configuration_is_attached():
+    backend = ControlledBackend()
+    control, runtime = control_for(
+        backend, source_language="es", target_language="fr", secondary_target_language="de"
+    )
+    control.pipeline.translation_runtime_configuration = None
+    try:
+        result = await submit_probe(control)
+        assert result["status"] == "applied"
+        assert result["source_language"] == "es"
+        assert result["target_languages"] == ["fr", "de"]
+        assert [request.target_language for request in backend.requests] == ["fr", "de"]
+    finally:
+        await runtime.close()
+
+
+async def test_probe_without_settings_reports_unknown_direction_without_sending_a_request():
+    backend = ControlledBackend()
+    control, runtime = control_for(backend)
+    control.pipeline.translation_runtime_configuration = None
+    control.application.compatibility_settings = lambda: None
+    try:
+        result = await submit_probe(control)
+        assert result["status"] == "action_required"
+        assert result["error"]["code"] == "translation_direction_unavailable"
+        assert result["source_language"] is None
+        assert result["target_language"] is None
+        assert result["target_languages"] == []
+        assert backend.requests == []
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.parametrize("effective_configuration", [False, True])
+@pytest.mark.parametrize("peer_overrides", [False, True])
+@pytest.mark.parametrize("fails", [False, True])
+async def test_peer_probe_uses_actual_direction_and_retains_isolated_failure_scope(
+    effective_configuration, peer_overrides, fails
+):
+    backend = ControlledBackend(
+        failure=httpx.ConnectError("PRIVATE-PEER-ENDPOINT") if fails else None
+    )
+    control, runtime = control_for(
+        backend,
+        secondary_target_language="de",
+        peer_source_language="ja" if peer_overrides else "",
+        peer_target_language="fr" if peer_overrides else "",
+    )
+    if effective_configuration:
+        control.pipeline.translation_runtime_configuration.replace(
+            TranslationRuntimeConfig(
+                source_language="es",
+                target_language="it",
+                self_target_languages=("it", "de"),
+                peer_source_language="zh-TW" if peer_overrides else "",
+                peer_target_language="ru" if peer_overrides else "",
+            )
+        )
+        source, target = ("zh-TW", "ru") if peer_overrides else ("es", "it")
+    else:
+        control.pipeline.translation_runtime_configuration = None
+        source, target = ("ja", "fr") if peer_overrides else ("ko", "en")
+    try:
+        accepted = await control.submit(
+            "translation.probe", {"channel": "peer"}, request_id=uuid4().hex
+        )
+        assert accepted["channel"] == "peer"
+        result = await control.wait(accepted["operation_id"], timeout=2)
+        assert_no_output(result)
+        assert result["channel"] == "peer"
+        assert result["status"] == ("failed" if fails else "applied")
+        assert result["source_language"] == source
+        assert result["target_language"] == target
+        assert result["target_languages"] == [target]
+        assert target_outcomes(result) == [
+            {
+                "target_language": target,
+                "translation_result": "failed" if fails else "succeeded",
+            }
+        ]
+        assert result["captured_generation"] == result["current_generation"] == 0
+        assert len(backend.requests) == 1
+        request = backend.requests[0]
+        assert result["target_results"][0]["turn_id"] == str(request.utterance_id)
+        assert request.source_language == source
+        assert request.target_language == target
+        assert request.context == ""
+        assert request.scene_participant_count is None
+        assert source not in ("", None)
+        assert "PRIVATE" not in json.dumps(result)
+        if fails:
+            assert result["error"]["code"] == "translation_probe_failed"
+            assert result["failure_category"] == "network"
+            assert (
+                result["target_results"][0]["diagnostic_id"]
+                == result["diagnostics"]["diagnostic_id"]
+            )
+        assert await control.operation(result["operation_id"]) == result
+        assert [event["topic"] for event in control.events.history] == ["operation"]
+    finally:
+        control.freeze_ingress()
+        await control.drain_operations()
+        await runtime.close()
+
+
+async def test_peer_probe_replacement_rejects_stale_result_then_uses_current_shared_backend():
+    backend = ControlledBackend(hold=True)
+    replacement = ControlledBackend()
+    control, runtime = control_for(backend, peer_source_language="ja", peer_target_language="ko")
+    replacing = None
+    try:
+        accepted = await control.submit(
+            "translation.probe", {"channel": "peer"}, request_id=uuid4().hex
+        )
+        await asyncio.wait_for(backend.entered.wait(), timeout=1)
+        replacing = asyncio.create_task(runtime.replace_provider(replacement, start=False))
+        await asyncio.sleep(0)
+        assert runtime.provider is replacement
+        assert not backend.closed
+        assert not replacing.done()
+        backend.release.set()
+        result = await control.wait(accepted["operation_id"], timeout=2)
+        await replacing
+        assert_no_output(result)
+        assert result["channel"] == "peer"
+        assert result["source_language"] == "ja"
+        assert result["target_languages"] == ["ko"]
+        assert result["translation_result"] == "stale"
+        assert result["error"]["code"] == "stale_provider_completion"
+        assert result["captured_generation"] == 0
+        assert result["current_generation"] == 1
+        assert backend.closed
+        recovered = await submit_probe(control, {"channel": "peer"})
+        assert recovered["channel"] == "peer"
+        assert recovered["translation_result"] == "succeeded"
+        assert recovered["captured_generation"] == recovered["current_generation"] == 1
+        assert len(replacement.requests) == 1
+        assert replacement.requests[0].source_language == "ja"
+        assert replacement.requests[0].target_language == "ko"
+    finally:
+        backend.release.set()
+        if replacing is not None:
+            await replacing
+        control.freeze_ingress()
+        await control.drain_operations()
+        await runtime.close()

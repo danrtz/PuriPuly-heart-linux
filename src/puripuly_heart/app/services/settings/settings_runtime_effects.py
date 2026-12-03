@@ -129,6 +129,7 @@ class SettingsRuntimeEffectsAdapter:
         clear_local_pending: Callable[[], None],
         replace_self_stt: Callable[[bool], Awaitable[None]],
         rebuild_managed_gemma: Callable[[], Awaitable[bool]],
+        sync_photo: Callable[[], Awaitable[None]],
     ) -> None:
         self._state = state
         self._settings = settings
@@ -153,6 +154,7 @@ class SettingsRuntimeEffectsAdapter:
         self._clear_local_pending = clear_local_pending
         self._replace_self_stt = replace_self_stt
         self._rebuild_managed_gemma = rebuild_managed_gemma
+        self._sync_photo = sync_photo
 
     async def preserve_before_replace(self, settings: AppSettingsVNext) -> AppSettingsVNext:
         preserved = await self._github_prompt().preserve_before_settings_replace(settings)
@@ -497,6 +499,11 @@ class SettingsRuntimeEffectsAdapter:
             await self._state.priority.set_enabled(settings.intent.performance.high_priority)
         elif settings.intent.performance.high_priority:
             raise RuntimeError("The priority controller is unavailable")
+        if (
+            transition.previous_settings is None
+            or transition.previous_settings.intent.photo != settings.intent.photo
+        ):
+            await self._sync_photo()
         self.apply_activation_notice(settings)
         await self._desktop_overlay.apply_controls(transition.desktop_runtime_controls)
         previous_strict_runtime_errors = self._clipboard.strict_runtime_errors
@@ -551,6 +558,10 @@ class SettingsRuntimeEffectsAdapter:
 
         if transition.previous_overlay_enabled != self._settings.overlay_enabled():
             await self._overlay.set_enabled(self._settings.overlay_enabled())
+        elif self._settings.overlay_enabled():
+            await self._overlay.apply_vr_compatibility_mode(
+                settings.intent.overlay.vr_compatibility_mode
+            )
 
         configure_connection = getattr(self._vrc_mic_sync, "configure_connection", None)
         if callable(configure_connection):

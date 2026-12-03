@@ -4,16 +4,11 @@ from enum import Enum
 from urllib.parse import urlsplit, urlunsplit
 
 from puripuly_heart.config.llm_profiles import (
-    OPENROUTER_MODEL_DEEPSEEK_V4_FLASH,
     OPENROUTER_MODEL_DEEPSEEK_V4_FLASH_41,
-    OPENROUTER_MODEL_GEMINI_FLASH,
     OPENROUTER_MODEL_GEMMA_4_31B_IT,
     OPENROUTER_MODEL_GPT_6_LUNA,
     OPENROUTER_SELECTION_ALIAS_DEEPSEEK_V4_FLASH_41_BYOK,
     OPENROUTER_SELECTION_ALIAS_DEEPSEEK_V4_FLASH_41_MANAGED,
-    OPENROUTER_SELECTION_ALIAS_DEEPSEEK_V4_FLASH_BYOK,
-    OPENROUTER_SELECTION_ALIAS_DEEPSEEK_V4_FLASH_MANAGED,
-    OPENROUTER_SELECTION_ALIAS_GEMINI_FLASH_BYOK,
     OPENROUTER_SELECTION_ALIAS_GEMMA4_26B_31B_BYOK,
     OPENROUTER_SELECTION_ALIAS_GEMMA4_26B_31B_MANAGED,
     OPENROUTER_SELECTION_ALIAS_GPT_6_LUNA_BYOK,
@@ -24,6 +19,10 @@ from puripuly_heart.config.llm_profiles import (
 
 MAX_CUSTOM_VOCAB_TERMS = 100
 STT_INTERNAL_SAMPLE_RATE_HZ = 16000
+ELEVENLABS_SCRIBE_STT_MODEL = "scribe_v3_live"
+CUSTOM_STT_REALTIME_LEGACY = "legacy"
+CUSTOM_STT_REALTIME_OFFICIAL = "official"
+CUSTOM_STT_REALTIME_PROFILES = (CUSTOM_STT_REALTIME_LEGACY, CUSTOM_STT_REALTIME_OFFICIAL)
 
 
 LOCAL_LLM_RESERVED_EXTRA_BODY_KEYS = frozenset(
@@ -127,6 +126,25 @@ def display_stt_provider(
     return provider
 
 
+_CLOUD_FINAL_STT_PROVIDER_VALUES = frozenset(
+    {
+        STTProviderName.SONIOX.value,
+        STTProviderName.DEEPGRAM.value,
+        STTProviderName.GEMINI_TRANSCRIBE.value,
+        STTProviderName.QWEN_AUDIO.value,
+        STTProviderName.ELEVENLABS_SCRIBE.value,
+        STTProviderName.ROLLING_FREE.value,
+    }
+)
+
+
+def is_cloud_final_stt_provider(provider: STTProviderName | str | None) -> bool:
+    if provider is None:
+        return False
+    value = provider.value if isinstance(provider, STTProviderName) else str(provider)
+    return value in _CLOUD_FINAL_STT_PROVIDER_VALUES
+
+
 def is_qwen_cloud_stt_provider(provider: STTProviderName | str | None) -> bool:
     if provider is None:
         return False
@@ -150,7 +168,6 @@ def custom_stt_selection_for_provider(
 
 class LLMProviderName(str, Enum):
     INDEX_TRANSLATE = "index_translate"
-    GEMINI = "gemini"
     OPENAI = "openai"
     CHATGPT = "chatgpt"
     OPENROUTER = "openrouter"
@@ -179,9 +196,7 @@ class OpenRouterLLMModel(str, Enum):
     GEMMA_4_26B_A4B_IT = "google/gemma-4-26b-a4b-it"
     GEMMA_4_31B_IT = OPENROUTER_MODEL_GEMMA_4_31B_IT
     QWEN_35_FLASH_02_23 = "qwen/qwen3.5-flash-02-23"
-    DEEPSEEK_V4_FLASH = OPENROUTER_MODEL_DEEPSEEK_V4_FLASH
     DEEPSEEK_V4_FLASH_41 = OPENROUTER_MODEL_DEEPSEEK_V4_FLASH_41
-    GEMINI_FLASH = OPENROUTER_MODEL_GEMINI_FLASH
     GPT_6_LUNA = OPENROUTER_MODEL_GPT_6_LUNA
 
 
@@ -200,12 +215,8 @@ class OpenRouterCredentialSource(str, Enum):
     BYOK = "byok"
 
 
-class GeminiLLMModel(str, Enum):
-    GEMINI_FLASH = "gemini-3.8-flash"
-
-
 class DeepSeekLLMModel(str, Enum):
-    DEEPSEEK_V4_FLASH = "deepseek-flash"
+    FLASH = "deepseek-flash"
 
 
 class LocalLLMBackend(str, Enum):
@@ -217,11 +228,8 @@ class OpenRouterSelectionAlias(str, Enum):
     GEMMA4_26B_31B_BYOK = OPENROUTER_SELECTION_ALIAS_GEMMA4_26B_31B_BYOK
     QWEN35_FLASH_MANAGED = OPENROUTER_SELECTION_ALIAS_QWEN35_FLASH_MANAGED
     QWEN35_FLASH_BYOK = OPENROUTER_SELECTION_ALIAS_QWEN35_FLASH_BYOK
-    DEEPSEEK_V4_FLASH_MANAGED = OPENROUTER_SELECTION_ALIAS_DEEPSEEK_V4_FLASH_MANAGED
-    DEEPSEEK_V4_FLASH_BYOK = OPENROUTER_SELECTION_ALIAS_DEEPSEEK_V4_FLASH_BYOK
     DEEPSEEK_V4_FLASH_41_MANAGED = OPENROUTER_SELECTION_ALIAS_DEEPSEEK_V4_FLASH_41_MANAGED
     DEEPSEEK_V4_FLASH_41_BYOK = OPENROUTER_SELECTION_ALIAS_DEEPSEEK_V4_FLASH_41_BYOK
-    GEMINI_FLASH_BYOK = OPENROUTER_SELECTION_ALIAS_GEMINI_FLASH_BYOK
     GPT_6_LUNA_BYOK = OPENROUTER_SELECTION_ALIAS_GPT_6_LUNA_BYOK
 
 
@@ -250,7 +258,6 @@ def normalize_local_llm_base_url(value: str) -> str:
 
 __all__ = [
     "DeepSeekLLMModel",
-    "GeminiLLMModel",
     "LLMProviderName",
     "LOCAL_LLM_RESERVED_EXTRA_BODY_KEYS",
     "LOCAL_LLM_SENSITIVE_EXTRA_BODY_KEYS",

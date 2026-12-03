@@ -179,5 +179,5 @@ def test_wiring_factory_composes_internal_peer_capture_source_adapter(
     assert adapter.process_source_factory.__name__ == (
         "LinuxProcessAudioSource" if platform == "linux" else "ProcessAudioCaptureSource"
     )
-    assert adapter.process_watcher_factory.__name__ == "PsutilProcessIdentityWatcher"
+    assert adapter.process_watcher_factory.__name__ == "SystemProcessIdentityWatcher"
     assert adapter.pipeline_factory.__name__ == "DesktopPeerPipeline"

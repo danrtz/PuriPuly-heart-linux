@@ -10,14 +10,21 @@ import secrets
 import tempfile
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from puripuly_heart import __version__
 from puripuly_heart.core.diagnostic_validation import validate_desktop_renderer_event
-from puripuly_heart.core.diagnostics import emit_failure, safe_exception_fields
+from puripuly_heart.core.diagnostics import (
+    deserialize_diagnostics,
+    emit_failure,
+    exception_diagnostics,
+    safe_exception_fields,
+    sanitize_diagnostics,
+    serialize_diagnostics,
+)
 from puripuly_heart.core.messages import ErrorDiagnostics
 
 from .child_diagnostics import (
@@ -134,8 +141,9 @@ class OverlayProcessManager:
     locale: str = "en"
     log_dir: str = "logs"
     log_level: str = "INFO"
-    quiet_tail_profile: str = "p05"
+    quiet_tail_profile: str | None = None
     handoff_experiment: str = HANDOFF_EXPERIMENT_OFF
+    vr_compatibility_mode: bool = False
     renderer_events: asyncio.Queue[dict[str, object]] | None = None
     overlay_instance_id: str = field(default_factory=lambda: f"overlay-{uuid4()}")
     diagnostics_dir: Path = field(default_factory=default_overlay_diagnostics_dir)
@@ -164,6 +172,7 @@ class OverlayProcessManager:
         init=False, default=None, repr=False
     )
     _last_native_loss: tuple[object, ...] | None = field(init=False, default=None, repr=False)
+    failures: tuple[ErrorDiagnostics, ...] = field(init=False, default=(), repr=False)
     _last_native_status: tuple[object, ...] | None = field(init=False, default=None, repr=False)
     restart_scheduled: bool = field(init=False, default=False)
     _manifest_path: Path | None = field(init=False, default=None)
@@ -217,7 +226,7 @@ class OverlayProcessManager:
         default=None,
         repr=False,
     )
-    _late_spawn_cleanup_failure: str | None = field(init=False, default=None, repr=False)
+    stop_failure_reason: str | None = field(init=False, default=None)
     _shutdown_graceful_request: str = field(init=False, default="not_attempted", repr=False)
     _shutdown_terminate_requested: bool = field(init=False, default=False, repr=False)
     _shutdown_kill_requested: bool = field(init=False, default=False, repr=False)
@@ -311,13 +320,20 @@ class OverlayProcessManager:
                 diagnostics_dir=self.diagnostics_dir,
             )
 
+    @property
+    def failure_diagnostics(self) -> ErrorDiagnostics | None:
+        return self._primary_diagnostics
+
     def _set_shutdown_failure(
         self,
         cause: str,
         *,
         fields: dict[str, object] | None = None,
         diagnostics: ErrorDiagnostics | None = None,
+        exception: BaseException | None = None,
     ) -> None:
+        if self._current_phase == "stopping" and self.stop_failure_reason is None:
+            self.stop_failure_reason = cause
         if self._shutdown_terminal_cause is None:
             self._shutdown_terminal_cause = cause
         if self.failure_reason is None:
@@ -335,6 +351,7 @@ class OverlayProcessManager:
                     "evidence_state": self.native_evidence_state,
                     **(fields or {}),
                 },
+                exception=exception,
             )
         elif (
             diagnostics is None
@@ -358,6 +375,7 @@ class OverlayProcessManager:
                     **(fields or {}),
                 },
                 cause=self._primary_diagnostics,
+                exception=exception,
             )
 
     def shutdown_receipt(self) -> dict[str, object]:
@@ -396,6 +414,11 @@ class OverlayProcessManager:
             "primary_diagnostic_id": (
                 self._primary_diagnostics.diagnostic_id if self._primary_diagnostics else None
             ),
+            "failure_diagnostics": (
+                serialize_diagnostics(self._primary_diagnostics)
+                if self._primary_diagnostics
+                else None
+            ),
             "native_primary_failure_reason": self.native_primary_failure_reason,
             "native_cleanup_failure_reason": self.native_cleanup_failure_reason,
             "native_cleanup_diagnostic_id": (
@@ -403,7 +426,13 @@ class OverlayProcessManager:
                 if self._native_cleanup_diagnostics
                 else None
             ),
+            "cleanup_diagnostics": (
+                serialize_diagnostics(self._native_cleanup_diagnostics)
+                if self._native_cleanup_diagnostics
+                else None
+            ),
             "native_evidence_state": self.native_evidence_state,
+            "failures": [serialize_diagnostics(failure) for failure in self.failures],
             "native_diagnostic_dropped": self.native_diagnostic_dropped,
             "native_reliable_delivery_failures": self.native_reliable_delivery_failures,
             "stdout_events": [dict(event) for event in self._shutdown_evidence],
@@ -423,24 +452,22 @@ class OverlayProcessManager:
     async def start(self) -> None:
         if self.state in {"starting", "connected"}:
             return
-        if self._pending_failure_cleanup is not None:
-            await self.stop()
-        if self._late_spawn_reaper is not None:
-            if not self._late_spawn_reaper.done():
-                self.state = "failed"
-                self.failure_reason = "termination_unconfirmed"
-                return
-            await asyncio.gather(self._late_spawn_reaper, return_exceptions=True)
-            self._late_spawn_reaper = None
-            if self._late_spawn_cleanup_failure is not None:
-                self.state = "failed"
-                self.failure_reason = self._late_spawn_cleanup_failure
-                return
+        if not self._late_spawn_settled():
+            self.state = "failed"
+            self.failure_reason = "termination_unconfirmed"
+            return
+        if (
+            self._pending_failure_cleanup is not None
+            or self._process is not None
+            or self._manifest_path is not None
+        ) and await self.stop() is not None:
+            return
 
         self.state = "starting"
         self._current_phase = "startup"
         self._last_transition = "spawn"
         self._last_exit_code = None
+        self.stop_failure_reason = None
         self._failure_dumped = False
         self._shutdown_requested = False
         self._shutdown_request_sent = False
@@ -505,16 +532,16 @@ class OverlayProcessManager:
             )
             await self._wait_for_startup(deadline)
         except TimeoutError:
-            if not spawn_task.done():
+            if not spawn_task.done() or self._process is None:
                 self._late_spawn_reaper = asyncio.create_task(
                     self._reap_late_spawn(spawn_task),
                     name="OverlayProcessManager:late-spawn-reaper",
                 )
-                await self._fail("startup_timeout", terminate_process=False)
+                await self._fail("startup_timeout", terminate_process=False, cleanup_manifest=False)
             else:
                 await self._fail("startup_timeout")
         except asyncio.CancelledError:
-            if not spawn_task.done():
+            if not spawn_task.done() or self._process is None:
                 self._late_spawn_reaper = asyncio.create_task(
                     self._reap_late_spawn(spawn_task),
                     name="OverlayProcessManager:cancelled-spawn-reaper",
@@ -548,15 +575,30 @@ class OverlayProcessManager:
         )
         self._record_process(
             "runtime_configuration",
-            quiet_tail_profile=self.quiet_tail_profile,
+            quiet_tail_profile=(
+                ("p05" if self.vr_compatibility_mode else "no_retry")
+                if self.handoff_experiment == HANDOFF_EXPERIMENT_OFF
+                else self.quiet_tail_profile
+            ),
             handoff_experiment=self.handoff_experiment,
             experiment_only=self.handoff_experiment != HANDOFF_EXPERIMENT_OFF,
         )
         manifest_path = await asyncio.to_thread(self._write_manifest, manifest)
+        self._manifest_path = manifest_path
         self._record_process("manifest_written", manifest_path=manifest_path)
         process = await self.process_runner.spawn(executable_path, manifest_path)
         self._attach_process_diagnostics(process)
         return executable_path, manifest_path, process
+
+    def _late_spawn_settled(self) -> bool:
+        reaper = self._late_spawn_reaper
+        if reaper is None:
+            return True
+        if not reaper.done() or reaper.cancelled():
+            return False
+        reaper.result()
+        self._late_spawn_reaper = None
+        return True
 
     async def _reap_late_spawn(
         self,
@@ -564,7 +606,14 @@ class OverlayProcessManager:
     ) -> None:
         try:
             executable_path, manifest_path, process = await spawn_task
-        except Exception:
+        except Exception as exc:
+            self._emit_failure(
+                "spawn_failed",
+                stage="cleanup",
+                fields={},
+                exception=exc,
+                cause=self._primary_diagnostics,
+            )
             return
         self._executable_path = executable_path
         self._manifest_path = manifest_path
@@ -577,25 +626,31 @@ class OverlayProcessManager:
                 )
             if not graceful_shutdown_complete:
                 await process.terminate()
+            returncode = getattr(process, "returncode", None)
+            if not isinstance(returncode, int) and self._last_exit_code is None:
+                self._set_shutdown_failure("termination_unconfirmed")
+                self.state = "failed"
+                return
+            if isinstance(returncode, int):
+                self._last_exit_code = returncode
+            self._shutdown_exit_confirmed = True
             await self._finish_process_readers(process)
             await self._drain_process_events(process)
+            self._detach_process_lifecycle_sink(process)
+            self._process = None
+            self._cleanup_manifest()
         except Exception as exc:
-            self._late_spawn_cleanup_failure = (
+            reason = (
                 "shutdown_cleanup_failed"
-                if self._shutdown_reader_cleanup == "failed"
+                if self._shutdown_exit_confirmed or self._shutdown_reader_cleanup == "failed"
                 else "termination_unconfirmed"
             )
             self._set_shutdown_failure(
-                self._late_spawn_cleanup_failure,
-                fields={"cleanup_stage": "cleanup", **safe_exception_fields(exc)},
+                reason,
+                fields={"cleanup_stage": "cleanup"},
+                exception=exc,
             )
             self.state = "failed"
-            return
-        finally:
-            self._detach_process_lifecycle_sink(process)
-        if self._process is process:
-            self._process = None
-        self._cleanup_manifest()
 
     async def _settle_diagnostic_dump(self) -> None:
         task = self._diagnostic_dump_task
@@ -632,8 +687,16 @@ class OverlayProcessManager:
             receipt.get("native_terminal_delivery_completeness"),
         )
 
-    async def stop(self) -> None:
+    async def stop(self) -> str | None:
+        retrying = self.stop_failure_reason is not None
+        self.stop_failure_reason = None
+        self.restart_scheduled = False
         try:
+            if not self._late_spawn_settled():
+                self._current_phase = "stopping"
+                self._set_shutdown_failure("termination_unconfirmed")
+                self.state = self._current_phase = "failed"
+                return self.stop_failure_reason
             pending = self._pending_failure_cleanup
             if pending is not None:
                 await self._complete_failure(
@@ -641,7 +704,12 @@ class OverlayProcessManager:
                     cleanup_manifest=pending[1],
                 )
                 self._pending_failure_cleanup = None
-            await self._stop_owned_process()
+            await self._stop_owned_process(retrying=retrying)
+            return self.stop_failure_reason
+        except Exception:
+            self.stop_failure_reason = self.stop_failure_reason or "shutdown_cleanup_failed"
+            self.state = self._current_phase = "failed"
+            raise
         finally:
             await self._settle_diagnostic_dump()
             receipt = self.shutdown_receipt()
@@ -661,7 +729,7 @@ class OverlayProcessManager:
                 receipt["terminal_cause"],
             )
 
-    async def _stop_owned_process(self) -> None:
+    async def _stop_owned_process(self, *, retrying: bool) -> None:
         self.state = "stopping"
         self._current_phase = "stopping"
         self._shutdown_requested = True
@@ -676,13 +744,20 @@ class OverlayProcessManager:
 
         process = self._process
         if process is not None:
+            settling_previous_exit = retrying and (
+                self._last_exit_code is not None
+                or isinstance(getattr(process, "returncode", None), int)
+            )
+            forced_this_attempt = False
             graceful_shutdown_complete = False
-            if self.graceful_shutdown_request is not None or self.runtime_stop_reason is not None:
+            if not settling_previous_exit and (
+                self.graceful_shutdown_request is not None or self.runtime_stop_reason is not None
+            ):
                 graceful_shutdown_complete = await self._request_graceful_shutdown_before_terminate(
                     process,
                     request_already_sent=self._shutdown_request_sent,
                 )
-            else:
+            elif not settling_previous_exit:
                 self._shutdown_graceful_request = "unavailable"
             if (
                 not graceful_shutdown_complete
@@ -691,6 +766,7 @@ class OverlayProcessManager:
             ):
                 self._shutdown_terminate_requested = True
                 self._shutdown_forced = True
+                forced_this_attempt = True
                 self._record_process("terminate_requested", pid=getattr(process, "pid", None))
                 try:
                     await process.terminate()
@@ -705,7 +781,8 @@ class OverlayProcessManager:
                         cause = "termination_unconfirmed"
                     self._set_shutdown_failure(
                         cause,
-                        fields={"cleanup_stage": "process_terminate", **safe_exception_fields(exc)},
+                        fields={"cleanup_stage": "process_terminate"},
+                        exception=exc,
                     )
                     self.restart_scheduled = False
                     self._record_process(
@@ -718,7 +795,11 @@ class OverlayProcessManager:
             returncode = getattr(process, "returncode", None)
             if isinstance(returncode, int):
                 self._last_exit_code = returncode
-                self._shutdown_exit_confirmed = True
+            if self._last_exit_code is None:
+                self._set_shutdown_failure("termination_unconfirmed")
+                self.state = self._current_phase = "failed"
+                return
+            self._shutdown_exit_confirmed = True
             try:
                 await self._finish_process_readers(process)
             except Exception:
@@ -732,15 +813,18 @@ class OverlayProcessManager:
                 pid=getattr(process, "pid", None),
                 returncode=returncode,
             )
-            if not self._shutdown_exit_confirmed:
-                self._set_shutdown_failure("termination_unconfirmed")
-            elif self._shutdown_forced:
+            if forced_this_attempt:
                 self._set_shutdown_failure("shutdown_forced")
-            elif self._last_exit_code != 0:
+            elif not settling_previous_exit and self._last_exit_code != 0:
                 self._set_shutdown_failure("runtime_exit_nonzero")
             elif (
-                self.graceful_shutdown_request is not None or self.runtime_stop_reason is not None
-            ) and not self._shutdown_graceful_completed:
+                not settling_previous_exit
+                and (
+                    self.graceful_shutdown_request is not None
+                    or self.runtime_stop_reason is not None
+                )
+                and not self._shutdown_terminal_received()
+            ):
                 self.native_evidence_state = "incomplete"
                 self._set_shutdown_failure(
                     "shutdown_terminal_unavailable"
@@ -757,7 +841,8 @@ class OverlayProcessManager:
         except Exception as exc:
             self._set_shutdown_failure(
                 "shutdown_cleanup_failed",
-                fields={"cleanup_stage": "cleanup", **safe_exception_fields(exc)},
+                fields={"cleanup_stage": "cleanup"},
+                exception=exc,
             )
             self.state = "failed"
             self._current_phase = "failed"
@@ -797,6 +882,7 @@ class OverlayProcessManager:
             log_dir=self.log_dir,
             log_level=self.log_level,
             locale=self.locale,
+            vr_compatibility_mode=self.vr_compatibility_mode,
         )
 
     def _write_manifest(self, manifest: OverlayLaunchManifest) -> Path:
@@ -1101,7 +1187,8 @@ class OverlayProcessManager:
             except Exception as exc:
                 self._set_shutdown_failure(
                     "shutdown_cleanup_failed",
-                    fields={"cleanup_stage": "cleanup", **safe_exception_fields(exc)},
+                    fields={"cleanup_stage": "cleanup"},
+                    exception=exc,
                 )
         self.runtime_stop_completed = (
             readers_settled
@@ -1796,6 +1883,13 @@ class OverlayProcessManager:
             except Exception as exc:
                 request_failed = True
                 self._shutdown_graceful_request = "failed"
+                self._emit_failure(
+                    "shutdown_cleanup_failed",
+                    stage="cleanup",
+                    fields={"cleanup_stage": "cleanup"},
+                    exception=exc,
+                    cause=self._primary_diagnostics,
+                )
                 self._record_process(
                     "graceful_shutdown_request_failed",
                     cleanup_stage="cleanup",
@@ -1881,7 +1975,14 @@ class OverlayProcessManager:
                 if ack_task is not None and ack_task in done:
                     try:
                         events = ack_task.result()
-                    except Exception:
+                    except Exception as exc:
+                        self._emit_failure(
+                            "shutdown_cleanup_failed",
+                            stage="cleanup",
+                            fields={"cleanup_stage": "cleanup"},
+                            exception=exc,
+                            cause=self._primary_diagnostics,
+                        )
                         break
                     for event in events:
                         await self._record_shutdown_lifecycle_event(event)
@@ -1975,6 +2076,7 @@ class OverlayProcessManager:
                     else {}
                 ),
             },
+            exception=exception,
         )
         failure_reason = self.failure_reason or failure_reason
         connected_session = self._last_transition in {"overlay_ready", "bridge_ready"}
@@ -2049,6 +2151,9 @@ class OverlayProcessManager:
         terminate_process: bool,
         cleanup_manifest: bool,
     ) -> None:
+        if self._late_spawn_reaper is not None:
+            self.state = "failed"
+            return
         process = self._process
         if terminate_process and process is not None:
             graceful_shutdown_complete = await self._request_graceful_shutdown_before_terminate(
@@ -2064,12 +2169,18 @@ class OverlayProcessManager:
                 self._record_process("terminate_requested", pid=getattr(process, "pid", None))
                 try:
                     await process.terminate()
-                except Exception:
+                except Exception as exc:
+                    self._set_shutdown_failure(
+                        "termination_unconfirmed",
+                        fields={"cleanup_stage": "process_terminate"},
+                        exception=exc,
+                    )
                     self.restart_scheduled = False
                     self._record_process(
                         "termination_unconfirmed",
                         pid=getattr(process, "pid", None),
                         accepted=False,
+                        **safe_exception_fields(exc),
                     )
                     self.state = "failed"
                     return
@@ -2187,7 +2298,8 @@ class OverlayProcessManager:
             diagnostics = self._emit_failure(
                 "overlay_reader_cleanup_failed",
                 stage="reader_cleanup",
-                fields={"cleanup_stage": "reader_cleanup", **safe_exception_fields(exc)},
+                fields={"cleanup_stage": "reader_cleanup"},
+                exception=exc,
                 cause=self._primary_diagnostics,
             )
             self._set_shutdown_failure("shutdown_cleanup_failed", diagnostics=diagnostics)
@@ -2216,29 +2328,33 @@ class OverlayProcessManager:
                 type(wire_generation) is not int or wire_generation != 1
             ):
                 return
-            safe_event = {
-                key: event[key]
-                for key in (
-                    "type",
-                    "failure_reason",
-                    "startup_phase",
-                    "classification",
-                    "stage",
-                    "cleanup_failure_reason",
-                    "primary_failure_reason",
-                    "diagnostic_dropped",
-                    "reliable_delivery_failures",
-                    "evidence_state",
-                    "exit_code",
-                    "runtime_generation",
-                    "overlay_instance_id",
-                    "stop_origin",
-                    "stop_reason",
-                    "cleanup_succeeded",
-                )
-                if key in event
-                and (isinstance(event[key], (str, int, float, bool)) or event[key] is None)
-            }
+            safe_event = (
+                dict(event)
+                if event.get("type") in {"startup_error", "runtime_error"}
+                else {
+                    key: event[key]
+                    for key in (
+                        "type",
+                        "failure_reason",
+                        "startup_phase",
+                        "classification",
+                        "stage",
+                        "cleanup_failure_reason",
+                        "primary_failure_reason",
+                        "diagnostic_dropped",
+                        "reliable_delivery_failures",
+                        "evidence_state",
+                        "exit_code",
+                        "runtime_generation",
+                        "overlay_instance_id",
+                        "stop_origin",
+                        "stop_reason",
+                        "cleanup_succeeded",
+                    )
+                    if key in event
+                    and (isinstance(event[key], (str, int, float, bool)) or event[key] is None)
+                }
+            )
             for key in ("failure_reason", "primary_failure_reason", "cleanup_failure_reason"):
                 if safe_event.get(key) is not None:
                     safe_event[key] = safe_failure_reason(safe_event[key])
@@ -2284,7 +2400,46 @@ class OverlayProcessManager:
         stage: str,
         fields: dict[str, object],
         cause: ErrorDiagnostics | None = None,
+        exception: BaseException | None = None,
     ) -> ErrorDiagnostics:
+        fields = dict(fields)
+        native = fields.pop("native_failure", None)
+        cleanup = fields.pop("cleanup_diagnostics", None)
+        children: tuple[ErrorDiagnostics, ...] = (cause,) if cause is not None else ()
+        if isinstance(cleanup, dict):
+            children = (*children, deserialize_diagnostics(cleanup))
+        if isinstance(native, dict):
+            native_fields = {key: value for key, value in native.items() if key != "secondary"}
+            secondary = native.get("secondary")
+            native_cause = ErrorDiagnostics(
+                component="overlay_process",
+                operation="process_lifecycle",
+                code=code,
+                category="lifecycle",
+                visibility="basic",
+                content_policy="metadata_only",
+                status_code=None,
+                retry_after_ms=None,
+                fields=native_fields,
+                causes=(
+                    (
+                        ErrorDiagnostics(
+                            component="overlay_process",
+                            operation="process_lifecycle",
+                            code=code,
+                            category="lifecycle",
+                            visibility="basic",
+                            content_policy="metadata_only",
+                            status_code=None,
+                            retry_after_ms=None,
+                            fields=secondary,
+                        ),
+                    )
+                    if isinstance(secondary, dict)
+                    else ()
+                ),
+            )
+            children = (*children, native_cause)
         diagnostics = ErrorDiagnostics(
             component="overlay_process",
             operation="process_lifecycle",
@@ -2322,7 +2477,26 @@ class OverlayProcessManager:
                 )
             ),
             cause_id=cause.diagnostic_id if cause else None,
+            causes=children,
         )
+        if exception is not None:
+            source = exception_diagnostics(
+                exception,
+                component="overlay_process",
+                operation="process_lifecycle",
+                code=code,
+                fields=diagnostics.fields,
+            )
+            diagnostics = replace(
+                diagnostics,
+                fields=source.fields,
+                status_code=source.status_code,
+                retry_after_ms=source.retry_after_ms,
+                causes=(*children, *source.causes),
+                causes_truncated=source.causes_truncated,
+            )
+        diagnostics = sanitize_diagnostics(diagnostics)
+        self.failures = (*self.failures[-7:], diagnostics)
         emit_failure(
             logger,
             diagnostics,
@@ -2376,6 +2550,7 @@ class OverlayProcessManager:
             "evidence_state": self.native_evidence_state,
             "diagnostic_dropped": self.native_diagnostic_dropped,
             "reliable_delivery_failures": self.native_reliable_delivery_failures,
+            "native_failure": event.get("native_failure"),
             **{
                 key: event[key]
                 for key in (
@@ -2391,25 +2566,37 @@ class OverlayProcessManager:
                 if key in event
             },
         }
-        status_key = tuple(fields.values()) + (event.get("rejected_records"),)
+        status_key = tuple(fields.values()) + (
+            event.get("rejected_records"),
+            event.get("cleanup_native_failure"),
+            event.get("cleanup_diagnostics"),
+        )
         if status_key == self._last_native_status:
             return
         self._last_native_status = status_key
         self._record_process("native_status", **fields)
-        if self.native_primary_failure_reason is not None and self._primary_diagnostics is None:
+        if self.native_primary_failure_reason is not None and (
+            self._primary_diagnostics is None or event.get("native_failure") is not None
+        ):
             self._primary_diagnostics = self._emit_failure(
                 self.native_primary_failure_reason,
                 stage="native_terminal",
                 fields=fields,
+                cause=self._primary_diagnostics,
             )
-        if (
-            self.native_cleanup_failure_reason is not None
-            and self._native_cleanup_diagnostics is None
+        if self.native_cleanup_failure_reason is not None and (
+            self._native_cleanup_diagnostics is None
+            or event.get("cleanup_native_failure") is not None
+            or event.get("cleanup_diagnostics") is not None
         ):
             self._native_cleanup_diagnostics = self._emit_failure(
                 self.native_cleanup_failure_reason,
                 stage="cleanup",
-                fields=fields,
+                fields={
+                    **fields,
+                    "native_failure": event.get("cleanup_native_failure"),
+                    "cleanup_diagnostics": event.get("cleanup_diagnostics"),
+                },
                 cause=self._primary_diagnostics,
             )
             if self._primary_diagnostics is None:
@@ -2466,4 +2653,7 @@ class OverlayProcessManager:
                 fields["phase"] = self._current_phase
             if fields.get("accepted") is None:
                 fields["accepted"] = True
-            self.diagnostics.record_process(event, **fields)
+            try:
+                self.diagnostics.record_process(event, **fields)
+            except Exception:
+                return

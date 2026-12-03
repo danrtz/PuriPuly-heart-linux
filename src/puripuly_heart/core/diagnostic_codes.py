@@ -6,6 +6,7 @@ from typing import get_args
 
 from puripuly_heart.core.diagnostic_validation import stt_startup_failure_code
 from puripuly_heart.core.messages import DIAGNOSTIC_CATEGORIES, TRANSACTION_RESULT_STATUSES
+from puripuly_heart.core.photo.protocol import PHOTO_FAILURE_CODES
 from puripuly_heart.core.qq_auth_diagnostics import CODES as QQ_AUTH_CODES
 
 AUDIO_DIAGNOSE_FAILURE_CODES = frozenset(
@@ -269,10 +270,83 @@ DOMAIN_CODES = (
             "chatgpt_logout_superseded",
             "chatgpt_secret_read_failed",
             "chatgpt_refresh_failed",
+            "provider.compound_failure",
+            "translation_probe_invalid_response",
+            "agent_tool_failed",
+            "support_report_failed",
+            "agent_transport_failed",
+            "agent_service_failed",
+            "clipboard_failed",
+            "clipboard_submit_timeout",
+            "updater_check_failed",
+            "ui_task_failed",
+            "control_request_failed",
+            "audio_device_enumeration_failed",
+            "audio_device_cleanup_failed",
+            "localization_resource_failed",
+            "localization_format_failed",
+            "model_assets_ui_failed",
+            "ui_boundary_failed",
+            "gui_startup_failed",
+            "gui_runtime_failed",
+            "gui_cleanup_failed",
+            "verification_save_failed",
+            "model_assets.install_failed",
+            "model_assets.remove_failed",
+            "local_asr.download_failed",
+            "local_asr.install_failed",
+            "local_asr.cleanup_failed",
+            "local_asr.task_busy",
+            "local_asr.invalid_assets",
+            "settings_render_failed",
+            "telemetry_send_failed",
+            "telemetry_response_rejected",
+            "telemetry_persist_failed",
+            "telemetry_notification_failed",
+            "managed_release_failed",
+            "provider.cleanup_failed",
+            "provider.schedule_failed",
+            "model_assets.diagnostic_delivery_failed",
+            "model_assets.state_delivery_failed",
+            "model_assets.inspect_failed",
+            "github_star_prompt_failed",
+            "github_star_prompt_save_failed",
+            "github_star_prompt_task_cancel_timeout",
+            "control_host_failed",
+            "capture.self.diagnostic_sink_failed",
+            "capture.self.background_failed",
+            "recognition_probe_no_final_result",
+            "recognition_probe_cleanup_failed",
+            "recognition_probe_asset_unavailable",
+            "recognition_probe_failed",
+            "diagnostic_sink_failed",
+            "provider_cleanup_failed",
+            "secret_cleanup_failed",
+            "managed_auth_claim_observation_failed",
+            "osc_dispatch_failed",
+            "worker_request_failed",
+            "lifecycle_exception",
+            "lifecycle_shutdown_exception",
+            "capture.peer.identity_unavailable",
+            "capture.peer.target_identity_mismatch",
+            "capture.peer.source_open_failed",
+            "capture.peer.smart_turn_failed",
+            "capture.peer.smart_turn_nonfinite",
+            "capture.peer.delivery_failed",
+            "capture.self.device_metadata_failed",
+            "capture.self.device_resolution_failed",
+            "model_assets.runtime_failed",
+            "model_assets.runtime_missing",
+            "model_assets.runtime_incompatible",
+            "model_assets.process_exited",
+            "model_assets.prefix_failed",
+            "model_assets.cleanup_failed",
         }
     )
     | frozenset(TRANSACTION_RESULT_STATUSES)
     | QQ_AUTH_CODES
+    | AUDIO_DIAGNOSE_FAILURE_CODES
+    | PHOTO_FAILURE_CODES
     | frozenset(
         f"{surface}.{category}"
         for surface in ("provider", "stt")

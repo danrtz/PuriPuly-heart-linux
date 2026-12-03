@@ -11,6 +11,7 @@ from puripuly_heart.app.control_presentation import (
 )
 from puripuly_heart.app.ports.agent_chat import (
     AgentChatSnapshot,
+    AgentPresentation,
     AgentReportOffer,
     AgentSecureEntryRequest,
     AgentSetupAction,
@@ -37,31 +38,31 @@ _CONTEXT_SUBJECT_KEYS = {
     "diagnostics": "agent_chat.subject.diagnostics",
 }
 _TOOL_STATUS_KEYS = {
-    "diagnose_microphone": "agent_chat.status.microphone",
-    "probe_self_recognition": "agent_chat.status.recognition_probe",
-    "probe_peer_recognition": "agent_chat.status.recognition_probe",
-    "probe_translation": "agent_chat.status.translation_probe",
-    "change_settings": "agent_chat.status.change_settings",
-    "open_settings": "agent_chat.status.open_settings",
-    "get_provider_setup": "agent_chat.status.provider_setup",
-    "retry_osc_discovery": "agent_chat.status.osc",
-    "set_capture": "agent_chat.status.capture",
-    "set_translation": "agent_chat.status.translation_toggle",
-}
-_CONTROL_STATUS_KEYS = {
-    "overlay.set": "agent_chat.status.overlay_toggle",
-    "audio.retry": "agent_chat.status.peer_retry",
-    "models.retry": "agent_chat.status.gpu_retry",
-    "secrets.delete": "agent_chat.status.change_settings",
-    "auth.logout": "agent_chat.status.change_settings",
-    "overlay.position.reset": "agent_chat.status.change_settings",
+    ("probe_app", "microphone"): "agent_chat.status.microphone",
+    ("probe_app", "recognition.self"): "agent_chat.status.recognition_probe",
+    ("probe_app", "recognition.peer"): "agent_chat.status.recognition_probe",
+    ("probe_app", "translation.self"): "agent_chat.status.translation_probe",
+    ("probe_app", "translation.peer"): "agent_chat.status.translation_probe",
+    ("manage_proposal", "settings"): "agent_chat.status.change_settings",
+    ("manage_proposal", "secrets.delete"): "agent_chat.status.change_settings",
+    ("manage_proposal", "auth.logout"): "agent_chat.status.change_settings",
+    ("manage_proposal", "overlay.position.reset"): "agent_chat.status.change_settings",
+    ("open_app", "settings"): "agent_chat.status.open_settings",
+    ("open_app", "provider_setup"): "agent_chat.status.provider_setup",
+    ("retry_app", "osc_discovery"): "agent_chat.status.osc",
+    ("retry_app", "audio"): "agent_chat.status.peer_retry",
+    ("retry_app", "gpu_activation"): "agent_chat.status.gpu_retry",
+    ("set_app", "capture.self"): "agent_chat.status.capture",
+    ("set_app", "capture.peer"): "agent_chat.status.capture",
+    ("set_app", "translation"): "agent_chat.status.translation_toggle",
+    ("set_app", "overlay"): "agent_chat.status.overlay_toggle",
 }
 _COMMAND_DONE_KEYS = {
     "secret": "agent_chat.status.secret_deleted",
     "account": "agent_chat.status.signed_out",
     "position": "agent_chat.status.position_reset",
 }
-_QUIET_TOOLS = frozenset({"withdraw_confirmation", "propose_report"})
+_QUIET_TOOLS = frozenset({("manage_proposal", "withdraw"), ("manage_proposal", "report")})
 _NOT_DONE_STATUSES = frozenset(
     {
         "rejected",
@@ -119,22 +120,18 @@ class ChatItem:
 
 def tool_label(result: AgentToolResult | tuple[str, str | None], *, done: bool) -> str | None:
     tool, topic = (result.tool, result.topic) if isinstance(result, AgentToolResult) else result
-    if tool in _QUIET_TOOLS:
+    if (tool, topic) in _QUIET_TOOLS:
         return None
     suffix = "done" if done else "active"
-    if tool == "get_app_context" or tool == "control_app" and (topic or "").startswith("query."):
-        context_topic = topic if tool == "get_app_context" else None
+    if tool == "read_app" or (tool, topic) == ("open_app", "accounts"):
+        context_topic = topic
         subject = t(
             _CONTEXT_SUBJECT_KEYS.get(
                 context_topic or "overview", _CONTEXT_SUBJECT_KEYS["overview"]
             )
         )
         return t(f"agent_chat.status.check.{suffix}", subject=subject)
-    key = (
-        _CONTROL_STATUS_KEYS.get(topic or "")
-        if tool == "control_app"
-        else _TOOL_STATUS_KEYS.get(tool)
-    )
+    key = _TOOL_STATUS_KEYS.get((tool, topic))
     return t(f"{key}.{suffix}") if key is not None else None
 
 
@@ -156,19 +153,17 @@ def done_status(results: Sequence[AgentToolResult]) -> str | None:
     subjects: list[str] = []
     others: list[str] = []
     for result in results:
-        if result.status in _NOT_DONE_STATUSES or result.tool in _QUIET_TOOLS:
+        if result.status in _NOT_DONE_STATUSES or (result.tool, result.topic) in _QUIET_TOOLS:
             continue
-        if result.tool == "get_app_context" or (
-            result.tool == "control_app" and (result.topic or "").startswith("query.")
-        ):
-            topic = result.topic if result.tool == "get_app_context" else None
+        if result.tool == "read_app" or (result.tool, result.topic) == ("open_app", "accounts"):
+            topic = result.topic
             subject = t(
                 _CONTEXT_SUBJECT_KEYS.get(topic or "overview", _CONTEXT_SUBJECT_KEYS["overview"])
             )
             if subject not in subjects:
                 subjects.append(subject)
             continue
-        if result.tool == "change_settings":
+        if result.tool == "manage_proposal":
             changes = result.result.get("changes")
             label = applied_label(changes) if isinstance(changes, dict) else None
         else:
@@ -376,13 +371,47 @@ def select_left(
     return LeftView("home", "home")
 
 
+def assistant_lines(text: str) -> tuple[str, ...]:
+    return completed_sentences(text, final=True) or (text,)
+
+
+def live_reply_key(presentation: AgentPresentation) -> str:
+    return f"assistant:live:{presentation.generation}:{presentation.response_index}"
+
+
+def response_handoff(
+    previous: AgentChatSnapshot, current: AgentChatSnapshot
+) -> tuple[str, str] | None:
+    live = previous.presentation
+    if live is None or live.completed:
+        return None
+    live_key = live_reply_key(live)
+    presentation = current.presentation
+    if presentation is not None and (
+        not presentation.completed or live_reply_key(presentation) != live_key
+    ):
+        return None
+    start = len(previous.messages)
+    committed = None
+    for i, message in enumerate(current.messages[start:], start):
+        if message.role == "user" or (
+            message.role == "notice" and message.text in RESET_SEPARATORS
+        ):
+            return None
+        if message.role == "assistant":
+            if committed is not None:
+                return None
+            committed = i
+    return (live_key, f"assistant:{committed}") if committed is not None else None
+
+
 def chat_items(
     snapshot: AgentChatSnapshot,
     *,
     turn_lines: dict[int, str],
     sentence_splitter: Callable[[str], tuple[str, ...]] | None = None,
 ) -> list[ChatItem]:
-    split = sentence_splitter or (lambda text: completed_sentences(text, final=True) or (text,))
+    split = sentence_splitter or assistant_lines
     items: list[ChatItem] = [ChatItem("greeting", "greeting:0", _greeting())]
     for index, message in enumerate(snapshot.messages):
         if message.role == "notice":
@@ -424,7 +453,7 @@ def chat_items(
         items.append(
             ChatItem(
                 "assistant",
-                f"assistant:live:{presentation.generation}:{presentation.response_index}",
+                live_reply_key(presentation),
                 presentation.sentences,
             )
         )
@@ -449,6 +478,15 @@ def last_reply_index(snapshot: AgentChatSnapshot) -> int | None:
     return None
 
 
+TranslationTarget = tuple[int | str | None, int]
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryTarget:
+    key: TranslationTarget
+    language: str | None
+
+
 @dataclass(frozen=True, slots=True)
 class HistoryRow:
     mine: bool
@@ -459,6 +497,7 @@ class HistoryRow:
     source_language: str | None = None
     translation_languages: tuple[str | None, ...] = ()
     key: str = ""
+    translation_targets: tuple[tuple[HistoryTarget, ...], ...] = ()
 
 
 def _minute_label(label: str) -> str:
@@ -467,51 +506,85 @@ def _minute_label(label: str) -> str:
 
 
 def history_rows(records: Sequence[object]) -> list[HistoryRow]:
-    groups: dict[object, dict] = {}
+    groups: dict[tuple[object, object], list[object]] = {}
     for position, record in enumerate(records):
         channel = getattr(record, "channel", "self")
         utterance = getattr(record, "parent_utterance_id", None) or getattr(
             record, "utterance_id", "legacy"
         )
         key = ("row", position) if utterance == "legacy" else (channel, utterance)
-        group = groups.setdefault(
-            key,
-            {
-                "mine": channel == "self",
-                "sources": [],
-                "source_language": None,
-                "translations": [],
-                "translation_languages": [],
-                "failed": False,
-                "time": _minute_label(getattr(record, "timestamp_label", "") or ""),
-                "key": ":".join(str(part) for part in key),
-            },
+        group = groups.get(key)
+        if group is None:
+            groups[key] = [record]
+        else:
+            group.append(record)
+    return [_history_row(key, group) for key, group in groups.items()]
+
+
+def _history_row(key: tuple[object, object], group: list[object]) -> HistoryRow:
+    first = group[0]
+    mine = getattr(first, "channel", "self") == "self"
+    time_label = _minute_label(getattr(first, "timestamp_label", "") or "")
+    row_key = ":".join(str(part) for part in key)
+    if len(group) == 1:
+        source = getattr(first, "source_text", None)
+        translation = getattr(first, "translated_text", None)
+        language = getattr(first, "target_language", None)
+        return HistoryRow(
+            mine,
+            source or None,
+            (translation,) if translation else (),
+            not translation and _history_record_failed(first),
+            time_label,
+            getattr(first, "source_language", None) if source else None,
+            (language,) if translation else (),
+            row_key,
+            ((HistoryTarget((_translation_slot(first), 0), language),),) if translation else (),
         )
+
+    sources = []
+    source_language = None
+    translations: dict[str, list[HistoryTarget]] = {}
+    target_counts: dict[int | str | None, int] = {}
+    failed = False
+    for record in group:
         source = getattr(record, "source_text", None)
         translation = getattr(record, "translated_text", None)
-        if source and source not in group["sources"]:
-            group["sources"].append(source)
-            group["source_language"] = group["source_language"] or getattr(
-                record, "source_language", None
+        if source and source not in sources:
+            sources.append(source)
+            source_language = source_language or getattr(record, "source_language", None)
+        if translation:
+            slot = _translation_slot(record)
+            position = target_counts.get(slot, 0)
+            targets = translations.get(translation)
+            if targets is None:
+                targets = translations[translation] = []
+            targets.append(
+                HistoryTarget((slot, position), getattr(record, "target_language", None))
             )
-        if translation and translation not in group["translations"]:
-            group["translations"].append(translation)
-            group["translation_languages"].append(getattr(record, "target_language", None))
-        if not translation and (
-            getattr(record, "disposition", None) == "failed"
-            or getattr(record, "turn_status", None) == "failed"
-        ):
-            group["failed"] = True
-    return [
-        HistoryRow(
-            group["mine"],
-            " ".join(group["sources"]) or None,
-            tuple(group["translations"]),
-            group["failed"] and not group["translations"],
-            group["time"],
-            group["source_language"],
-            tuple(group["translation_languages"]),
-            group["key"],
-        )
-        for group in groups.values()
-    ]
+            target_counts[slot] = position + 1
+        if not translation and _history_record_failed(record):
+            failed = True
+    return HistoryRow(
+        mine,
+        " ".join(sources) or None,
+        tuple(translations),
+        failed and not translations,
+        time_label,
+        source_language,
+        tuple(targets[0].language for targets in translations.values()),
+        row_key,
+        tuple(tuple(targets) for targets in translations.values()),
+    )
+
+
+def _translation_slot(record: object) -> int | str | None:
+    index = getattr(record, "target_index", None)
+    return index if index is not None else getattr(record, "target_language", None)
+
+
+def _history_record_failed(record: object) -> bool:
+    return (
+        getattr(record, "disposition", None) == "failed"
+        or getattr(record, "turn_status", None) == "failed"
+    )

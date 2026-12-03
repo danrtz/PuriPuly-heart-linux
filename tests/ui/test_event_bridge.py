@@ -13,12 +13,12 @@ import pytest
 pytest.importorskip("flet")
 
 from puripuly_heart.core import messages
+from puripuly_heart.core.conversation_history import ConversationHistory
 from puripuly_heart.core.openrouter.managed_openrouter_release import (
     ManagedOpenRouterReleaseDiagnostics,
     ManagedOpenRouterUserFacingError,
 )
 from puripuly_heart.core.runtime_logging import (
-    RealtimeLogHandler,
     RuntimeLoggingSinks,
     SessionRuntimeLoggingService,
 )
@@ -42,6 +42,8 @@ class DummyDashboard:
         self.display_debug_prefixes: list[str | None] = []
         self.translation_calls: list[tuple[str, str | None]] = []
         self.notice_calls: list[str | None] = []
+        self.display_utterance_ids: list[object | None] = []
+        self.translation_utterance_ids: list[object | None] = []
 
     def set_display_text(
         self,
@@ -50,9 +52,11 @@ class DummyDashboard:
         language_code: str | None = None,
         is_error: bool = False,
         debug_prefix: str | None = None,
+        utterance_id: object | None = None,
     ) -> None:
         self.display_calls.append((text, language_code, is_error))
         self.display_debug_prefixes.append(debug_prefix)
+        self.display_utterance_ids.append(utterance_id)
 
     def set_display_translation_text(
         self,
@@ -60,8 +64,10 @@ class DummyDashboard:
         *,
         language_code: str | None = None,
         debug_prefix: str | None = None,
+        utterance_id: object | None = None,
     ) -> None:
         self.translation_calls.append((text, language_code))
+        self.translation_utterance_ids.append(utterance_id)
 
     def set_local_stt_notice(self, status: str | None) -> None:
         self.notice_calls.append(status)
@@ -74,23 +80,16 @@ class FailingTranslationDashboard(DummyDashboard):
         *,
         language_code: str | None = None,
         debug_prefix: str | None = None,
+        utterance_id: object | None = None,
     ) -> None:
         _ = (text, language_code, debug_prefix)
         raise RuntimeError("dashboard setter failed")
 
 
-class DummyLogs:
-    def __init__(self) -> None:
-        self.lines: list[str] = []
-
-    def append_log(self, line: str) -> None:
-        self.lines.append(line)
-
-
 class DummyApp:
     def __init__(self) -> None:
         self.view_dashboard = DummyDashboard()
-        self.view_logs = DummyLogs()
+        self.conversation_history = ConversationHistory()
         self.snackbar_calls: list[tuple[str, object]] = []
         self.clear_managed_auth_pending_calls = 0
         self.history: list[tuple[str, str, bool, str | None]] = []
@@ -200,7 +199,6 @@ def make_bridge(app: object, **kwargs: object) -> UIEventBridge:
         get_language_codes=kwargs.pop(
             "get_language_codes", getattr(app, "get_event_language_codes", None)
         ),
-        get_peer_language_codes=kwargs.pop("get_peer_language_codes", None),
         is_translation_enabled=kwargs.pop(
             "is_translation_enabled", getattr(app, "is_event_translation_enabled", None)
         ),
@@ -471,8 +469,39 @@ async def test_event_bridge_delivers_partial_and_final_transcripts() -> None:
         ("partial", "ko", False),
         ("final", "ko", False),
     ]
+    assert app.view_dashboard.display_utterance_ids == [utterance_id, utterance_id]
     assert app.view_dashboard.notice_calls == []
     assert app.history == [("Mic", "final", False, "ko")]
+
+
+@pytest.mark.asyncio
+async def test_child_fragments_reach_dashboard_under_their_parent_turn() -> None:
+    app = DummyApp()
+    bridge = make_bridge(app, event_queue=asyncio.Queue())
+    parent = uuid4()
+    child = Transcript(utterance_id=uuid4(), text="segment", is_final=True)
+
+    await bridge._handle_event(
+        UIEvent(
+            type=UIEventType.TRANSCRIPT_FINAL,
+            payload=child,
+            source="Mic",
+            parent_utterance_id=parent,
+        )
+    )
+
+    assert app.view_dashboard.display_utterance_ids == [parent]
+
+    await bridge._handle_event(
+        UIEvent(
+            type=UIEventType.TRANSLATION_DONE,
+            payload=Translation(utterance_id=child.utterance_id, text="translated"),
+            source="Mic",
+            parent_utterance_id=parent,
+        )
+    )
+
+    assert app.view_dashboard.translation_utterance_ids == [parent]
 
 
 @pytest.mark.asyncio
@@ -1184,9 +1213,7 @@ async def test_event_bridge_handles_error_and_soniox_shutdown_suppression(tmp_pa
             file_handler=file_handler,
             log_file=log_file,
         ),
-        ui_handler_factory=RealtimeLogHandler,
     )
-    runtime_logging.attach_realtime_sink(app.view_logs)
     bridge = make_bridge(
         app,
         event_queue=asyncio.Queue(),
@@ -1203,8 +1230,8 @@ async def test_event_bridge_handles_error_and_soniox_shutdown_suppression(tmp_pa
         await bridge._handle_event(UIEvent(type=UIEventType.ERROR, payload="General failure"))
         await bridge._handle_event(UIEvent(type=UIEventType.ERROR, payload=None))
 
-        assert len(app.view_logs.lines) == 3
-        assert all("[ERROR]" in line for line in app.view_logs.lines)
+        assert len(stream_handler.stream.getvalue().splitlines()) == 3
+        assert app.conversation_history.conversation_records == ()
         assert app.view_dashboard.display_calls[-2:] == [
             ("General failure", None, True),
             (t("error.unknown"), None, True),
@@ -1238,9 +1265,7 @@ async def test_event_bridge_skips_duplicate_runtime_log_for_already_logged_error
             file_handler=file_handler,
             log_file=log_file,
         ),
-        ui_handler_factory=RealtimeLogHandler,
     )
-    runtime_logging.attach_realtime_sink(app.view_logs)
     bridge = make_bridge(
         app,
         event_queue=asyncio.Queue(),
@@ -1258,8 +1283,8 @@ async def test_event_bridge_skips_duplicate_runtime_log_for_already_logged_error
             )
         )
 
-        assert len(app.view_logs.lines) == 1
-        assert "already logged failure" in app.view_logs.lines[0]
+        assert stream_handler.stream.getvalue().splitlines() == ["already logged failure"]
+        assert app.conversation_history.conversation_records == ()
         assert app.view_dashboard.display_calls[-1] == ("already logged failure", None, True)
     finally:
         runtime_logging.close()
@@ -1297,7 +1322,7 @@ async def test_event_bridge_error_without_runtime_logging_uses_standard_logger(
     await bridge._handle_event(UIEvent(type=UIEventType.ERROR, payload="plain failure"))
 
     assert seen == ["plain failure"]
-    assert app.view_logs.lines == []
+    assert app.conversation_history.conversation_records == ()
     assert app.view_dashboard.display_calls[-1] == ("plain failure", None, True)
 
 
@@ -1323,7 +1348,7 @@ async def test_event_bridge_error_with_broken_runtime_logging_uses_safe_standard
     await bridge._handle_event(UIEvent(type=UIEventType.ERROR, payload="broken runtime"))
 
     assert seen == ["A user interface operation failed."]
-    assert app.view_logs.lines == []
+    assert app.conversation_history.conversation_records == ()
     assert app.view_dashboard.display_calls[-1] == ("broken runtime", None, True)
 
 
@@ -1459,7 +1484,6 @@ async def test_history_and_dashboard_use_each_channels_manual_or_detected_langua
     bridge = make_bridge(
         app,
         get_language_codes=lambda: ("en", "ja"),
-        get_peer_language_codes=lambda: (peer_source, "en"),
     )
     utterance_id = uuid4()
     await bridge._handle_event(
@@ -1473,12 +1497,18 @@ async def test_history_and_dashboard_use_each_channels_manual_or_detected_langua
                 final_language_runs=runs,
             ),
             source=channel,
+            transcript_language=expected_source if channel == "peer" else None,
         )
     )
     await bridge._handle_event(
         UIEvent(
             type=UIEventType.TRANSLATION_DONE,
-            payload=Translation(utterance_id=utterance_id, text="translated", channel=channel),
+            payload=Translation(
+                utterance_id=utterance_id,
+                text="translated",
+                channel=channel,
+                target_language=expected_target if channel == "peer" else None,
+            ),
             source=channel,
         )
     )

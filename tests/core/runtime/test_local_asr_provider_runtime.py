@@ -553,6 +553,91 @@ async def test_generic_handoff_waits_for_channel_boundary_commit() -> None:
 
 
 @pytest.mark.asyncio
+async def test_snapshot_reports_speaker_diarization_of_the_committed_provider() -> None:
+    owner, _provisioning, _gpu_factory, provider_factory = _owner()
+
+    def soniox(enabled: bool) -> ProviderRuntimeBuildRequest:
+        return ProviderRuntimeBuildRequest(
+            config=replace(
+                _resolved_config("peer", "soniox"),
+                provider_options={"enable_speaker_diarization": enabled},
+            )
+        )
+
+    await owner.replace_provider(soniox(True), start=False)
+    assert owner.snapshot.channel_for("peer").speaker_diarization is True
+
+    provider_factory.providers[0].is_at_utterance_boundary = False
+    handoff = asyncio.create_task(owner.handoff_provider(soniox(False), start=False))
+    await _wait_until(lambda: owner.snapshot.channel_for("peer").pending_handoff)
+    assert owner.snapshot.channel_for("peer").speaker_diarization is True
+    await owner.commit_handoff("peer")
+    assert owner.snapshot.channel_for("peer").speaker_diarization is False
+    await handoff
+
+    await owner.replace_provider(soniox(True), start=False)
+    await owner.replace_provider(
+        ProviderRuntimeBuildRequest(config=_resolved_config("peer", "deepgram")), start=False
+    )
+    assert owner.snapshot.channel_for("peer").speaker_diarization is False
+    await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_handoff_preserves_committed_diarization_during_discard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner, _provisioning, _gpu_factory, provider_factory = _owner()
+    discard_started = asyncio.Event()
+    finish_discard = asyncio.Event()
+    handoff = None
+
+    def soniox(enabled: bool) -> ProviderRuntimeBuildRequest:
+        return ProviderRuntimeBuildRequest(
+            config=replace(
+                _resolved_config("peer", "soniox"),
+                provider_options={"enable_speaker_diarization": enabled},
+            )
+        )
+
+    async def close_backend() -> None:
+        discard_started.set()
+        await finish_discard.wait()
+
+    try:
+        await owner.replace_provider(soniox(True), start=False)
+        provider_factory.providers[0].is_at_utterance_boundary = False
+        handoff = asyncio.create_task(owner.handoff_provider(soniox(False), start=False))
+        await _wait_until(lambda: owner.snapshot.channel_for("peer").pending_handoff)
+        monkeypatch.setattr(provider_factory.providers[-1], "close_backend", close_backend)
+
+        handoff.cancel()
+        await asyncio.wait_for(discard_started.wait(), timeout=1.0)
+        assert owner.snapshot.channel_for("peer").pending_handoff is False
+
+        await owner.commit_handoff("peer")
+        assert owner.snapshot.channel_for("peer").speaker_diarization is True
+
+        finish_discard.set()
+        with pytest.raises(asyncio.CancelledError):
+            await handoff
+        await owner.commit_handoff("peer")
+        assert owner.snapshot.channel_for("peer").speaker_diarization is True
+
+        handoff = asyncio.create_task(owner.handoff_provider(soniox(False), start=False))
+        await _wait_until(lambda: owner.snapshot.channel_for("peer").pending_handoff)
+        await owner.commit_handoff("peer")
+        assert owner.snapshot.channel_for("peer").speaker_diarization is False
+        assert (await handoff).status == "applied"
+    finally:
+        finish_discard.set()
+        if handoff is not None:
+            handoff.cancel()
+            await asyncio.gather(handoff, return_exceptions=True)
+        await owner.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("provider_id", "model_id", "language"),
     [
@@ -1462,8 +1547,9 @@ async def test_close_failure_is_retryable_without_reopening_ingress() -> None:
 
 
 class FakeScopedProvider:
-    def __init__(self, scope: tuple[object, ...]) -> None:
+    def __init__(self, scope: tuple[object, ...], *, activation: object | None = None) -> None:
         self.scoped_settings_scope = scope
+        self.provider_activation = activation
         self.retain_for_scoped_dispatch = False
         self.is_at_utterance_boundary = True
         self.events: list[OwnedVadEvent] = []
@@ -1509,7 +1595,9 @@ class FakeScopedProvider:
         self.close_backend_calls += 1
 
 
-def _owned_event(scope: tuple[object, ...], order: int) -> OwnedVadEvent:
+def _owned_event(
+    scope: tuple[object, ...], order: int, *, activation: object | None = None
+) -> OwnedVadEvent:
     provider_id, provider_signature, runtime_signature = scope
     settings = AudioSegmentSettingsSnapshot(
         provider_id=str(provider_id),
@@ -1522,6 +1610,7 @@ def _owned_event(scope: tuple[object, ...], order: int) -> OwnedVadEvent:
         vad_speech_threshold=0.5,
         vad_hangover_ms=800,
         vad_pre_roll_ms=320,
+        provider_activation=activation,
     )
     segment = AudioSegmentSnapshot(
         identity=AudioSegmentIdentity(
@@ -1577,17 +1666,22 @@ async def test_peer_handoff_waits_for_and_accepts_peer_boundary_commit() -> None
 
 
 @pytest.mark.asyncio
-async def test_owned_vad_routing_preserves_old_configuration_until_ordered_handoff() -> None:
+@pytest.mark.parametrize("equal_configuration", [False, True])
+async def test_owned_vad_routing_preserves_old_ownership_until_ordered_handoff(
+    equal_configuration: bool,
+) -> None:
     owner, _provisioning, _gpu_factory, _provider_factory = _owner()
     old_scope = ("deepgram", ("old",), ("old-runtime",))
-    new_scope = ("deepgram", ("new",), ("new-runtime",))
-    old = FakeScopedProvider(old_scope)
-    new = FakeScopedProvider(new_scope)
+    new_scope = old_scope if equal_configuration else ("deepgram", ("new",), ("new-runtime",))
+    old_activation = object() if equal_configuration else None
+    new_activation = object() if equal_configuration else None
+    old = FakeScopedProvider(old_scope, activation=old_activation)
+    new = FakeScopedProvider(new_scope, activation=new_activation)
     await owner.start()
     await owner.handoff_prebuilt_provider("peer", old, start=True)
-    first_old = _owned_event(old_scope, 1)
-    queued_old = _owned_event(old_scope, 2)
-    first_new = _owned_event(new_scope, 3)
+    first_old = _owned_event(old_scope, 1, activation=old_activation)
+    queued_old = _owned_event(old_scope, 2, activation=old_activation)
+    first_new = _owned_event(new_scope, 3, activation=new_activation)
 
     with pytest.raises(RuntimeError, match="no self provider"):
         await owner.handle_owned_vad_event("self", first_old)
@@ -1842,5 +1936,36 @@ async def test_provider_startup_failure_preserves_phase_and_current_provider(
         assert failures[0].failure_code == "heartbeat_timeout"
         assert failures[0].failure_type == "ASRWorkerRequestError"
         assert "private-model-path" not in repr(failures)
+    finally:
+        await owner.close()
+
+
+async def test_gpu_projection_preserves_shared_failure_value_and_relationships():
+    from puripuly_heart.core.runtime.gpu_asr import GpuASRDiagnostic
+    from puripuly_heart.core.stt.diagnostics import recognition_failure_diagnostics
+
+    owner, _, _, _ = _owner()
+    failure = recognition_failure_diagnostics(
+        ASRWorkerRequestError(
+            "decode_failure", {"native_reason": "input_too_long", "native_status": 12}
+        ),
+        provider="local_qwen_gpu",
+        channel="self",
+        operation="decode",
+        reason="local_decode_failed",
+    )
+    try:
+        await owner._on_gpu_diagnostic(
+            GpuASRDiagnostic(
+                kind="worker_failed",
+                fields={"failure": "decode_failure", "channel": "self"},
+                failure_diagnostics=failure,
+            ),
+            generation=owner._gpu_generation,
+        )
+        projected = next(item for item in owner.diagnostics if item.event == "worker_failed")
+        assert projected.failure_diagnostics is failure
+        assert projected.failure_diagnostics.fields["native_reason"] == "input_too_long"
+        assert projected.failure_diagnostics.fields["native_status"] == 12
     finally:
         await owner.close()
