@@ -2318,9 +2318,11 @@ class FletDesktopRendererWindow:
         return ft.GestureDetector(
             content=content,
             drag_interval=32,
-            on_pan_start=start,
+            mouse_cursor=ft.MouseCursor.MOVE,
+            on_pan_down=start,
             on_pan_update=move,
             on_pan_end=end,
+            on_pan_cancel=cancel,
         )
 
     def _on_window_event(self, event: object) -> None:
