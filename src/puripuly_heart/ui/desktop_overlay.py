@@ -744,6 +744,7 @@ async def _default_flet_app_runner(
     *,
     on_process_started: Callable[[int, str | None], None] | None = None,
     process_owner: Any | None = None,
+    caption_layer_fd: int | None = None,
 ) -> None:
     if sys.platform.startswith("linux"):
         from puripuly_heart.core.overlay.process_runners import desktop_overlay_environment
@@ -756,6 +757,7 @@ async def _default_flet_app_runner(
     with patch_hidden_view_launcher(
         on_process_started=on_process_started,
         process_owner=process_owner,
+        caption_layer_fd=caption_layer_fd,
     ):
         await ft.run_async(
             main=target,
@@ -813,6 +815,14 @@ class FletDesktopRendererWindow:
             self._window_z_order_port = create_window_z_order_port()
         else:
             self._window_z_order_port = NoopWindowZOrderPort()
+        from puripuly_heart.ui.wayland_caption_layer import WaylandCaptionLayer
+
+        self._caption_layer = (
+            self._window_z_order_port
+            if isinstance(self._window_z_order_port, WaylandCaptionLayer)
+            else None
+        )
+        self._drag_offset: tuple[float, float] | None = None
         self._window_z_order_required = window_z_order_port is not None or (
             app_runner is None
             and preview_catalog is None
@@ -831,6 +841,7 @@ class FletDesktopRendererWindow:
                     target,
                     on_process_started=self._record_flet_process,
                     process_owner=self._view_process_owner,
+                    caption_layer_fd=self._caption_layer.viewer_fd if self._caption_layer else None,
                 )
 
             self._app_runner = run_default_app
@@ -1516,6 +1527,7 @@ class FletDesktopRendererWindow:
                 empty_lock_label=desktop_empty_lock_action_label(self._locale),
                 on_empty_lock=self._on_empty_lock_action_click,
                 include_drag_area=True,
+                wrap_drag_area=self._wayland_drag_area if self._caption_layer else None,
             )
             page.add(self._retained_caption_surface.root)
             self._apply_interaction_window_chrome()
@@ -1551,7 +1563,11 @@ class FletDesktopRendererWindow:
             coordinator.record("show_requested")
         window.visible = True
         page.update()
-        if sys.platform.startswith("linux") and callable(getattr(window, "to_front", None)):
+        if (
+            sys.platform.startswith("linux")
+            and self._caption_layer is None
+            and callable(getattr(window, "to_front", None))
+        ):
             await invoke_control_method(window, "to_front")
         return await self._confirm_window_visible()
 
@@ -1582,7 +1598,7 @@ class FletDesktopRendererWindow:
                 raise DesktopOverlayStartupError(
                     _DESKTOP_STARTUP_REASON_OBSERVATION_FAILED,
                     "desktop overlay window bounds observation failed: "
-                    f"reason=port_error exception_type={safe_exception_fields(exc)["exception_class"]}",
+                    f"reason=port_error exception_type={safe_exception_fields(exc)['exception_class']}",
                     self._startup_failure_evidence(
                         _DESKTOP_STARTUP_REASON_OBSERVATION_FAILED,
                         port_reason="port_error",
@@ -1616,6 +1632,7 @@ class FletDesktopRendererWindow:
         bounds = self._startup_window_bounds
         if bounds is None:
             return None
+        generation = self._startup_generation
         try:
             result = await self._window_z_order_port.confirm_window_visible(
                 title,
@@ -1623,7 +1640,7 @@ class FletDesktopRendererWindow:
                 y=int(round(float(bounds["y"]))),
                 width=int(round(float(bounds["width"]))),
                 height=int(round(float(bounds["height"]))),
-                on_first_visible=self._on_first_visible_sample,
+                on_first_visible=lambda: self._on_first_visible_sample(generation),
             )
         except asyncio.CancelledError:
             raise
@@ -1637,7 +1654,7 @@ class FletDesktopRendererWindow:
                 raise DesktopOverlayStartupError(
                     _DESKTOP_STARTUP_REASON_OBSERVATION_FAILED,
                     "desktop overlay window visibility observation failed: "
-                    f"reason=port_error exception_type={safe_exception_fields(exc)["exception_class"]}",
+                    f"reason=port_error exception_type={safe_exception_fields(exc)['exception_class']}",
                     self._startup_failure_evidence(
                         _DESKTOP_STARTUP_REASON_OBSERVATION_FAILED,
                         port_reason="port_error",
@@ -1666,13 +1683,12 @@ class FletDesktopRendererWindow:
             )
         return result
 
-    def _on_first_visible_sample(self) -> None:
-        generation = self._startup_generation
+    def _on_first_visible_sample(self, generation: int) -> None:
         if self._preview_catalog is not None:
             return
         if self._first_visible_generation is not None:
             return
-        if not isinstance(generation, int) or generation <= 0:
+        if generation <= 0 or generation != self._startup_generation:
             return
         if self._closed.is_set():
             return
@@ -2255,11 +2271,62 @@ class FletDesktopRendererWindow:
         window.top = bounds["y"]
         window.width = bounds["width"]
         window.height = bounds["height"]
+        if self._caption_layer is not None:
+            self._caption_layer.set_bounds(
+                *(round(bounds[key]) for key in ("x", "y", "width", "height"))
+            )
+
+    def _wayland_drag_area(self, content: Any) -> Any:
+        import flet as ft
+
+        async def start(event: Any) -> None:
+            self._drag_offset = event.local_position.x, event.local_position.y
+
+        async def move(event: Any) -> None:
+            layer = self._caption_layer
+            if layer is None or layer.bounds is None or self._drag_offset is None:
+                return
+            if self._interaction_mode != _DESKTOP_INTERACTION_MODE_EDIT:
+                return
+            x, y, width, height = layer.bounds
+            dx = round(event.local_position.x - self._drag_offset[0])
+            dy = round(event.local_position.y - self._drag_offset[1])
+            if dx or dy:
+                layer.set_bounds(x + dx, y + dy, width, height)
+
+        async def cancel(_event: Any) -> None:
+            self._drag_offset = None
+
+        async def end(_event: Any) -> None:
+            layer = self._caption_layer
+            if layer is None or layer.bounds is None or self._drag_offset is None:
+                return
+            self._drag_offset = None
+            if self._interaction_mode != _DESKTOP_INTERACTION_MODE_EDIT:
+                return
+            bounds = dict(zip(("x", "y", "width", "height"), layer.bounds, strict=True))
+            await self._emit_overlay_event(
+                {
+                    "event": "window_bounds_changed",
+                    "source": "user",
+                    "persist": True,
+                    "generation": self.startup_generation,
+                    **bounds,
+                }
+            )
+
+        return ft.GestureDetector(
+            content=content,
+            drag_interval=32,
+            on_pan_start=start,
+            on_pan_update=move,
+            on_pan_end=end,
+        )
 
     def _on_window_event(self, event: object) -> None:
         if self._closed.is_set():
             return
-        if not _is_window_bounds_event(event):
+        if self._caption_layer is not None or not _is_window_bounds_event(event):
             return
         coordinator = self._startup_coordinator
         if coordinator is None or not coordinator.ready:
@@ -3500,6 +3567,10 @@ async def _run_renderer_async(config_path: Path) -> int:
             }
         )
         return _STARTUP_FAILURE_EXIT_CODE
+    if sys.platform.startswith("linux"):
+        from puripuly_heart.core.overlay.process_runners import desktop_overlay_environment
+
+        os.environ.update(desktop_overlay_environment())
     renderer = DesktopOverlayRenderer(manifest, lifecycle_sink=sink)
     return await renderer.run()
 

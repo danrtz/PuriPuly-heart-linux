@@ -24,6 +24,7 @@ if sys.platform.startswith("linux"):
         @content.setter
         def content(self, control: ft.Control) -> None:
             self.controls = [control]
+
 else:
     from puri_scroll import PuriListView, PuriScrollView
 

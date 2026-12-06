@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::ffi::{c_char, c_int, c_void, CString};
+use std::sync::{Arc, Once};
 
 use cairo::{Context, Format, ImageSurface, LineJoin, Operator};
 use pango::{
@@ -8,9 +9,18 @@ use pango::{
 
 use super::{prepare_layout_for_render, style_bucket_source_counts, RenderedFrame, TextureHandle};
 use crate::renderer::cache::BoundedLruCache;
-use crate::renderer::font_resolver::{FontLanguageBucket, FontSource, FontWeight, TextStyleKey};
+use crate::renderer::font_resolver::{
+    runtime_bundled_font_dirs, FontLanguageBucket, FontSource, FontWeight, TextStyleKey,
+};
 use crate::renderer::layout::CaptionLayoutPolicy;
 use crate::renderer::types::*;
+
+#[link(name = "fontconfig")]
+unsafe extern "C" {
+    fn FcConfigAppFontAddDir(config: *mut c_void, dir: *const c_char) -> c_int;
+}
+
+static REGISTER_FONTS: Once = Once::new();
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct LayoutKey {
@@ -37,6 +47,15 @@ pub(super) struct LinuxCaptionRenderer {
 
 impl LinuxCaptionRenderer {
     pub(super) fn new() -> Result<Self, CaptionRenderError> {
+        REGISTER_FONTS.call_once(|| {
+            if let Ok(directories) = runtime_bundled_font_dirs() {
+                for directory in directories.into_iter().filter(|path| path.is_dir()) {
+                    if let Ok(path) = CString::new(directory.as_os_str().as_encoded_bytes()) {
+                        unsafe { FcConfigAppFontAddDir(std::ptr::null_mut(), path.as_ptr()) };
+                    }
+                }
+            }
+        });
         let surface = ImageSurface::create(
             Format::ARgb32,
             DEFAULT_SURFACE_WIDTH_PX as i32,
@@ -396,6 +415,9 @@ fn family(language: Option<&str>, text: &str) -> &'static str {
         FontLanguageBucket::CjkZhHans => "Noto Sans CJK SC, sans-serif",
         FontLanguageBucket::CjkZhHant => "Noto Sans CJK TC, sans-serif",
         FontLanguageBucket::General => "Noto Sans, sans-serif",
+        FontLanguageBucket::Arabic => "Noto Sans Arabic, sans-serif",
+        FontLanguageBucket::Devanagari => "Noto Sans Devanagari, sans-serif",
+        FontLanguageBucket::Thai => "Noto Sans Thai, sans-serif",
     }
 }
 

@@ -1481,6 +1481,7 @@ def _build_retained_desktop_caption_surface(
     empty_lock_label: str,
     on_empty_lock: Callable[[object], object] | None,
     include_drag_area: bool,
+    wrap_drag_area: Callable[[Any], Any] | None = None,
 ) -> _RetainedDesktopCaptionSurface:
     full_background = ft.Container(
         left=0,
@@ -1552,7 +1553,11 @@ def _build_retained_desktop_caption_surface(
             alignment=ft.Alignment.CENTER,
             visible=True,
         )
-        caption_content = ft.WindowDragArea(content=drag_content_host, maximizable=False)
+        caption_content = (
+            wrap_drag_area(drag_content_host)
+            if wrap_drag_area is not None
+            else ft.WindowDragArea(content=drag_content_host, maximizable=False)
+        )
     surface_host = ft.Stack(
         controls=[caption_content, empty_lock_action],
         alignment=ft.Alignment.CENTER,

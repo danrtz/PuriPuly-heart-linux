@@ -1,6 +1,6 @@
 # PuriPuly Heart on Linux
 
-This fork ports [kapitalismho/PuriPuly-heart](https://github.com/kapitalismho/PuriPuly-heart) to native Linux while keeping its interface, translation providers, conversation routing and settings model. This update tracks upstream `a750859f` (the 2.13.0 development branch). The development branch is `linux-port`.
+This fork ports [kapitalismho/PuriPuly-heart](https://github.com/kapitalismho/PuriPuly-heart) to native Linux while keeping its interface, translation providers, conversation routing and settings model. The `linux-port` branch tracks upstream `e28ac7f5` (2.13.0).
 
 The original project and this derivative are licensed under **AGPL-3.0-or-later**. Original attribution, licenses and third-party notices remain in the repository. This is an independent fork, not an official upstream Linux release.
 
@@ -13,7 +13,7 @@ For an Arch desktop already using PipeWire:
 ```sh
 sudo pacman -S --needed python python-pip base-devel rust cmake ninja pkgconf \
   shaderc vulkan-headers vulkan-icd-loader spirv-headers cairo pango openxr \
-  libpulse portaudio gtk3 libsecret xdg-utils wl-clipboard xorg-xwayland \
+  libpulse portaudio gtk3 gtk-layer-shell fontconfig libsecret xdg-utils wl-clipboard xorg-xwayland \
   noto-fonts noto-fonts-cjk
 ```
 
@@ -47,7 +47,7 @@ To rebuild native components separately:
 scripts/linux/build-native.sh
 ```
 
-GPU ASR uses `transcribe.cpp` revision `af4ea6d44ebf23ab6b70b6d698b8bb50d2ec3982` with Vulkan. The script disables its automatic system BLAS dependency because the upstream Rust bindings do not link that optional library correctly on Linux. Vulkan acceleration remains enabled. Upstream dynamic-backend DLL packaging is enabled only on Windows; the Linux worker retains its statically linked inference backend.
+GPU ASR uses `transcribe.cpp` revision `009bcf1ce218f8fd5be88ee255ce456bce246610` with Vulkan. The script disables its automatic system BLAS dependency because the upstream Rust bindings do not link that optional library correctly on Linux. Vulkan acceleration remains enabled. Upstream dynamic-backend DLL packaging is enabled only on Windows; the Linux worker retains its statically linked inference backend.
 
 Local translation uses official llama.cpp **b12774**, matching the upstream runtime pin, Linux CPU and Vulkan archives. Download sizes and SHA-256 digests are pinned and checked before extraction. The preparation command can also run independently:
 
@@ -97,8 +97,8 @@ For VR subtitles, select the active WiVRn/Monado OpenXR runtime and start the he
 | Local CPU/GPU translation | Real Gemma English↔Japanese translation passed with original prompts, prefix caching, CPU MTP and native server shutdown. |
 | Cloud speech/translation and account connections | Existing adapters and UI are retained. Provider-specific end-to-end checks require configured accounts and were not performed for this port. |
 | VRChat OSC and conversation routing | A real English→Japanese translation reached an isolated UDP receiver as `/chatbox/input`. Hot port changes are covered. Peer captions remain excluded from the VRChat chatbox. An actual VRChat session remains necessary to validate the complete user workflow. |
-| Desktop subtitles | Live XWayland window verified with transparent English/Japanese captions, exact positioning, always-on-top, click-through and unlock/relock. The main application remains native Wayland. |
-| VR subtitles | Native Pango/Cairo text rendering and Vulkan/OpenXR presentation. An isolated Monado simulated-headset test passed on the RX 7900 XT, including scene changes, positioning, visibility and shutdown. Physical headset appearance and comfort still need wearer confirmation. |
+| Desktop subtitles | Native Wayland layer on Hyprland, with logical placement and higher-resolution buffers on scaled outputs. The X11 path is retained for other desktops. Set `PURIPULY_DESKTOP_BACKEND=x11` before launching to use it on Hyprland. |
+| VR subtitles | Native Pango/Cairo text rendering and Vulkan/OpenXR presentation. The maintainer verified that captions displayed in a physical headset on an earlier Linux build. Isolated Monado tests on the RX 7900 XT cover the overlay lifecycle separately. |
 | Clipboard translation | Event-driven `wl-paste` on Wayland; skips sensitive clipboard events, bounds input size and stops owned watcher processes. Starts only when enabled. |
 | Application control and credentials | Private POSIX instance locks and authenticated local control; Secret Service save/read/delete verified with a temporary credential. |
 | Windows builds | Original Windows paths and adapters are retained. This Linux machine cannot validate a new Windows release artifact. |
@@ -205,3 +205,9 @@ Upstream settings migration 59 saves a backup of older custom translation prompt
 The user confirmed that VR mode worked in their installed Linux build. The updated binary was exercised separately with a simulated Monado headset, including startup, shutdown, an invalid runtime, bridge disconnect and runtime loss. This does not cover physical-headset presentation for 2.13.0.
 
 The final Linux validation passed 13,038 Python tests (150 skipped), 347 native overlay tests (5 ignored), 16 native ASR tests and 260 Agent Relay tests. The GUI launched with isolated settings, and the paged history displayed Japanese readings on generated captions. Local Qwen Vulkan probes passed on both channels, and the pinned llama.cpp CPU and Vulkan builds both completed local Gemma translation. No live capture, VRChat OSC, cloud inference, or physical headset testing was used for this update.
+
+## Latest upstream sync and HiDPI captions
+
+The sync brings in the 27 upstream commits from `a750859f` to `e28ac7f5`. These include a second spoken language for Self recognition, translation prompt and recovery changes, new bundled Noto fonts for captions, and Windows SteamVR diagnostics and troubleshooting. Linux VR captions continue to use OpenXR. Pango uses the bundled Noto fonts alongside system fallback fonts.
+
+On Hyprland, the desktop overlay now uses a transparent Wayland layer above normal windows. The compositor scales its backing buffer while saved overlay sizes and positions stay in logical desktop coordinates. A 5120 × 2160 output at 125% was verified with generated captions. A 1344 × 336 logical overlay used a 2688 × 672 backing buffer, then composited at 1680 × 420 on the display.

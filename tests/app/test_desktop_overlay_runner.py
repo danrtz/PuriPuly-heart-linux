@@ -259,9 +259,16 @@ def test_import_preview_dispatch_is_provider_secret_and_stt_free() -> None:
 
 
 @pytest.mark.asyncio
-async def test_linux_desktop_runner_uses_xwayland_without_changing_parent_environment(
+@pytest.mark.parametrize(
+    ("hyprland", "backend_override", "expected_backend"),
+    [(False, None, "x11"), (True, None, "wayland"), (True, "x11", "x11")],
+)
+async def test_linux_desktop_runner_selects_backend_without_changing_parent_environment(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    hyprland: bool,
+    backend_override: str | None,
+    expected_backend: str,
 ) -> None:
     captured: dict[str, object] = {}
 
@@ -273,6 +280,13 @@ async def test_linux_desktop_runner_uses_xwayland_without_changing_parent_enviro
     monkeypatch.setattr(process_runners_module.sys, "platform", "linux")
     monkeypatch.setenv("GDK_BACKEND", "wayland")
     monkeypatch.setenv("LD_PRELOAD", "/tmp/existing.so")
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-test")
+    monkeypatch.delenv("HYPRLAND_INSTANCE_SIGNATURE", raising=False)
+    monkeypatch.delenv("PURIPULY_DESKTOP_BACKEND", raising=False)
+    if hyprland:
+        monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "hyprland-test")
+    if backend_override is not None:
+        monkeypatch.setenv("PURIPULY_DESKTOP_BACKEND", backend_override)
     runtime = tmp_path / "libpuripuly-gtk-rgba.so"
     runtime.write_bytes(b"test")
     from types import SimpleNamespace
@@ -284,7 +298,7 @@ async def test_linux_desktop_runner_uses_xwayland_without_changing_parent_enviro
     )
     runner = process_module.DesktopFletOverlayRunner()
     await runner.spawn(tmp_path / "python", tmp_path / "manifest.json")
-    assert captured["env"]["GDK_BACKEND"] == "x11"
+    assert captured["env"]["GDK_BACKEND"] == expected_backend
     assert os.environ["GDK_BACKEND"] == "wayland"
     assert captured["env"]["LD_PRELOAD"] == f"{runtime}:/tmp/existing.so"
     assert os.environ["LD_PRELOAD"] == "/tmp/existing.so"
