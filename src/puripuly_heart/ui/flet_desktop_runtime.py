@@ -779,6 +779,7 @@ async def open_hidden_view(
     hidden: bool,
     *,
     dev_source_root: Path | None = None,
+    caption_layer_fd: int | None = None,
 ) -> tuple[asyncio.subprocess.Process, str | None]:
     if dev_source_root is None:
         import flet_desktop
@@ -796,6 +797,9 @@ async def open_hidden_view(
         if hidden:
             flet_env["FLET_HIDE_WINDOW_ON_START"] = "true"
     kwargs: dict[str, object] = {"env": flet_env}
+    if caption_layer_fd is not None:
+        flet_env["PURIPULY_CAPTION_LAYER_FD"] = str(caption_layer_fd)
+        kwargs["pass_fds"] = (caption_layer_fd,)
     if os.name == "nt":
         kwargs["creationflags"] = (
             subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS
@@ -813,14 +817,17 @@ def patch_hidden_view_launcher(
     on_process_started: Callable[[int, str | None], None] | None = None,
     process_owner: FletDesktopViewProcessOwner | None = None,
     dev_source_root: Path | None = None,
+    caption_layer_fd: int | None = None,
 ) -> Iterator[None]:
     import flet_desktop
 
     require_flet_desktop_hooks(flet_desktop)
     open_view = (
         open_hidden_view
-        if dev_source_root is None
-        else partial(open_hidden_view, dev_source_root=dev_source_root)
+        if dev_source_root is None and caption_layer_fd is None
+        else partial(
+            open_hidden_view, dev_source_root=dev_source_root, caption_layer_fd=caption_layer_fd
+        )
     )
 
     async def launch(

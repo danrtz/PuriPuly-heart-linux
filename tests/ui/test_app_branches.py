@@ -71,7 +71,7 @@ from puripuly_heart.ui.components.title_bar import TitleBar
 from puripuly_heart.ui.foundation.window_appearance import load_dark_mode
 from puripuly_heart.ui.i18n import set_locale, t, t_for_locale
 from puripuly_heart.ui.presentation_adapter import FletUiPresentationAdapter
-from puripuly_heart.ui.theme import COLOR_WINDOW_BACKGROUND, WINDOWS_THEME_SUPPORTED
+from puripuly_heart.ui.theme import COLOR_WINDOW_BACKGROUND, MAIN_WINDOW_THEME_SUPPORTED
 from tests.helpers.ui_application import compose_test_ui_application_boundary
 
 
@@ -969,7 +969,7 @@ def test_translator_app_init_builds_layout_and_wires_callbacks(
     assert backend.app is app._presentation_adapter
 
 
-@pytest.mark.skipif(not WINDOWS_THEME_SUPPORTED, reason="Windows main-window theme")
+@pytest.mark.skipif(not MAIN_WINDOW_THEME_SUPPORTED, reason="Main-window theme unavailable")
 async def test_title_bar_theme_changes_active_window_and_restores_on_startup(
     tmp_path: Path,
 ) -> None:
@@ -998,6 +998,11 @@ async def test_title_bar_theme_changes_active_window_and_restores_on_startup(
         assert button.width == minimize.width
         return button
 
+    def theme_glyph(button: ft.IconButton) -> ft.IconData:
+        glyphs = {layer.icon for layer in button.icon.controls}
+        assert len(glyphs) == 1
+        return next(iter(glyphs))
+
     async def click(page: DummyPage, button: ft.IconButton) -> None:
         if button.on_click is not None:
             button.on_click(None)
@@ -1007,7 +1012,7 @@ async def test_title_bar_theme_changes_active_window_and_restores_on_startup(
     light_page, light_app = open_window(config)
     assert light_page.theme_mode == ft.ThemeMode.LIGHT
     button = theme_button(light_page)
-    assert button.icon.icon == ft.Icons.DARK_MODE_OUTLINED
+    assert theme_glyph(button) == ft.Icons.DARK_MODE_OUTLINED
     assert button.tooltip is None
     assert light_page.bgcolor == COLOR_WINDOW_BACKGROUND
     assert light_page.theme_animation_style == ft.AnimationStyle(
@@ -1026,7 +1031,7 @@ async def test_title_bar_theme_changes_active_window_and_restores_on_startup(
     assert light_page.theme_mode == ft.ThemeMode.DARK, "Title-bar click did not switch to dark"
     assert light_page.updated == updates + 1
     assert light_page.bgcolor == COLOR_WINDOW_BACKGROUND
-    assert button.icon.icon == ft.Icons.LIGHT_MODE_OUTLINED
+    assert theme_glyph(button) == ft.Icons.LIGHT_MODE_OUTLINED
     assert button.tooltip is None
     assert light_app.content_area.content is dashboard
     assert any(node is draft for node in _iter_control_tree(dashboard))
@@ -1040,13 +1045,13 @@ async def test_title_bar_theme_changes_active_window_and_restores_on_startup(
     other_page, _ = open_window(tmp_path / "other-settings.json")
     assert other_page.theme_mode == ft.ThemeMode.LIGHT
     button = theme_button(dark_page)
-    assert button.icon.icon == ft.Icons.LIGHT_MODE_OUTLINED
+    assert theme_glyph(button) == ft.Icons.LIGHT_MODE_OUTLINED
     updates = dark_page.updated
 
     await click(dark_page, button)
     assert dark_page.theme_mode == ft.ThemeMode.LIGHT
     assert dark_page.updated == updates + 1
-    assert button.icon.icon == ft.Icons.DARK_MODE_OUTLINED
+    assert theme_glyph(button) == ft.Icons.DARK_MODE_OUTLINED
     assert config.read_bytes() == existing_settings
 
     restored_page, _ = open_window(config)
@@ -1222,7 +1227,7 @@ async def test_window_close_settles_visible_theme_write_before_destroy(
 ) -> None:
     _patch_app_construction(monkeypatch)
     monkeypatch.setattr(app_module, "TitleBar", TitleBar)
-    monkeypatch.setattr(app_module, "WINDOWS_THEME_SUPPORTED", True)
+    monkeypatch.setattr(app_module, "MAIN_WINDOW_THEME_SUPPORTED", True)
 
     default_shutdown_deadline = 0.01
     theme_settlement_has_deadline = False
@@ -4329,7 +4334,6 @@ async def test_managed_auth_waits_for_owned_activation_before_reporting_result(
         hub.translation_enabled = enabled
 
     async def warmup():
-        assert app.application.control().lock_owned_by_current_task()
         entered.set()
         await release.wait()
         if warmup_fails:

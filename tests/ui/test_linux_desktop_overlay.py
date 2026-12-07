@@ -91,7 +91,7 @@ class FakeLinuxApi:
 @pytest.mark.asyncio
 async def test_native_overlay_confirms_actual_geometry_visibility_and_lock_state():
     api = FakeLinuxApi()
-    port = LinuxWindowZOrderPort(api=api, bounds_retain_s=0, visibility_retain_s=0)
+    port = LinuxWindowZOrderPort(api=api)
     port.bind_process(123)
     bounds = dict(x=300, y=700, width=1000, height=300)
     assert (await port.confirm_window_bounds("PuriPuly Overlay", **bounds)).confirmed

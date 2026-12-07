@@ -45,6 +45,7 @@ class _DiscordOAuthHTTPServer(ThreadingHTTPServer):
         exclusive_addr_use = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
         if exclusive_addr_use is not None:
             self.socket.setsockopt(socket.SOL_SOCKET, exclusive_addr_use, 1)
+        self.allow_reuse_address = exclusive_addr_use is None
         super().server_bind()
 
 

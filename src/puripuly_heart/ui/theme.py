@@ -5,17 +5,17 @@ import flet as ft
 from puripuly_heart.ui.fonts import TypeFace, typeface_for_language
 from puripuly_heart.ui.foundation.tokens import (
     FOUNDATION_DESIGN_TOKENS,
-    WINDOWS_DARK_PALETTE,
+    MAIN_WINDOW_DARK_PALETTE,
     FoundationPaletteTokens,
 )
 
-WINDOWS_THEME_SUPPORTED = sys.platform == "win32"
+MAIN_WINDOW_THEME_SUPPORTED = sys.platform == "win32" or sys.platform.startswith("linux")
 _LIGHT = FOUNDATION_DESIGN_TOKENS.palette
 COLOR_BACKGROUND = _LIGHT.background
 
 
 def _window_color(role: ft.Colors, light: str) -> str:
-    return role if WINDOWS_THEME_SUPPORTED else light
+    return role if MAIN_WINDOW_THEME_SUPPORTED else light
 
 
 COLOR_WINDOW_BACKGROUND = _window_color(ft.Colors.SURFACE_CONTAINER_LOWEST, _LIGHT.background)
@@ -126,8 +126,8 @@ def get_app_theme(
         if chosen.letter_spacing is not None
         else None
     )
-    dark = WINDOWS_THEME_SUPPORTED and dark
-    palette = WINDOWS_DARK_PALETTE if dark else _LIGHT
+    dark = MAIN_WINDOW_THEME_SUPPORTED and dark
+    palette = MAIN_WINDOW_DARK_PALETTE if dark else _LIGHT
     return ft.Theme(
         color_scheme_seed=palette.primary if dark else None,
         surfaces=ft.ThemeSurfaces.TONAL,
@@ -167,7 +167,7 @@ def _app_color_scheme(palette: FoundationPaletteTokens, *, dark: bool) -> ft.Col
         secondary=palette.secondary,
         tertiary=palette.tertiary,
     )
-    if WINDOWS_THEME_SUPPORTED:
+    if MAIN_WINDOW_THEME_SUPPORTED:
         scheme.primary_container = palette.primary_container
         scheme.on_primary_container = palette.on_primary_container
         scheme.secondary_fixed = palette.success

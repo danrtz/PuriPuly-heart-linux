@@ -117,7 +117,7 @@ from puripuly_heart.ui.theme import (
     COLOR_SUCCESS,
     COLOR_WARNING,
     COLOR_WINDOW_BACKGROUND,
-    WINDOWS_THEME_SUPPORTED,
+    MAIN_WINDOW_THEME_SUPPORTED,
     get_app_theme,
     text_style,
 )
@@ -561,11 +561,13 @@ class TranslatorApp:
         self.page.title = t("app.title")
         register_ui_fonts(self.page)
         self._configure_page_themes()
-        if WINDOWS_THEME_SUPPORTED:
+        if MAIN_WINDOW_THEME_SUPPORTED:
             self.page.theme_animation_style = ft.AnimationStyle(
                 duration=220, curve=ft.AnimationCurve.EASE_OUT
             )
-        self._set_window_theme(WINDOWS_THEME_SUPPORTED and load_dark_mode(self._theme_config_path))
+        self._set_window_theme(
+            MAIN_WINDOW_THEME_SUPPORTED and load_dark_mode(self._theme_config_path)
+        )
         self.page.bgcolor = COLOR_WINDOW_BACKGROUND
         self.page.padding = 0
         self.page.window.frameless = FOUNDATION_DESIGN_TOKENS.window.frameless
@@ -593,7 +595,7 @@ class TranslatorApp:
     def _configure_page_themes(self) -> None:
         face = typeface_for_language(get_locale())
         self.page.theme = get_app_theme(face=face)
-        if WINDOWS_THEME_SUPPORTED:
+        if MAIN_WINDOW_THEME_SUPPORTED:
             self.page.dark_theme = get_app_theme(face=face, dark=True)
 
     def _set_window_theme(self, dark: bool) -> None:
@@ -669,7 +671,7 @@ class TranslatorApp:
         self.title_bar = TitleBar(
             self.page,
             on_close=self._request_window_close,
-            on_toggle_theme=self._on_window_theme_toggle if WINDOWS_THEME_SUPPORTED else None,
+            on_toggle_theme=self._on_window_theme_toggle if MAIN_WINDOW_THEME_SUPPORTED else None,
         )
 
         # Bottom navigation: Home, Agent Chat, Settings, About

@@ -55,7 +55,12 @@ def desktop_overlay_environment() -> dict[str, str]:
                 "desktop_transparency_runtime_missing",
                 "Build the Linux caption runtime with scripts/linux/build-native.sh.",
             )
-        environment["GDK_BACKEND"] = "x11"
+        use_wayland = (
+            environment.get("HYPRLAND_INSTANCE_SIGNATURE")
+            and environment.get("WAYLAND_DISPLAY")
+            and environment.get("PURIPULY_DESKTOP_BACKEND") != "x11"
+        )
+        environment["GDK_BACKEND"] = "wayland" if use_wayland else "x11"
         preload = environment.get("LD_PRELOAD", "").split(":")
         environment["LD_PRELOAD"] = ":".join(
             dict.fromkeys((str(runtime), *(item for item in preload if item)))
