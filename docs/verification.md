@@ -34,6 +34,8 @@ To distinguish a failed save from a failed activation, apply a harmless change i
 
 For changes to a control itself, exercise it in the assembled client. For example, follow a distinctive Settings card through scrolling, a reversal and a tab switch. A restored visible anchor answers the navigation question; callback counts and frame timings explain cost, not what was visible. The [wheel investigation](https://github.com/kapitalismho/PuriPuly-heart/issues/563) has the matched-input measurement method.
 
+**Main-window theme on Linux and Windows**. In an isolated profile, click the title-bar moon and check that the Dashboard and Settings use the dark palette. Reopen the app on the same profile and confirm dark mode is restored. Click the sun and verify that light mode is restored on the next launch.
+
 ## Speech recognition and translation
 
 Feed a known phrase through an owned source on the intended Self or Peer channel. Match its audio, final transcript, provider request and translation using [status and events](cli.md#events-and-privacy). When changing recovery, interrupt that stage and send a distinct fresh phrase: this separates a lost new result from a late old one. On Windows route Self OSC to an owned loopback sink even with saved OSC Off; [Peer capture](cli.md#peer-capture-and-audio-tests) requires consent.

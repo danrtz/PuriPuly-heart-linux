@@ -119,7 +119,7 @@ FOUNDATION_DESIGN_TOKENS = FoundationDesignTokens(
     accepted_production_revision="3fb5ce83e4840ef1fd49f2b5480952a09af66527",
 )
 
-WINDOWS_DARK_PALETTE = FoundationPaletteTokens(
+MAIN_WINDOW_DARK_PALETTE = FoundationPaletteTokens(
     background="#2C2836",
     surface="#373243",
     on_background="#F2EEF7",
@@ -145,7 +145,7 @@ WINDOWS_DARK_PALETTE = FoundationPaletteTokens(
 
 __all__ = [
     "FOUNDATION_DESIGN_TOKENS",
-    "WINDOWS_DARK_PALETTE",
+    "MAIN_WINDOW_DARK_PALETTE",
     "FoundationDesignTokens",
     "FoundationPaletteTokens",
     "FoundationRadiusTokens",

@@ -71,7 +71,7 @@ from puripuly_heart.ui.components.title_bar import TitleBar
 from puripuly_heart.ui.foundation.window_appearance import load_dark_mode
 from puripuly_heart.ui.i18n import set_locale, t, t_for_locale
 from puripuly_heart.ui.presentation_adapter import FletUiPresentationAdapter
-from puripuly_heart.ui.theme import COLOR_WINDOW_BACKGROUND, WINDOWS_THEME_SUPPORTED
+from puripuly_heart.ui.theme import COLOR_WINDOW_BACKGROUND, MAIN_WINDOW_THEME_SUPPORTED
 from tests.helpers.ui_application import compose_test_ui_application_boundary
 
 
@@ -969,7 +969,7 @@ def test_translator_app_init_builds_layout_and_wires_callbacks(
     assert backend.app is app._presentation_adapter
 
 
-@pytest.mark.skipif(not WINDOWS_THEME_SUPPORTED, reason="Windows main-window theme")
+@pytest.mark.skipif(not MAIN_WINDOW_THEME_SUPPORTED, reason="Main-window theme unavailable")
 async def test_title_bar_theme_changes_active_window_and_restores_on_startup(
     tmp_path: Path,
 ) -> None:
@@ -1227,7 +1227,7 @@ async def test_window_close_settles_visible_theme_write_before_destroy(
 ) -> None:
     _patch_app_construction(monkeypatch)
     monkeypatch.setattr(app_module, "TitleBar", TitleBar)
-    monkeypatch.setattr(app_module, "WINDOWS_THEME_SUPPORTED", True)
+    monkeypatch.setattr(app_module, "MAIN_WINDOW_THEME_SUPPORTED", True)
 
     default_shutdown_deadline = 0.01
     theme_settlement_has_deadline = False

@@ -2,14 +2,14 @@ from pathlib import Path
 
 import pytest
 
-from puripuly_heart.ui.foundation.tokens import FOUNDATION_DESIGN_TOKENS, WINDOWS_DARK_PALETTE
+from puripuly_heart.ui.foundation.tokens import FOUNDATION_DESIGN_TOKENS, MAIN_WINDOW_DARK_PALETTE
 from puripuly_heart.ui.foundation.window_appearance import load_dark_mode, save_dark_mode
 from puripuly_heart.ui.theme import (
     COLOR_ON_SURFACE_VARIANT,
     COLOR_SURFACE_DIM,
     COLOR_SURFACE_TONAL,
     COLOR_TERTIARY,
-    WINDOWS_THEME_SUPPORTED,
+    MAIN_WINDOW_THEME_SUPPORTED,
     get_app_theme,
 )
 
@@ -37,23 +37,23 @@ def test_invalid_theme_preference_falls_back_to_light(tmp_path: Path) -> None:
     assert load_dark_mode(config) is False
 
 
-@pytest.mark.skipif(not WINDOWS_THEME_SUPPORTED, reason="Windows main-window theme")
+@pytest.mark.skipif(not MAIN_WINDOW_THEME_SUPPORTED, reason="Main-window theme unavailable")
 def test_native_themes_resolve_the_main_window_colors() -> None:
     light = get_app_theme().color_scheme
     dark = get_app_theme(dark=True).color_scheme
     assert light.surface_container_lowest == FOUNDATION_DESIGN_TOKENS.palette.background
-    assert dark.surface_container_lowest == WINDOWS_DARK_PALETTE.background
+    assert dark.surface_container_lowest == MAIN_WINDOW_DARK_PALETTE.background
     assert light.surface == FOUNDATION_DESIGN_TOKENS.palette.surface
-    assert dark.surface == WINDOWS_DARK_PALETTE.surface
+    assert dark.surface == MAIN_WINDOW_DARK_PALETTE.surface
     assert light.primary == FOUNDATION_DESIGN_TOKENS.palette.primary
-    assert dark.primary == WINDOWS_DARK_PALETTE.primary
+    assert dark.primary == MAIN_WINDOW_DARK_PALETTE.primary
     assert dark.on_primary != light.on_primary
     assert dark.surface_container_highest != light.surface_container_highest
 
 
-@pytest.mark.skipif(not WINDOWS_THEME_SUPPORTED, reason="Windows main-window theme")
+@pytest.mark.skipif(not MAIN_WINDOW_THEME_SUPPORTED, reason="Main-window theme unavailable")
 @pytest.mark.parametrize(
-    "dark,palette", [(False, FOUNDATION_DESIGN_TOKENS.palette), (True, WINDOWS_DARK_PALETTE)]
+    "dark,palette", [(False, FOUNDATION_DESIGN_TOKENS.palette), (True, MAIN_WINDOW_DARK_PALETTE)]
 )
 def test_secondary_theme_roles_resolve_to_the_matching_palette(dark, palette) -> None:
     scheme = get_app_theme(dark=dark).color_scheme
