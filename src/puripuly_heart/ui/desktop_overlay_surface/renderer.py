@@ -1053,6 +1053,66 @@ def _caption_plan_with_fitted_fonts(
     )
 
 
+def fit_full_caption_text(plan: DesktopCaptionPlan) -> DesktopCaptionPlan:
+    if not plan.lines:
+        return plan
+    padding = 2 * plan.padding_vertical
+    maximum_height = plan.window_height if len(plan.slots) == 1 else plan.slot_height
+    available_height = maximum_height - padding
+
+    def layout(size: float) -> tuple[list[DesktopCaptionSlot], dict[str, float]]:
+        heights = {"primary": 0.0, "secondary": 0.0}
+        fitted = []
+        for slot in plan.slots:
+            width = max(
+                1.0,
+                plan.text_width if plan.full_window_background_visible else slot.card_text_width,
+            )
+            lines = []
+            for line in slot.lines:
+                line = replace(
+                    line,
+                    font_size=size,
+                    show_full_text=True,
+                    line_height=1.8 if line.ruby else 1.24,
+                )
+                if line.ruby:
+                    height = len(_wrapped_ruby_rows(line, width, size)) * size * line.line_height
+                else:
+                    count = sum(
+                        max(1, math.ceil(_estimated_caption_line_width(part, size) / (width * 0.8)))
+                        for part in line.text.split("\n")
+                    )
+                    height = count * size * 1.4
+                heights[line.slot] = max(heights[line.slot], height + 2)
+                lines.append(line)
+            fitted.append(replace(slot, lines=tuple(lines)))
+        return fitted, heights
+
+    high = float(plan.primary_font_size)
+    fitted, heights = layout(high)
+    if sum(heights.values()) > available_height:
+        low = 1.0
+        fitted, heights = layout(low)
+        for _ in range(7):
+            middle = (low + high) / 2
+            candidate_slots, candidate_heights = layout(middle)
+            if sum(candidate_heights.values()) <= available_height:
+                low = middle
+                fitted, heights = candidate_slots, candidate_heights
+            else:
+                high = middle
+    return replace(
+        plan,
+        slots=tuple(fitted),
+        lines=tuple(line for slot in fitted for line in slot.lines),
+        secondary_font_size=plan.primary_font_size,
+        slot_height=min(maximum_height, max(plan.slot_height, sum(heights.values()) + padding)),
+        primary_region_height=heights["primary"],
+        secondary_region_height=heights["secondary"],
+    )
+
+
 def _caption_font_scale(
     line: DesktopCaptionLine,
     *,
@@ -1372,8 +1432,9 @@ def _build_flet_text(
     )
 
 
-def _build_ruby_text(ft: Any, line: DesktopCaptionLine, width: float) -> Any:
-    size = line.font_size * line.line_height / 1.8
+def _wrapped_ruby_rows(
+    line: DesktopCaptionLine, width: float, size: float
+) -> list[list[tuple[str, str, float]]]:
     rows: list[list[tuple[str, str, float]]] = [[]]
     row_width = 0.0
     for segment in line.ruby:
@@ -1383,6 +1444,10 @@ def _build_ruby_text(ft: Any, line: DesktopCaptionLine, width: float) -> Any:
             else [(char, "") for char in segment.text]
         )
         for base, reading in units:
+            if base == "\n":
+                rows.append([])
+                row_width = 0.0
+                continue
             unit_width = (
                 max(
                     _estimated_caption_line_width(base, size),
@@ -1395,8 +1460,14 @@ def _build_ruby_text(ft: Any, line: DesktopCaptionLine, width: float) -> Any:
                 row_width = 0.0
             rows[-1].append((base, reading, min(unit_width, width)))
             row_width += unit_width
-    visible = rows[: line.max_lines]
-    if len(rows) > line.max_lines and visible[-1]:
+    return rows
+
+
+def _build_ruby_text(ft: Any, line: DesktopCaptionLine, width: float) -> Any:
+    size = line.font_size * line.line_height / 1.8
+    rows = _wrapped_ruby_rows(line, width, size)
+    visible = rows if line.show_full_text else rows[: line.max_lines]
+    if len(rows) > len(visible) and visible[-1]:
         visible[-1][-1] = ("…", "", size)
     controls = []
     for row in visible:
@@ -1772,7 +1843,7 @@ def _apply_retained_caption_line(
     text.font_family = displayed_line.font_family
     text.size = displayed_line.font_size
     text.weight = _flet_font_weight(ft, displayed_line.weight)
-    text.max_lines = displayed_line.max_lines
+    text.max_lines = None if displayed_line.show_full_text else displayed_line.max_lines
     text.color = displayed_line.color
     text.style = ft.TextStyle(
         size=displayed_line.font_size,

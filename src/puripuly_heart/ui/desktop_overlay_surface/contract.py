@@ -318,6 +318,7 @@ class DesktopCaptionLine:
     active: bool = False
     font_scale: float = 1.0
     ruby: tuple = ()
+    show_full_text: bool = False
 
 
 @dataclass(frozen=True, slots=True)
