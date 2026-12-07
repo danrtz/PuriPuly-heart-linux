@@ -16,6 +16,7 @@ from typing import Any
 from uuid import uuid4
 
 from puripuly_heart import __version__
+from puripuly_heart.config.desktop_overlay_values import DESKTOP_FLET_SIZE_PRESETS
 from puripuly_heart.core.diagnostic_validation import validate_desktop_renderer_event
 from puripuly_heart.core.diagnostics import (
     deserialize_diagnostics,
@@ -1740,6 +1741,13 @@ class OverlayProcessManager:
             return self._is_valid_interaction_mode_changed_payload(payload)
         if renderer_event_type == "reset_to_bottom_center_requested":
             return self._is_valid_reset_to_bottom_center_requested_payload(payload)
+        if renderer_event_type == "resize_preset_requested":
+            size_preset = payload.get("size_preset")
+            return (
+                set(payload) == {"event", "size_preset"}
+                and isinstance(size_preset, str)
+                and size_preset in DESKTOP_FLET_SIZE_PRESETS
+            )
         return False
 
     def _is_valid_window_bounds_changed_payload(self, payload: dict[object, object]) -> bool:

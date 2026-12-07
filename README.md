@@ -17,14 +17,15 @@ PuriPuly Heart transcribes and translates your microphone and the people you hea
 ## What works
 
 - **Two-way captions** from your microphone, system playback, or a selected application's audio. You can also send your own translations to the VRChat chatbox over OSC.
-- **Local speech and translation** with supported CPU and Vulkan models. Once the models are downloaded, local inference can run without a cloud account. The app also retains upstream cloud provider options.
-- **Desktop captions** with adjustable size, position and background, plus a click-through mode.
-- **VR captions** through WiVRn or Monado with compatible OpenXR overlay support. The port maintainer confirmed that captions appeared inside their physical headset. The Linux guide distinguishes headset confirmation from simulated validation on newer builds.
-- **Japanese furigana** beneath kanji in original Japanese captions and Japanese translations, including desktop, history and Linux OpenXR captions.
+- **Local speech and translation.** CPU Auto selects a speech model for the source language. Qwen speech recognition uses Vulkan, and local Gemma translation supports CPU and Vulkan. Local inference works without a cloud account after downloading the models.
+- **Desktop captions** with size presets, adjustable position and background, and a click-through mode. Hyprland uses a native Wayland caption layer for scaled displays. While unlocked, drag the **Move** handle or use the **− / +** buttons to change size. An X11/XWayland fallback is available.
+- **VR captions** through a compatible OpenXR runtime, such as WiVRn or Monado, with Vulkan and the required overlay extensions. The maintainer confirmed captions in a physical headset on an earlier Linux build. This 2.13.0 update passed simulated Monado tests.
+- **Japanese furigana** beneath kanji in Japanese originals and translations. Enable it in Settings → Overlay for desktop captions, Linux OpenXR captions and Agent Chat history.
+- **Dark mode** for the main window. Click the moon icon beside Minimize to switch themes. The preference is saved across launches.
 
 ## Install on Linux
 
-The port tracks the original **2.13.0** series on the `linux-port` branch. It currently installs from source and has been tested on **Arch Linux with Hyprland**. Install the [system prerequisites](docs/Linux.md#requirements) first, then run:
+The `linux-port` branch tracks upstream **2.13.0** through commit `e28ac7f5`. The installer targets **x86-64 Linux with Python 3.14**. The main validation environment is **Arch Linux with Hyprland and PipeWire**. Install the [system prerequisites](docs/Linux.md#requirements) first, then run:
 
 ```sh
 git clone --branch linux-port https://github.com/danrtz/PuriPuly-heart-linux.git
@@ -34,7 +35,7 @@ scripts/linux/install-user.sh
 
 Open **PuriPuly Heart** from the application menu. In Settings, choose your audio devices, languages and models. In the dashboard, **TALK** uses your microphone, **LISTEN** uses playback audio, **TRANS** enables translation, and **CAPTIONS** opens the selected overlay. See the [first-use guide](docs/Linux.md#first-use) for local model setup and headset requirements.
 
-The Linux port is in beta. The upstream Windows-specific VR photo translator requires its Windows renderer. See [feature status and limitations](docs/Linux.md#feature-and-validation-status) for details and report Linux problems in [this fork's issues](https://github.com/danrtz/PuriPuly-heart-linux/issues).
+The Linux port is in beta. It uses standard Flet scrolling. Optional cloud providers require their own account or API key setup. The VR photo translator requires the upstream Windows renderer. See [feature status and limitations](docs/Linux.md#feature-and-validation-status) for details and report Linux problems in [this fork's issues](https://github.com/danrtz/PuriPuly-heart-linux/issues).
 
 ## Credits and license
 

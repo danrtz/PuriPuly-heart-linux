@@ -55,7 +55,7 @@ Local translation uses official llama.cpp **b12774**, matching the upstream runt
 .venv/bin/python -m puripuly_heart.release_evidence.linux_managed_gemma_distribution
 ```
 
-Runtime files are staged under `build/asr_worker`, `build/overlay` and `build/llama.cpp/llama.cpp-b12774`. Neither Windows executables nor Wine are used by the Linux application.
+Runtime files are staged under `build/asr_worker`, `build/desktop`, `build/overlay` and `build/llama.cpp/llama.cpp-b12774`. Neither Windows executables nor Wine are used by the Linux application.
 
 ## First use
 
@@ -73,12 +73,16 @@ Each model follows the upstream pinned revision and integrity manifest. Download
 
 Cloud speech and translation providers retain their original account/API-key setup. Their availability, billing and service limits belong to those services. No cloud request or account sign-in is necessary to use the tested local models.
 
+Use the title-bar moon or sun to switch between light and dark mode. The app saves the preference for the next launch.
+
 The original home controls keep their roles:
 
 - **TALK** transcribes your microphone.
 - **TRANS** translates recognized speech or submitted text using the selected provider.
 - **LISTEN** captures the selected playback source and translates the other speaker. Review its first-use consent prompt, and select VRChat's active playback stream for application-only listening.
-- **CAPTIONS** shows the selected desktop or headset subtitle overlay. For desktop use, position it while unlocked, then lock it to pass mouse clicks through.
+- **CAPTIONS** shows the selected desktop or headset subtitle overlay. For desktop use, choose **Move** under **Overlay lock**. On Hyprland, drag the move handle or use the minus and plus buttons to step through size presets. Switch back to **Locked** for click-through. The same size presets are available in Settings → Overlay.
+
+For Japanese peer audio, set the Peer source language to Japanese and enable **Show Peer Original** in Settings → Overlay. The original appears alongside the first fragment when a long translation is split across multiple captions.
 
 For local English/Japanese use, select Qwen for speech and Gemma for translation, then enable TALK and TRANS. The first utterance can take longer while its model loads. Stop TALK and LISTEN when finished. OSC can be switched off independently when testing outside VRChat.
 
@@ -88,10 +92,10 @@ For VR subtitles, select the active WiVRn/Monado OpenXR runtime and start the he
 
 | Feature | Linux implementation and evidence |
 | --- | --- |
-| Main application and settings | Original Flet interface runs natively on the tested Wayland desktop. Linux window resize controls are enabled. |
+| Main application and settings | Original Flet interface runs natively on the tested Wayland desktop, with window resizing and a saved light or dark theme. The title-bar moon and sun toggle passed a restart check in an isolated Wayland session. |
 | Microphone and output capture | Native PulseAudio protocol capture; real 44.1 kHz microphone and output-monitor frames and clean shutdown verified. |
 | Per-application listening | Captures a selected playback stream, follows process descendants and refreshed streams. A controlled 48 kHz stereo playback test and process-exit cleanup passed. Live VRChat/Discord session checks remain separate. |
-| Local CPU speech recognition | Real Qwen model loading and English/Japanese recognition passed. Real microphone TALK start/stop and recorded speech through VAD → recognition → local translation also passed. |
+| Local CPU speech recognition | CPU Auto selects a model by source language once its model set is installed. Earlier Linux validation covered CPU Qwen, microphone TALK start/stop, and recorded speech through VAD, recognition and local translation. |
 | Local Vulkan speech recognition | Real RX 7900 XT discovery, model activation, English/Japanese recognition, authenticated IPC and shutdown passed. In 2.8.0, TALK prepares the GPU backend before capture is admitted, so startup failures are reported before listening begins. The original full Japanese VAD → GPU recognition → English translation check passed; see the update validation below. |
 | Peer LISTEN pipeline | A public Japanese recording passed through the production conversion, VAD, GPU recognition and English translation pipeline with OSC disabled. Original/translated history labels and clean stop were verified; user consent and application audio were not changed. |
 | Local CPU/GPU translation | Real Gemma English↔Japanese translation passed with original prompts, prefix caching, CPU MTP and native server shutdown. |
@@ -185,7 +189,7 @@ The Linux adapter implements the settings priority port; application composition
 
 ## Japanese furigana
 
-Settings → Overlay → **Japanese Furigana** adds local hiragana readings beneath kanji words in both original Japanese captions and Japanese translations. It applies to the desktop and Linux OpenXR caption renderers. English and the original text sent to history, translation and VRChat remain unchanged. See [the furigana guide](Furigana.md).
+Settings → Overlay → **Japanese Furigana** adds local hiragana readings beneath kanji words in both original Japanese captions and Japanese translations. It applies to desktop captions, Linux OpenXR captions and Agent Chat history. Readings affect presentation while the original conversation text remains available for translation and VRChat. See [the furigana guide](Furigana.md).
 
 The 2.10.0 integration preserves private POSIX control records, observes exited zombie hosts correctly, retains PipeWire process capture identities, and uses the compositor's normal X11 ABOVE state for desktop captions rather than the Windows z-order event hook. The source launchers preserve the virtual-environment interpreter path.
 
@@ -210,4 +214,4 @@ The final Linux validation passed 13,038 Python tests (150 skipped), 347 native 
 
 The sync brings in the 27 upstream commits from `a750859f` to `e28ac7f5`. These include a second spoken language for Self recognition, translation prompt and recovery changes, new bundled Noto fonts for captions, and Windows SteamVR diagnostics and troubleshooting. Linux VR captions continue to use OpenXR. Pango uses the bundled Noto fonts alongside system fallback fonts.
 
-On Hyprland, the desktop overlay now uses a transparent Wayland layer above normal windows. The compositor scales its backing buffer while saved overlay sizes and positions stay in logical desktop coordinates. A 5120 × 2160 output at 125% was verified with generated captions. A 1344 × 336 logical overlay used a 2688 × 672 backing buffer, then composited at 1680 × 420 on the display.
+On Hyprland, the desktop overlay now uses a transparent Wayland layer above normal windows. The compositor scales its backing buffer while saved overlay sizes and positions stay in logical desktop coordinates. A 5120 × 2160 output at 125% was verified with generated captions. A 1344 × 336 logical overlay used a 2688 × 672 backing buffer for its 1680 × 420 physical area.

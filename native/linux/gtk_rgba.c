@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <glib-unix.h>
 #include <gtk-layer-shell.h>
 #include <gtk/gtk.h>
@@ -73,8 +74,14 @@ static void set_bounds(CaptionLayer *layer, int x, int y, int width, int height)
 static gboolean layer_command(int fd, GIOCondition condition, gpointer data) {
     CaptionLayer *layer = data;
     char command[96];
+    if (condition & (G_IO_HUP | G_IO_ERR)) {
+        layer->source = 0;
+        return G_SOURCE_REMOVE;
+    }
     ssize_t length = recv(fd, command, sizeof(command) - 1, MSG_DONTWAIT);
-    if (condition & (G_IO_HUP | G_IO_ERR) || length <= 0) {
+    if (length < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        return G_SOURCE_CONTINUE;
+    if (length <= 0) {
         layer->source = 0;
         return G_SOURCE_REMOVE;
     }
@@ -132,7 +139,8 @@ static GtkWidget *with_rgba_visual(GtkWidget *window) {
     gtk_layer_set_anchor(layer->window, GTK_LAYER_SHELL_EDGE_TOP, TRUE);
     g_signal_connect(window, "realize", G_CALLBACK(on_realize), layer);
     g_signal_connect_after(window, "size-allocate", G_CALLBACK(on_size_allocate), layer);
-    layer->source = g_unix_fd_add(layer->fd, G_IO_IN | G_IO_HUP | G_IO_ERR, layer_command, layer);
+    if (layer_command(layer->fd, G_IO_IN, layer))
+        layer->source = g_unix_fd_add(layer->fd, G_IO_IN | G_IO_HUP | G_IO_ERR, layer_command, layer);
     g_object_set_data_full(G_OBJECT(window), "puripuly-caption-layer", layer, free_layer);
     return window;
 }
@@ -145,4 +153,14 @@ GtkWidget *gtk_window_new(GtkWindowType type) {
 GtkWidget *gtk_application_window_new(GtkApplication *application) {
     GtkWidget *(*original)(GtkApplication *) = dlsym(RTLD_NEXT, "gtk_application_window_new");
     return with_rgba_visual(original(application));
+}
+
+void gtk_window_set_titlebar(GtkWindow *window, GtkWidget *titlebar) {
+    if (titlebar != NULL && g_object_get_data(G_OBJECT(window), "puripuly-caption-layer")) {
+        g_object_set_data_full(G_OBJECT(window), "puripuly-caption-unused-titlebar",
+                               g_object_ref_sink(titlebar), g_object_unref);
+        return;
+    }
+    void (*original)(GtkWindow *, GtkWidget *) = dlsym(RTLD_NEXT, "gtk_window_set_titlebar");
+    original(window, titlebar);
 }

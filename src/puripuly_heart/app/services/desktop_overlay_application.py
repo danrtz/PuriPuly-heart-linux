@@ -328,6 +328,13 @@ class DesktopOverlayApplicationOwner:
             await self._reset()
         elif event_type == "interaction_mode_changed":
             self.set_interaction_mode(payload.get("mode"))
+        elif (
+            event_type == "resize_preset_requested"
+            and self._interaction_mode == DESKTOP_INTERACTION_MODE_EDIT
+        ):
+            size_preset = payload.get("size_preset")
+            if isinstance(size_preset, str) and size_preset in self.policy.size_presets:
+                await self.set_size_preset(size_preset)
 
     async def handle_bounds_changed(self, payload: Mapping[object, object]) -> None:
         if not self._bounds.is_valid_event_payload(payload):

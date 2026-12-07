@@ -2678,19 +2678,10 @@ async def test_overlay_process_manager_maps_bridge_runtime_error_after_ready() -
 
 
 @pytest.mark.asyncio
-async def test_overlay_process_manager_renderer_events_forwards_valid_window_bounds_from_bridge() -> (
-    None
-):
-    bridge_messages: asyncio.Queue[dict[str, object]] = asyncio.Queue()
-    renderer_events: asyncio.Queue[dict[str, object]] = asyncio.Queue()
-    manager = OverlayProcessManager(
-        process_runner=FakeProcessRunner(ready_event_delay_ms=0),
-        bridge_messages=bridge_messages,
-        renderer_events=renderer_events,
-    )
-    event: dict[str, object] = {
-        "type": "overlay_event",
-        "payload": {
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {
             "event": "window_bounds_changed",
             "source": "user",
             "persist": True,
@@ -2699,7 +2690,18 @@ async def test_overlay_process_manager_renderer_events_forwards_valid_window_bou
             "width": 1280,
             "height": 330,
         },
-    }
+        {"event": "resize_preset_requested", "size_preset": "large"},
+    ],
+)
+async def test_overlay_process_manager_forwards_valid_desktop_adjustments(payload) -> None:
+    bridge_messages: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+    renderer_events: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+    manager = OverlayProcessManager(
+        process_runner=FakeProcessRunner(ready_event_delay_ms=0),
+        bridge_messages=bridge_messages,
+        renderer_events=renderer_events,
+    )
+    event: dict[str, object] = {"type": "overlay_event", "payload": payload}
 
     try:
         await manager.start()

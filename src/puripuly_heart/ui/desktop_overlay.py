@@ -761,7 +761,9 @@ async def _default_flet_app_runner(
     ):
         await ft.run_async(
             main=target,
-            view=ft.AppView.FLET_APP_HIDDEN,
+            view=(
+                ft.AppView.FLET_APP if caption_layer_fd is not None else ft.AppView.FLET_APP_HIDDEN
+            ),
             assets_dir=str(assets_dir()),
         )
 
@@ -823,6 +825,7 @@ class FletDesktopRendererWindow:
             else None
         )
         self._drag_offset: tuple[float, float] | None = None
+        self._caption_edit_controls: Any | None = None
         self._window_z_order_required = window_z_order_port is not None or (
             app_runner is None
             and preview_catalog is None
@@ -837,6 +840,11 @@ class FletDesktopRendererWindow:
             )
 
             async def run_default_app(target: Callable[[Any], object]) -> None:
+                if self._caption_layer is not None and self._startup_window_bounds is not None:
+                    bounds = self._startup_window_bounds
+                    self._caption_layer.set_bounds(
+                        *(round(bounds[key]) for key in ("x", "y", "width", "height"))
+                    )
                 await _default_flet_app_runner(
                     target,
                     on_process_started=self._record_flet_process,
@@ -1425,7 +1433,7 @@ class FletDesktopRendererWindow:
         window.resizable = False
         window.maximizable = False
         window.bgcolor = ft.Colors.TRANSPARENT
-        if self._preview_catalog is None:
+        if self._preview_catalog is None and self._caption_layer is None:
             window.visible = False
         window.ignore_mouse_events = (
             self._interaction_mode == _DESKTOP_INTERACTION_MODE_PASS_THROUGH
@@ -1547,6 +1555,8 @@ class FletDesktopRendererWindow:
         locked = self._interaction_mode == _DESKTOP_INTERACTION_MODE_PASS_THROUGH
         window = page.window
         window.ignore_mouse_events = locked
+        if self._caption_edit_controls is not None:
+            self._caption_edit_controls.visible = not locked
         native_input = getattr(self._window_z_order_port, "set_click_through", None)
         if callable(native_input):
             native_input(locked)
@@ -2315,15 +2325,88 @@ class FletDesktopRendererWindow:
                 }
             )
 
-        return ft.GestureDetector(
-            content=content,
-            drag_interval=32,
-            mouse_cursor=ft.MouseCursor.MOVE,
-            on_pan_down=start,
-            on_pan_update=move,
-            on_pan_end=end,
-            on_pan_cancel=cancel,
+        async def resize(step: int) -> None:
+            layer = self._caption_layer
+            if layer is None or layer.bounds is None:
+                return
+            if self._interaction_mode != _DESKTOP_INTERACTION_MODE_EDIT:
+                return
+            width = layer.bounds[2]
+            sizes = DESKTOP_FLET_SIZE_PRESET_ORDER
+            index = min(
+                range(len(sizes)), key=lambda i: abs(DESKTOP_FLET_SIZE_PRESETS[sizes[i]][0] - width)
+            )
+            target = min(max(index + step, 0), len(sizes) - 1)
+            if target != index:
+                await self._emit_overlay_event(
+                    {"event": "resize_preset_requested", "size_preset": sizes[target]}
+                )
+
+        def drag_area(child: Any) -> Any:
+            return ft.GestureDetector(
+                content=child,
+                drag_interval=32,
+                mouse_cursor=ft.MouseCursor.MOVE,
+                on_pan_down=start,
+                on_pan_update=move,
+                on_pan_end=end,
+                on_pan_cancel=cancel,
+            )
+
+        async def smaller(_event: Any) -> None:
+            await resize(-1)
+
+        async def larger(_event: Any) -> None:
+            await resize(1)
+
+        size_label = t_for_locale(self._locale, "settings.overlay.desktop.size.title")
+        move_label = t_for_locale(self._locale, "settings.overlay.desktop.lock.value.move")
+        self._caption_edit_controls = ft.Container(
+            top=4,
+            left=6,
+            bgcolor="#CC222226",
+            border_radius=8,
+            padding=4,
+            content=ft.Row(
+                [
+                    drag_area(
+                        ft.Container(
+                            content=ft.Row(
+                                [
+                                    ft.Icon(
+                                        ft.Icons.DRAG_INDICATOR, size=16, color=ft.Colors.WHITE
+                                    ),
+                                    ft.Text(move_label, size=12, color=ft.Colors.WHITE),
+                                ],
+                                spacing=3,
+                            ),
+                            padding=ft.Padding.symmetric(horizontal=4, vertical=6),
+                        )
+                    ),
+                    ft.IconButton(
+                        ft.Icons.REMOVE,
+                        width=24,
+                        height=24,
+                        icon_size=16,
+                        icon_color=ft.Colors.WHITE,
+                        tooltip=size_label,
+                        on_click=smaller,
+                    ),
+                    ft.IconButton(
+                        ft.Icons.ADD,
+                        width=24,
+                        height=24,
+                        icon_size=16,
+                        icon_color=ft.Colors.WHITE,
+                        tooltip=size_label,
+                        on_click=larger,
+                    ),
+                ],
+                tight=True,
+                spacing=1,
+            ),
         )
+        return ft.Stack([drag_area(content), self._caption_edit_controls])
 
     def _on_window_event(self, event: object) -> None:
         if self._closed.is_set():
