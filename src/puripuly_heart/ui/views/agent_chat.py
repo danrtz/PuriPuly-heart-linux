@@ -74,7 +74,9 @@ HISTORY_RISE = 6
 HISTORY_TRANSLATION_RISE = 4
 HISTORY_ENTER = ft.Animation(240, SCROLL_CURVE)
 HISTORY_STAGGER_S = 0.125
-HISTORY_BUBBLE_WIDTH = 380
+HISTORY_TEXT_SIZE = 20
+HISTORY_MIN_WIDTH = 280
+HISTORY_DIVIDER_WIDTH = 12
 BACK_HEIGHT = 52
 PANEL_GAP = 24
 BACK_OFFSET = BACK_HEIGHT + PANEL_GAP
@@ -474,7 +476,10 @@ class AgentChatView(ft.Row):
             auto_scroll_animation=CHAT_FOLLOW,
         )
         self._history_content = ft.Column(
-            spacing=14 - HISTORY_RISE, tight=True, on_size_change=self._history_resized
+            spacing=14 - HISTORY_RISE,
+            tight=True,
+            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+            on_size_change=self._history_resized,
         )
         self._history_list = PuriScrollView(
             content=self._history_content,
@@ -499,6 +504,33 @@ class AgentChatView(ft.Row):
         self._history_revision = 0
         self._history_panel: ft.Container | None = None
         self._history_back: ft.Container | None = None
+        self._history_width = float(LEFT_WIDTH)
+        self._history_view_width = 0.0
+        self._history_drag_origin = (0.0, float(LEFT_WIDTH))
+        self._chat_collapsed = False
+        self._history_expand = ft.IconButton(
+            ft.Icons.OPEN_IN_FULL,
+            icon_size=18,
+            on_click=self._toggle_history_chat,
+        )
+        self._left_panel = ft.Container(content=self._switcher, width=LEFT_WIDTH)
+        self._history_grip = ft.Container(
+            width=HISTORY_DIVIDER_WIDTH,
+            content=ft.GestureDetector(
+                content=ft.Container(
+                    content=ft.Container(
+                        width=3, height=42, bgcolor=COLOR_DIVIDER, border_radius=3
+                    ),
+                    alignment=ft.Alignment.CENTER,
+                    bgcolor=ft.Colors.TRANSPARENT,
+                ),
+                mouse_cursor=ft.MouseCursor.RESIZE_COLUMN,
+                drag_interval=32,
+                on_horizontal_drag_start=self._start_history_drag,
+                on_horizontal_drag_update=self._drag_history_divider,
+                visible=False,
+            ),
+        )
         self._unsubscribe_history: Callable[[], None] | None = None
         self._history_refresh_waiter: asyncio.Future[None] | None = None
         self._history_refresh_pending = False
@@ -516,7 +548,7 @@ class AgentChatView(ft.Row):
             on_change=self._input_changed,
             on_submit=self._submit,
         )
-        chat = ft.Container(
+        self._chat_panel = ft.Container(
             content=ft.Column(
                 [
                     ft.Container(
@@ -537,10 +569,11 @@ class AgentChatView(ft.Row):
             expand=True,
         )
         super().__init__(
-            controls=[ft.Container(content=self._switcher, width=LEFT_WIDTH), chat],
+            controls=[self._left_panel, self._history_grip, self._chat_panel],
             expand=True,
-            spacing=12,
+            spacing=0,
             vertical_alignment=ft.CrossAxisAlignment.STRETCH,
+            on_size_change=self._agent_view_resized,
         )
         self._render(self._snapshot)
 
@@ -872,6 +905,7 @@ class AgentChatView(ft.Row):
         if self._left_key == "history":
             self._retire_history_work()
         self._left_key = key
+        self._sync_history_width()
         content = self._left_control(view, snapshot)
         self._switcher.content = ft.Container(content=content, key=key, expand=True)
         self._acknowledge_display(view)
@@ -1185,7 +1219,13 @@ class AgentChatView(ft.Row):
         if self._history_panel is None or self._history_back is None:
             self._history_back = self._back_button(self._close_history)
             self._history_panel = self._panel(
-                [self._history_back, ft.SelectionArea(content=self._history_list, expand=True)]
+                [
+                    ft.Row(
+                        [self._history_back, self._history_expand],
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    ),
+                    ft.SelectionArea(content=self._history_list, expand=True),
+                ]
             )
             self._history_panel.padding = ft.Padding(24, 24, 24, 24 - HISTORY_RISE)
         back_text = self._history_back.content
@@ -1196,6 +1236,61 @@ class AgentChatView(ft.Row):
             self._history_limit = self._history_min_rows
         self._refresh_history(entering=True)
         return self._history_panel
+
+    def _max_history_width(self) -> float:
+        if self._history_view_width <= 0:
+            return LEFT_WIDTH
+        available = self._history_view_width - HISTORY_DIVIDER_WIDTH
+        return max(1, available - min(HISTORY_MIN_WIDTH, available * 0.35))
+
+    def _sync_history_width(self) -> None:
+        history = self._left_key == "history"
+        collapsed = history and self._chat_collapsed
+        self._chat_panel.visible = not collapsed
+        self._history_grip.visible = not collapsed
+        self._history_grip.content.visible = history and not collapsed
+        self._left_panel.expand = collapsed
+        self._left_panel.width = (
+            None
+            if collapsed
+            else (
+                min(max(self._history_width, HISTORY_MIN_WIDTH), self._max_history_width())
+                if history
+                else LEFT_WIDTH
+            )
+        )
+        self._history_expand.icon = (
+            ft.Icons.CLOSE_FULLSCREEN if collapsed else ft.Icons.OPEN_IN_FULL
+        )
+        self._history_expand.tooltip = (
+            t("agent_chat.history.show_chat", default="Show Puri AI")
+            if collapsed
+            else t("agent_chat.history.hide_chat", default="Hide Puri AI")
+        )
+
+    def _agent_view_resized(self, event: ft.LayoutSizeChangeEvent) -> None:
+        if self._history_view_width == event.width:
+            return
+        self._history_view_width = event.width
+        self._sync_history_width()
+        update_control_if_mounted(self)
+
+    def _start_history_drag(self, event: ft.DragStartEvent) -> None:
+        if event.global_position is not None and self._left_panel.width is not None:
+            self._history_drag_origin = (event.global_position.x, self._left_panel.width)
+
+    def _drag_history_divider(self, event: ft.DragUpdateEvent) -> None:
+        if event.global_position is None or self._left_key != "history":
+            return
+        x, width = self._history_drag_origin
+        self._history_width = width + event.global_position.x - x
+        self._sync_history_width()
+        update_control_if_mounted(self._left_panel)
+
+    def _toggle_history_chat(self, _event: ft.ControlEvent) -> None:
+        self._chat_collapsed = not self._chat_collapsed
+        self._sync_history_width()
+        update_control_if_mounted(self)
 
     def _refresh_history(self, *, entering: bool = False) -> None:
         if entering:
@@ -1419,11 +1514,11 @@ class AgentChatView(ft.Row):
             spacing=4,
             tight=True,
             horizontal_alignment=side,
-            width=HISTORY_BUBBLE_WIDTH,
         )
-        aligned = ft.Row(
-            [entry],
-            alignment=ft.MainAxisAlignment.END if row.mine else ft.MainAxisAlignment.START,
+        aligned = ft.Container(
+            content=entry,
+            alignment=ft.Alignment.CENTER_RIGHT if row.mine else ft.Alignment.CENTER_LEFT,
+            padding=ft.Padding.only(left=24 if row.mine else 0, right=0 if row.mine else 24),
         )
         wrapper = self._entrance_wrap(aligned, HISTORY_RISE)
         wrapper.key = row.key
@@ -1441,10 +1536,14 @@ class AgentChatView(ft.Row):
         if row.source:
             if entry.source is None:
                 entry.source = self._history_text(
-                    ft.Text(size=16, color=COLOR_DISPLAY_SOURCE), animated=False
+                    ft.Text(size=HISTORY_TEXT_SIZE, color=COLOR_DISPLAY_SOURCE), animated=False
                 )
             self._set_history_text(
-                entry.source, row.source, row.source_language, 16, COLOR_DISPLAY_SOURCE
+                entry.source,
+                row.source,
+                row.source_language,
+                HISTORY_TEXT_SIZE,
+                COLOR_DISPLAY_SOURCE,
             )
             texts.append(entry.source)
         else:
@@ -1477,7 +1576,9 @@ class AgentChatView(ft.Row):
             if control is None:
                 control = self._history_text(
                     ft.Text(
-                        body, size=20, color=COLOR_TRANS_ON if row.mine else COLOR_ON_BACKGROUND
+                        body,
+                        size=HISTORY_TEXT_SIZE,
+                        color=COLOR_TRANS_ON if row.mine else COLOR_ON_BACKGROUND,
                     ),
                     animated=True,
                 )
@@ -1487,7 +1588,7 @@ class AgentChatView(ft.Row):
                 control,
                 body,
                 target.language,
-                20,
+                HISTORY_TEXT_SIZE,
                 COLOR_TRANS_ON if row.mine else COLOR_ON_BACKGROUND,
             )
             translations[target.key] = control
@@ -1539,11 +1640,10 @@ class AgentChatView(ft.Row):
                         [
                             ft.Text(base, size=size, color=color, font_family=family),
                             ft.Text(
-                                reading,
+                                reading or " ",
                                 size=reading_size,
                                 color=color,
                                 font_family=family,
-                                height=reading_size * 1.4,
                             ),
                         ],
                         spacing=0,
@@ -1554,7 +1654,6 @@ class AgentChatView(ft.Row):
         return ft.Column(
             [ft.Row(cells, wrap=True, spacing=0, run_spacing=4) for cells in rows],
             spacing=4,
-            width=HISTORY_BUBBLE_WIDTH - 32,
             tight=True,
         )
 
@@ -1619,13 +1718,13 @@ class AgentChatView(ft.Row):
         self._history_open = True
         self._observe_history()
         self._render_left(self._snapshot)
-        update_control_if_mounted(self._switcher)
+        update_control_if_mounted(self)
 
     def _close_history(self) -> None:
         self._history_open = False
         self._stop_observing_history()
         self._render_left(self._snapshot)
-        update_control_if_mounted(self._switcher)
+        update_control_if_mounted(self)
 
     def _open_folder(self) -> None:
         if self._hooks.open_folder is not None:

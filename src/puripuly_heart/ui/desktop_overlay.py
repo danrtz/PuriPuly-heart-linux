@@ -287,7 +287,10 @@ from puripuly_heart.ui.desktop_overlay_surface.renderer import (
 from puripuly_heart.ui.desktop_overlay_surface.renderer import (
     _caption_lines_for_snapshot as _caption_lines_for_snapshot,
 )
-from puripuly_heart.ui.desktop_overlay_surface.renderer import _caption_plan_with_fitted_fonts
+from puripuly_heart.ui.desktop_overlay_surface.renderer import (
+    _caption_plan_with_fitted_fonts,
+    fit_full_caption_text,
+)
 from puripuly_heart.ui.desktop_overlay_surface.renderer import (
     _caption_slot_with_dynamic_width as _caption_slot_with_dynamic_width,
 )
@@ -2155,6 +2158,8 @@ class FletDesktopRendererWindow:
                     )
                 )
             plan = replace(plan, slots=tuple(grown_slots))
+        if self._caption_layer is not None:
+            return fit_full_caption_text(plan)
         fitted_plan = _caption_plan_with_fitted_fonts(
             plan, self._caption_font_scale_ceiling_by_region
         )

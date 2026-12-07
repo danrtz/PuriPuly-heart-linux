@@ -18,6 +18,7 @@ import pytest
 import websockets
 
 from puripuly_heart.core.overlay.bridge import OverlayBridge
+from puripuly_heart.core.overlay.furigana import japanese_readings
 from puripuly_heart.core.overlay.manifest import (
     OVERLAY_CONTRACT_VERSION,
     OVERLAY_EXECUTION_CONTRACT,
@@ -93,6 +94,37 @@ def _block(
         primary_language=primary_language,
         secondary_language=secondary_language,
         speaker_style=speaker_style,  # type: ignore[arg-type]
+    )
+
+
+def test_full_desktop_captions_fit_both_languages_with_the_same_size():
+    japanese = "日本語の文章を最後まで読みます。" * 10
+    english = ("This longer translated caption includes the whole sentence. " * 7).strip()
+    block = replace(
+        _block(
+            "synthetic",
+            channel="peer",
+            block_variant="finalized",
+            appearance_seq=1,
+            primary_text=english,
+            secondary_text=japanese,
+            secondary_enabled=True,
+            primary_language="en",
+            secondary_language="ja",
+        ),
+        secondary_ruby=japanese_readings(japanese, "ja"),
+    )
+    plan = desktop_overlay.fit_full_caption_text(
+        desktop_overlay.build_desktop_caption_plan(
+            OverlayPresentationSnapshot(blocks=[block]), window_width=1344, window_height=336
+        )
+    )
+    first, second = plan.lines
+    assert {first.text, second.text} == {english, japanese}
+    assert first.show_full_text and second.show_full_text
+    assert first.font_size == second.font_size > 12
+    assert plan.primary_region_height + plan.secondary_region_height <= (
+        plan.slot_height - 2 * plan.padding_vertical
     )
 
 

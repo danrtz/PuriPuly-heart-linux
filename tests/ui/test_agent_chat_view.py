@@ -140,7 +140,8 @@ def zone(panel):
 
 
 def back(panel):
-    return panel.content.controls[0]
+    header = panel.content.controls[0]
+    return header.controls[0] if isinstance(header, ft.Row) else header
 
 
 def texts(control):
@@ -1187,6 +1188,41 @@ def test_history_back_label_follows_current_locale_and_drops_stale_hover():
     back(left(view)).on_click(None)
     view._open_history()
     assert back(left(view)).content.color == agent_chat.COLOR_SECONDARY
+
+
+def test_history_can_widen_and_hide_chat_without_losing_bilingual_turns():
+    history = ConversationHistory()
+    source = "日本語の文章です。" * 30
+    translation = ("This is the corresponding English translation. " * 25).strip()
+    history.append_conversation_record(
+        source="Listen",
+        channel="peer",
+        utterance_id="synthetic",
+        source_text=source,
+        translated_text=translation,
+        source_language="ja",
+        target_language="en",
+        peer_caption_revision=1,
+    )
+    view = AgentChatView(Owner(snapshot()), AgentChatHooks(conversation_history=history))
+    view._open_history()
+    view.on_size_change(SimpleNamespace(width=1400))
+    view._start_history_drag(SimpleNamespace(global_position=ft.Offset(490, 0)))
+    view._drag_history_divider(SimpleNamespace(global_position=ft.Offset(730, 0)))
+    assert view._left_panel.width == 731
+
+    view._history_expand.on_click(None)
+    assert not view._chat_panel.visible
+    assert view._left_panel.expand and view._left_panel.width is None
+    source_control, translated_control, _timestamp = agent_chat._texts(view._history_content)
+    assert source_control.size == translated_control.size
+    assert source_control.value == source
+    assert translated_control.value == translation
+    assert source_control.max_lines is translated_control.max_lines is None
+
+    view._history_expand.on_click(None)
+    assert view._chat_panel.visible
+    assert view._left_panel.width == 731
 
 
 @pytest.mark.asyncio

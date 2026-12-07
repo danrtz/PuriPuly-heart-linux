@@ -1112,6 +1112,7 @@ class SettingsApplicationOwner:
         strict_persistence_errors: bool = False,
         reload_settings_view: bool = True,
         provider_plan: ProviderRuntimeApplyPlan | None = None,
+        desktop_baseline: AppSettingsVNext | None = None,
     ) -> bool:
         baseline = self.settings.projection_snapshot or self.settings.canonical
         runtime_flags = (
@@ -1127,6 +1128,7 @@ class SettingsApplicationOwner:
             transition = await self.runtime_effects.prepare(
                 self.settings.canonical,
                 next_settings,
+                desktop_baseline=desktop_baseline,
             )
             self.runtime_effects.activate_before_persist(transition)
             if persist:
@@ -1554,11 +1556,20 @@ class SettingsApplicationOwner:
                 self.projection.render(current, preserve_custom_vocab_draft=True)
             self.sync_ui()
 
+        async def apply_overlay(settings: object, reload_settings_view: bool) -> None:
+            await self.apply_direct(
+                settings,
+                persist=False,
+                strict_runtime_errors=True,
+                reload_settings_view=reload_settings_view,
+                desktop_baseline=base_settings,
+            )
+
         runtime_apply = (
             NoopRuntimeApply()
             if has_out_of_scope_draft
             else OverlayOscOutputRuntimeApplyAdapter(
-                apply_settings=apply_notice if notice_only else self._apply_runtime_effect,
+                apply_settings=apply_notice if notice_only else apply_overlay,
                 settings=committed_settings,
             )
         )
@@ -1584,6 +1595,7 @@ class SettingsApplicationOwner:
                     next_settings,
                     strict_runtime_errors=True,
                     strict_persistence_errors=True,
+                    desktop_baseline=base_settings,
                 )
             except StrictSettingsSaveFailed as exc:
                 await self._resync_committed_runtime(
