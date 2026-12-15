@@ -38,6 +38,7 @@ from puripuly_heart.core.overlay.reply_context import (
     japanese_tip,
     matches_script,
     mood,
+    reply_style,
     starter,
     unconfirmed_time,
 )
@@ -634,3 +635,59 @@ async def test_personal_question_excludes_reversed_english_gloss():
     model._lines = lines
     rows = await model.generate([("peer", "休みの日は何してる？")], "ja", "en")
     assert [row.meaning for row in rows] == ["I play guitar.", "You?"]
+
+
+@pytest.mark.parametrize(
+    ("text", "tone"),
+    [
+        ("ごめん、待たせちゃった", "apology"),
+        ("一緒に遊ばない？", "invitation"),
+        ("その子とは遊ばない", "neutral"),
+        ("試験に受かったよ！", "milestone"),
+        ("試験に受かった？", "neutral"),
+        ("座ってもいいですか？", "permission"),
+        ("この夕焼け、綺麗だね", "shared"),
+        ("今日は疲れちゃった", "tired"),
+        ("疲れたら言ってね", "neutral"),
+        ("電車が遅れてる", "neutral"),
+        ("Me voy, hasta mañana.", "farewell"),
+        ("不好意思，我来晚了。", "apology"),
+        ("늦어서 미안해", "apology"),
+        ("J’ai enfin réussi !", "milestone"),
+    ],
+)
+def test_spoken_intent(text, tone):
+    assert mood(text) == tone
+
+
+def test_register_only_carries_between_short_turns_of_identified_speaker():
+    previous = ("peer1", "よろしくお願いします")
+    assert reply_style([previous, ("me", "Hello"), ("peer1", "また今度")], "auto") == "polite"
+    assert reply_style([previous, ("peer2", "また今度")], "auto") == "auto"
+    assert reply_style([previous, ("peer1", "また今度だね")], "auto") == "auto"
+    assert reply_style([("peer", previous[1]), ("peer", "また今度")], "auto") == "auto"
+    assert reply_style([previous, ("peer1", "また今度")], "playful") == "playful"
+
+
+async def test_register_and_modesty_are_choices():
+    model = LocalReplyModel()
+    choices = await model.generate([("peer", "日本語上手だね！")], "ja", "en")
+    assert "まだまだだけどね" in choices[0].text
+    assert any("まだまだ" not in x.text for x in choices)
+    formal = await model.generate([("peer1", "日本語お上手ですね")], "ja", "en")
+    assert formal and "ございます" in formal[0].text
+    assert not starter("明日一緒に遊ばない？", "ja", "es", "auto")
+    assert "何時" not in starter("明日三時に一緒に遊ばない？", "ja", "en", "auto")
+
+
+async def test_exit_is_not_an_interview():
+    model = LocalReplyModel()
+
+    async def lines(system, body, limit, **kwargs):
+        assert "No questions" in system
+        yield "¿Y mañana qué hacemos?|What shall we do tomorrow?"
+        yield "Descansa, nos vemos.|Sleep well, see you."
+
+    model._lines = lines
+    rows = await model.generate([("peer", "Hasta mañana.")], "es", "en")
+    assert [r.text for r in rows] == ["Descansa, nos vemos."]

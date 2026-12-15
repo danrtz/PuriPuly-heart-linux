@@ -147,6 +147,8 @@ def distinct(
 ) -> bool:
     if _close(row.text, source) or _close(row.meaning, translation):
         return False
+    if any(is_question(item) for item in others) and re.search(r"[?？؟]", row.text + row.meaning):
+        return False
     if any(
         _close(row.text, part)
         for item in others
@@ -155,8 +157,6 @@ def distinct(
     ):
         return False
     if is_question(row):
-        if any(is_question(x) for x in others):
-            return False
         if any(_close(row.text, part) for part in re.split(r"[。？！?!]", source) if len(part) > 2):
             return False
         if re.search(r"何時|なんじ|what time", source, re.I) and re.search(
@@ -187,7 +187,7 @@ _MOODS = (
     ),
     (
         "farewell",
-        r"(?:もう寝る|そろそろ(?:寝|落ち|抜け)|おやすみ|good night|gotta go|잘 자|晚安|bonne nuit|buenas noches)[^？?]{0,8}$",
+        r"(?:もう寝る|そろそろ(?:寝|落ち|抜け)|おやすみ|good night|gotta go|잘 자|晚安|bonne nuit|buenas noches|bonne soirée|hasta mañana|またね|お先に失礼|잘자|明天见)[^？?]{0,8}$",
     ),
     (
         "support",
@@ -199,11 +199,35 @@ _MOODS = (
     ),
     (
         "compliment",
-        r"(?:日本語|英語|韓国語|中国語|歌|発音|話し方).{0,8}(?:上手|うまい|上手い|うまっ|すごい)|(?:アバター|アバタ|服|衣装|髪型|声|ワールド|絵).{0,12}(?:かわい|可愛|素敵|いいね|似合|かっこい)|(?:cute|nice|great) (?:avatar|outfit|voice)",
+        r"(?:日本語|英語|韓国語|中国語|歌|発音|話し方).{0,8}(?:上手|うまい|上手い|うまっ|すごい)(?!になり|くなり)|(?:アバター|アバタ|服|衣装|髪型|声|絵).{0,12}(?:かわい|可愛|素敵|いいね|似合|かっこい)|(?:cute|nice|great) (?:avatar|outfit|voice)",
     ),
     (
         "frustration",
         r"(?:落ちた|クラッシュ|失敗|負けた|壊れた|最悪|ミスった|crashed|broke again).{0,12}(?:最高|さすが|笑|[wｗ]{2,}|great|lol)",
+    ),
+    (
+        "tired",
+        r"疲れ(?:た|ちゃった|ました)(?!ら|人|時)|眠くなってきた|i.m (?:so |a bit )?(?:tired|worn out|exhausted)|好累|피곤해|estoy cansad[oa]|je suis (?:crevé|fatigué)",
+    ),
+    (
+        "apology",
+        r"お待たせ|(?:ごめん|すまん|すみません|申し訳).{0,10}(?:待たせ|遅れ)|(?:遅れ|待たせ).{0,10}(?:ごめん|すみません|申し訳)|sorry (?:for being|i.m) late|来晚了|늦어서 미안|désolé.{0,8}retard|perdón por (?:el retraso|llegar tarde)",
+    ),
+    (
+        "permission",
+        r"(?:ても|でも)(?:いい|よろしい)(?:です)?か|would you mind if|is it (?:okay|ok) if|可以.{0,8}吗|해도 돼",
+    ),
+    (
+        "milestone",
+        r"(?:受かった|優勝した|合格した|クリアできた|やっと.{1,10}できた)(?:よ|んだ|ぞ|わ|ね|んです)?[!！。ー～〜]*$|(?:finally (?:passed|won|finished)|enfin réussi|por fin (?:aprobé|gané)|终于.{1,8}(?:成功|通过)了|드디어.{1,8}했어)[^?？]*$",
+    ),
+    (
+        "invitation",
+        r"^(?!.*デート).*(?:遊ばない[？?]|遊びませんか|一緒に.{0,10}(?:遊ばない|行かない|行こう|しない|どう)(?:[？?！!。～〜]|$))|\b(?:do you want to|wanna) (?:play|hang out)|一起.{1,8}吗|같이.{1,8}래",
+    ),
+    (
+        "shared",
+        r"(?:綺麗|きれい|すごい|いい景色|美味しい|楽しかった|かわいい)(?:だ|だった|よ|だよ|かった|です)?ね[～〜！!。]*$",
     ),
     (
         "formal",
@@ -233,7 +257,6 @@ _QUICK = {
         "flirt": "まずは友達からがいいな|I’d rather start as friends.",
         "banter": "そう来たか！|Oh, so that's how it is!",
         "thanks": "こちらこそ、ありがとうございます|Thank you as well.",
-        "invite": "ちょっと考えてもいい？|Can I think about it?",
         "schedule": "予定を確認してみるね|Let me check my schedule.",
         "greeting": "こんにちは！|Hi there!",
     },
@@ -264,8 +287,21 @@ _QUICK = {
 
 def japanese_register(source: str, style: str) -> bool:
     return style == "polite" or bool(
-        re.search(r"です|ます|ました|ません|ください|でしょう|ございます", source)
+        re.search(
+            r"です|ます|ました|ません|ください|でしょう|ございます|でした|いただき|失礼します|申し訳",
+            source,
+        )
     )
+
+
+def reply_style(turns: list[tuple[str, str]], style: str) -> str:
+    speaker, source = turns[-1]
+    if style != "auto" or not re.fullmatch(r"peer\d+", speaker) or len(source) > 18:
+        return style
+    if re.search(r"だよ|だね|じゃん|だろ|ちゃった|だな|だっけ|だぞ|しよう|っす|[笑ｗ]", source):
+        return style
+    previous = next((text for who, text in reversed(turns[-5:-1]) if who == speaker), "")
+    return "polite" if japanese_register(previous, style) else style
 
 
 def japanese_responses(source: str, tone: str, style: str, previous: str) -> str:
@@ -280,10 +316,12 @@ def japanese_responses(source: str, tone: str, style: str, previous: str) -> str
             r"あの|あいつ|彼|この人|さん|ちゃん|くん|なりたい|なり方|上手に|ですか|[？?]", source
         )
     ):
+        if style == "brief":
+            return "ありがとうございます！|Thank you!" if polite else "ありがとう！|Thanks!"
         return (
-            "ありがとうございます。励みになります|Thank you. That's encouraging."
+            "ありがとうございます。励みになります|Thank you. That's encouraging.\nまだまだですが、嬉しいです|I still have a lot to learn, but I’m glad."
             if polite
-            else "ありがとう、うれしい！|Thanks, that makes me happy!\nそう言ってもらえると励みになるよ|That's encouraging to hear."
+            else "ありがとう！まだまだだけどね|Thanks! I've still got a ways to go, though.\nえ、本当？ありがとう！|Oh, really? Thanks!\nそう言ってもらえると嬉しいな|I'm glad to hear you say that."
         )
     if tone == "space":
         return (
@@ -343,6 +381,50 @@ def starter(source: str, reply: str, meaning: str, style: str) -> str:
     scene = mood(source)
     if reply == "ja":
         polite = japanese_register(source, style)
+        if scene == "apology" and re.search(r"ごめん|すみません|すまん|申し訳|お待たせ", source):
+            return (
+                "いえいえ、大丈夫ですよ|No worries at all."
+                if polite
+                else "全然、気にしないで！|No worries at all!"
+            )
+        if scene == "shared" and re.search(r"景色|夕焼け|夜景|空|海|星|眺め|風景|ワールド", source):
+            return (
+                "ずっと見ていたくなりますね|I could look at this all day."
+                if polite
+                else "ずっと見てられるね|I could look at this all day."
+            )
+        if scene == "tired" and not re.search(r"[?？]|疲れたら|疲れたけど", source):
+            return (
+                "お疲れさまです|Sounds like a long day."
+                if polite
+                else "そっか、お疲れさま|Sounds like a long day."
+            )
+        if scene == "milestone":
+            return (
+                "おめでとうございます！|Congratulations!"
+                if polite
+                else "やったね、おめでとう！|You did it! Congrats!"
+            )
+        if scene == "farewell":
+            if re.search(r"寝る|おやすみ", source):
+                return (
+                    "おやすみなさい、また今度！|Good night, see you next time!"
+                    if polite
+                    else "うん、おやすみ！|Alright, sleep well!"
+                )
+            return (
+                "またお話ししましょう！|Let's chat again sometime!"
+                if polite
+                else "うん、また遊ぼうね！|Yeah, let's hang out again!"
+            )
+        if scene == "invitation" and not re.search(r"デート|付き合", source):
+            if polite:
+                return "誘ってくれてありがとうございます|Thanks for inviting me."
+            if re.search(r"明日|週末|今夜|今晩|土曜|日曜", source) and not re.search(
+                r"時|ころ|ごろ|朝|昼|夕方|くらい", source
+            ):
+                return "いいね、何時ごろ？|Sounds good, around what time?"
+            return "誘ってくれてありがとう！|Thanks for inviting me!"
         if scene == "compliment" and re.search(r"その|君の|あなたの", source):
             return (
                 "ありがとうございます！|Thank you!"
@@ -387,10 +469,6 @@ def starter(source: str, reply: str, meaning: str, style: str) -> str:
         r"何時(?:が|に|から|なら)|いつがいい|都合.+いい", source
     ):
         scene = "schedule"
-    elif not japanese_register(source, style) and re.search(
-        r"一緒に.+(?:ない|どう)|遊ばない", source
-    ):
-        scene = "invite"
     elif scene == "flirt" and not re.search(
         r"(?:二人で|デートし|デートに).{0,8}(?:ない[？?]|行こう|どう[？?])", source
     ):
