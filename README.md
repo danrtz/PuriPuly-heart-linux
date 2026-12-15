@@ -9,6 +9,7 @@
 <p align="center">
   <a href="docs/Linux.md"><strong>Linux install guide</strong></a> ·
   <a href="docs/Linux.md#first-use">First use</a> ·
+  <a href="#conversation-assist">Conversation Assist</a> ·
   <a href="https://github.com/danrtz/PuriPuly-heart-linux/issues">Report a Linux issue</a>
 </p>
 
@@ -22,6 +23,20 @@ This independent Linux fork tracks **2.14.0** at [`c31b9068`](https://github.com
 - **Local translation** runs on CPU or Vulkan with Gemma. Once the models are downloaded, you can use local speech recognition and translation without a cloud account.
 - **Cloud options** include Gemini 4 Live Translate. Provider accounts, API keys and usage charges may apply.
 - **Reading guides** add Japanese furigana, Korean romanization or Mandarin pinyin to captions and conversation history. Choose languages in **Settings → Overlay → Reading Guides**. The separate [Japanese Furigana option](docs/Furigana.md) remains available for existing Linux setups.
+
+## Conversation Assist
+
+Want to answer someone in their language? Conversation Assist shows up to three suggested replies under their translated caption on desktop or in VR. Each reply includes a meaning in your language and a pronunciation guide where available. You decide what to say. PuriPuly never reads suggestions aloud or sends them to the VRChat chatbox.
+
+![Desktop example with synthetic dialogue. A player invites you to play together. Three Japanese replies appear with kana readings and English meanings.](docs/images/conversation-assist.png)
+
+1. Download **Gemma 4 E4B** after [installing the Linux app](docs/Linux.md#install). [Conversation Assist](docs/Linux.md#conversation-assist) needs the bundled CPU runtime. Assist uses a separate low-priority CPU process that pauses during translation.
+2. Set the other person's spoken language explicitly and choose your language for the translation. For the example above, choose **Japanese → English**.
+3. Turn on **Show Translation** and **Conversation Assist** in **Settings → Overlay**. Enable **LISTEN**, **TRANS** and **CAPTIONS** on the dashboard.
+
+Open **Reply profile → Customize** in the desktop app to set your interests, tone and language level. After a conversation turn, select a recent suggestion and choose **Explain**. In **Adaptive** mode, **Easier** and **Harder** adjust the difficulty for that language during the session.
+
+Assist is off by default. It uses recent dialogue and runs locally, even if you use a cloud provider for translation. Optional interests are saved in plain text on your device. Some common replies are presets. Generated replies can misread the tone or suggest plans you never agreed to, so check the meaning before speaking.
 
 ## On Linux
 
@@ -49,7 +64,7 @@ For bilingual captions, turn on **Settings → Overlay → Show Peer Original**.
 
 ## Compatibility
 
-VR captions have been confirmed on a physical headset with an earlier Linux build. The 2.14.0 check used a simulated Monado headset. The desktop client uses standard Flet scrolling. The SteamVR photo translation interface and downloadable CUDA runtimes remain Windows-specific. See [Linux support and testing](docs/Linux.md#feature-and-validation-status).
+VR captions have been confirmed on a physical headset with an earlier Linux build. The 2.14.0 check used a simulated Monado headset. Conversation Assist has been tested on desktop and in the OpenXR renderer. Its reply cards still need a physical headset test. The desktop client uses standard Flet scrolling. The SteamVR photo translation interface and downloadable CUDA runtimes remain Windows-specific. See [Linux support and testing](docs/Linux.md#feature-and-validation-status).
 
 ## Credits and license
 
