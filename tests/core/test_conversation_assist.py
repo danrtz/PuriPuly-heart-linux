@@ -34,7 +34,9 @@ from puripuly_heart.core.overlay.presenter import OverlayPresenter
 from puripuly_heart.core.overlay.protocol import OverlayPresentationSnapshot, ReplyOption
 from puripuly_heart.core.overlay.reply_context import (
     ReplyMemory,
+    conversation_mood,
     distinct,
+    focused_dialogue,
     japanese_tip,
     matches_script,
     mood,
@@ -43,6 +45,8 @@ from puripuly_heart.core.overlay.reply_context import (
     unconfirmed_time,
 )
 from puripuly_heart.core.overlay.sink import (
+    PeerCaptionLineage,
+    PeerCaptionRevision,
     SelfActiveUpdate,
     SelfTranscriptFinal,
     TranslationFinal,
@@ -925,3 +929,153 @@ async def test_alternatives_for_a_statement_add_something_new():
         rows,
         "友達とけんかしちゃった",
     )
+
+
+@pytest.mark.parametrize(
+    ("before", "reaction"),
+    [
+        ("ゲームが落ちた", "最高だね。"),
+        ("It crashed", "Just great."),
+        ("또 튕겼어", "완전 좋네 ㅋㅋ"),
+        ("又掉线了", "真棒啊"),
+        ("Se cayó otra vez", "¡Genial!"),
+        ("Ça a encore planté", "Super…"),
+    ],
+)
+def test_irony_requires_adjacent_same_speaker_evidence(before, reaction):
+    assert conversation_mood([("peer1", before), ("peer1", reaction)]) == "frustration"
+    for first, last in [("peer1", "peer2"), ("peer", "peer"), ("me", "peer1")]:
+        assert conversation_mood([(first, before), (last, reaction)]) != "frustration"
+
+
+def test_positive_ambiguous_and_sensitive_reactions():
+    now = ("peer1", "最高だね！")
+    assert conversation_mood([("peer1", "試験受かったよ"), now]) == "milestone"
+    assert conversation_mood([("peer1", "クラッシュしたけど直った"), now]) != "frustration"
+    assert conversation_mood([("peer1", "また落ちた"), ("peer2", "水族館だよ"), now]) == "ambiguous"
+    assert (
+        conversation_mood([("peer1", "今日は落ち込んでる"), ("peer1", "まあいいけどね笑")])
+        == "support"
+    )
+    assert (
+        conversation_mood([("peer1", "今日は落ち込んでる"), ("peer1", "からかわないで")])
+        == "boundary"
+    )
+    assert conversation_mood([("peer1", "アップデートみたい")]) == "neutral"
+
+
+def test_other_speaker_is_excluded_unless_the_topic_links_them():
+    history = [
+        ("me", "I like making games."),
+        ("peer1", "I build worlds."),
+        ("peer2", "I prefer horror."),
+    ]
+    assert focused_dialogue(history + [("peer1", "Where should we go?")])[:-1] == history[:2]
+    assert focused_dialogue(history + [("peer1", "What kind of horror?")])[:-1] == history
+    assert focused_dialogue(history + [("peer1", "Fantastic!")]) == [("peer1", "Fantastic!")]
+
+
+async def test_requests_for_register_do_not_change_settings_or_bleed_to_others():
+    model = LocalReplyModel()
+    request = ("peer1", "敬語じゃなくていいよ")
+    test = ("peer1", "日本語がお上手ですね")
+    opts = await model.generate([request, ("peer2", "敬語でお願いします"), test], "ja", "en")
+    assert "まだまだだけどね" in opts[0].text
+    formal = await model.generate([request, ("peer1", "敬語でお願いします"), test], "ja", "en")
+    assert "ございます" in formal[0].text
+    assert model.preferences.style == "auto"
+    assert reply_style([request, ("peer2", "明日")], "auto") == "auto"
+    assert reply_style([("peer", "タメ口でいいよ"), ("peer", "明日")], "auto") == "auto"
+    assert reply_style([request, test], "polite") == "polite"
+    assert (
+        reply_style([("peer1", "「敬語でお願いします」と言った"), ("peer1", "明日")], "auto")
+        != "casual"
+    )
+
+
+async def test_comment_about_others_is_not_a_flirt_or_a_compliment_to_me():
+    model = LocalReplyModel()
+
+    async def lines(system, body, limit, **kwargs):
+        assert "someone ELSE" in system
+        yield "ありがとう！|Thank you!"
+        yield "仲がいいね|They get along well."
+
+    model._lines = lines
+    rows = await model.generate(
+        [("peer1", "あの二人さ"), ("peer1", "デートみたいだね")], "ja", "en"
+    )
+    assert rows and "仲よさそう" in rows[0].text
+    assert not any("照れ" in r.text for r in rows)
+    rows = await model.generate([("peer1", "あの人、日本語が上手だね")], "ja", "en")
+    assert [r.text for r in rows] == ["仲がいいね"]
+    assert conversation_mood([("peer1", "あの人、日本語が上手だね")]) == "observer"
+    assert conversation_mood([("peer1", "あの二人さ"), ("peer2", "デートみたいだね")]) == "flirt"
+
+
+async def test_correction_removes_wrong_speakers_cards_and_cancels_pending_generation():
+    model = StreamingModel()
+    assist = ConversationAssist(AsyncMock(), model)
+
+    def identified(who):
+        return SpeakerAssignment(
+            SpeakerAttribution("identified", SpeakerKey("test", "room", who), "test", "room")
+        )
+
+    try:
+        event = replace(peer(1, "遊びませんか？"), speaker_assignment=identified("one"))
+        assist.observe(event)
+        await asyncio.wait_for(model.started.wait(), 2)
+        assert assist.options_for(event.utterance_id)
+        old = assist._job
+        correction = replace(
+            event,
+            speaker_assignment=identified("two"),
+            peer_lineage_revision=PeerCaptionRevision(
+                lineage=PeerCaptionLineage(object()), attribution_only=True
+            ),
+        )
+        assist.observe(correction)
+        await asyncio.gather(old, return_exceptions=True)
+        assert not assist.options_for(event.utterance_id)
+        assert not assist.examples() and len(model.requests) == 1
+    finally:
+        await assist.close()
+
+
+def test_authorship_and_future_commitments_arent_invented():
+    assert not _parse("自分で作ったんだ|Made it myself.\nまた連絡するね|I'll message you.", "ja")
+
+
+async def test_short_hesitation_after_space_does_not_cross_speakers_or_stall_new_questions():
+    model = LocalReplyModel()
+    model._lines = Mock(side_effect=AssertionError("unexpected inference"))
+    previous = [("peer1", "今日は一人でいたい"), ("peer2", "いいよ")]
+    assert not await model.generate(previous + [("peer1", "ちょっとね…")], "ja", "en")
+    assert conversation_mood(previous + [("peer2", "ちょっとね…")]) != "listening"
+    assert conversation_mood(previous + [("peer1", "今から遊ばない？")]) == "invitation"
+    assert (
+        conversation_mood(
+            [("peer", "今日は一人でいたい"), ("peer2", "いいよ"), ("peer", "ちょっとね…")]
+        )
+        != "listening"
+    )
+
+
+async def test_third_party_credit_is_preserved_and_romanization_is_not_a_gloss():
+    model = LocalReplyModel()
+    rows = await model.generate(
+        [("me", "My friend designed this."), ("peer", "すごいね！")], "ja", "en"
+    )
+    assert rows and all("myself" not in row.meaning for row in rows)
+    assert not _parse("そうなの？|Sou na no? / Really?", "ja")
+
+
+async def test_mild_affection_is_not_a_commitment():
+    model = LocalReplyModel()
+    history = [("peer1", "一緒にいると落ち着く"), ("peer1", "なんか照れるね")]
+    rows = await model.generate(history, "ja", "en")
+    assert len(rows) == 2 and "嬉しい" in rows[0].text
+    assert all("好き" not in row.text for row in rows)
+    assert conversation_mood([history[0], ("peer2", history[1][1])]) != "warm"
+    assert conversation_mood([history[0], ("peer1", "もうやめてください")]) == "boundary"
