@@ -47,7 +47,7 @@ To rebuild native components separately:
 scripts/linux/build-native.sh
 ```
 
-GPU ASR uses `transcribe.cpp` revision `009bcf1ce218f8fd5be88ee255ce456bce246610` with Vulkan. The script disables its automatic system BLAS dependency because the upstream Rust bindings do not link that optional library correctly on Linux. Vulkan acceleration remains enabled. Upstream dynamic-backend DLL packaging is enabled only on Windows; the Linux worker retains its statically linked inference backend.
+GPU ASR uses `transcribe.cpp` revision `fcdf11ce393741db1bf7a84c9d3b6d74c6684866` with Vulkan. The script disables its automatic system BLAS dependency because the upstream Rust bindings do not link that optional library correctly on Linux. Vulkan acceleration remains enabled. Upstream dynamic-backend DLL packaging is enabled only on Windows; the Linux worker retains its statically linked inference backend.
 
 Local translation uses official llama.cpp **b12774**, matching the upstream runtime pin, Linux CPU and Vulkan archives. Download sizes and SHA-256 digests are pinned and checked before extraction. The preparation command can also run independently:
 
@@ -55,7 +55,7 @@ Local translation uses official llama.cpp **b12774**, matching the upstream runt
 .venv/bin/python -m puripuly_heart.release_evidence.linux_managed_gemma_distribution
 ```
 
-Runtime files are staged under `build/asr_worker`, `build/desktop`, `build/overlay` and `build/llama.cpp/llama.cpp-b12774`. Neither Windows executables nor Wine are used by the Linux application.
+Runtime files are staged under `build/asr_worker`, `build/kanaria_asr_worker`, `build/desktop`, `build/overlay` and `build/llama.cpp/llama.cpp-b12774`. Neither Windows executables nor Wine are used by the Linux application.
 
 ## First use
 
@@ -210,7 +210,7 @@ The user confirmed that VR mode worked in their installed Linux build. The updat
 
 The final Linux validation passed 13,038 Python tests (150 skipped), 347 native overlay tests (5 ignored), 16 native ASR tests and 260 Agent Relay tests. The GUI launched with isolated settings, and the paged history displayed Japanese readings on generated captions. Local Qwen Vulkan probes passed on both channels, and the pinned llama.cpp CPU and Vulkan builds both completed local Gemma translation. No live capture, VRChat OSC, cloud inference, or physical headset testing was used for this update.
 
-## Latest upstream sync and HiDPI captions
+## HiDPI captions in 2.13.0
 
 The sync brings in the 27 upstream commits from `a750859f` to `e28ac7f5`. These include a second spoken language for Self recognition, translation prompt and recovery changes, new bundled Noto fonts for captions, and Windows SteamVR diagnostics and troubleshooting. Linux VR captions continue to use OpenXR. Pango uses the bundled Noto fonts alongside system fallback fonts.
 
