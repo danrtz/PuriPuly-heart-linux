@@ -140,24 +140,44 @@ _COMPOUNDS = {
         "がかり",
         frozenset("受付 案内 管理 担当 会計 出納 福祉 保護 企画 予約 整理 道路 連絡 広報".split()),
     ),
+    "菓子": ("がし", {"和", "洋", "駄", "生", "焼き", "干", "水", "茶", "綿", "砂糖"}),
+    "布団": ("ぶとん", {"羽毛", "敷き", "掛け", "座", "毛", "肌"}),
+    "袋": ("ぶくろ", {"紙", "ゴミ", "ごみ", "レジ", "ビニール", "手", "福", "買い物"}),
+    "本": ("ぼん", {"単行", "文庫"}),
     "時計": ("どけい", {"腕", "置き", "掛け", "目覚まし", "砂", "懐中"}),
 }
 
 
+_FAMILY = {
+    "母": "かあ",
+    "父": "とう",
+    "兄": "にい",
+    "姉": "ねえ",
+    "祖父": "じい",
+    "祖母": "ばあ",
+    "叔父": "おじ",
+    "伯父": "おじ",
+    "叔母": "おば",
+    "伯母": "おば",
+}
 _WEEKDAY = dict(zip("月火水木金土日", "げつ か すい もく きん ど にち".split(), strict=True))
 _PERSON = re.compile(
     r"(?:(?:会員|学生|受験生|初心者|参加者|利用者|初めて|希望|検討中|在住|出身|対象|登録済み|"
     r"未登録|参加|会社員|外国人|日本人|読者|ファン|経験者|未経験|同伴者|たくさん|多く|歳|"
-    r"お(?:持ち|住ま?い|探し|考え|困り|越し|好み|勤め|悩み|求め|使い|申込み)|"
+    r"はじめて|未成年|在学中|在勤|在籍|お年寄り|お子様連れ|以上|以下|以外|まだ|苦手|ネイティブ|お(?:持ち|住ま?い|探し|考え|困り|越し|好み|勤め|悩み|求め|使い|申込み)|"
     r"ご(?:覧|存じ|存知|利用|希望|参加|検討中|来場|予約|登録|入会|購入|興味))の|"
     r"好きな|苦手な|得意な|必要な|興味がある|お持ちでない|お持ちで無い|お越しになった|"
-    r"された|いただいた|くださった|経験がない|お好きな|さまざまな|様々な)$"
+    r"されている|している|くださる|おられる|いらっしゃる|された|いただいた|くださった|経験がない|お好きな|さまざまな|様々な)$"
+)
+_PERSON_AFTER = re.compile(
+    r"を募集|募集中|は(?:ぜひ|是非|お気軽|ご相談)|の(?:ご参加|ご応募|応募)|限定|大歓迎|"
+    r"が(?:多く|いらっしゃ|おられ)|も多数|でも安心|に(?:限り|お勧め|おすすめ|オススメ)"
 )
 _COMPARISON = re.compile(
     r"が(?:いい|良|よい|早|速|安|高|大き|小さ|強|弱|好き|楽|便利|簡単|まし|マシ|得|上手|安全|面白|正しい|近い|遠い|適切|優れ)"
 )
 _DURATION = re.compile(
-    r"中|あたり|当たり|ごと|につき|平均|目|だけ|かけ|に?[一二三四五六七八九十何０-９0-9]+回"
+    r"中|あたり|当たり|ごと|につき|平均|目|だけ|かけ|券|過ご|に?[一二三四五六七八九十何０-９0-9]+(?:回|本|時間|分|枚|杯)"
 )
 _WEEK_RANGE = re.compile(
     r"(?<![〇零一二三四五六七八九十百千万億兆\d])[月火水木金土日][〜～][月火水木金土日]"
@@ -166,10 +186,19 @@ _WEEK_RANGE = re.compile(
 
 def _contextual(text: str, start: int, base: str, reading: str, previous: str) -> str:
     end = start + len(base)
+    if base in _FAMILY and text.startswith(("さん", "ちゃん", "さま", "様"), end):
+        kin = _FAMILY[base]
+        return kin.removeprefix("お") if previous == "お" else kin
+    if base == "家" and previous == "お" and not text.startswith(("騒動", "芸", "柄"), end):
+        return "うち"
+    if base == "御" and text.startswith("社", end):
+        return "おん"
+    if base == "明後日":
+        return "あさって"
     if (
         base == "方"
         and reading == "ほう"
-        and _PERSON.search(text, max(0, start - 12), start)
+        and (_PERSON.search(text, max(0, start - 12), start) or _PERSON_AFTER.match(text, end))
         and not _COMPARISON.match(text, end)
     ):
         return "かた"
@@ -184,6 +213,15 @@ def _contextual(text: str, start: int, base: str, reading: str, previous: str) -
             or (start >= 2 and _WEEK_RANGE.fullmatch(text, start - 2, end))
         ):
             return _WEEKDAY[base]
+    if (
+        base == "中"
+        and previous == "年"
+        and re.search(
+            r"(?<![一二三四五六七八九十百千万〇０-９0-9])[一１1]年$",
+            text[max(0, start - 3) : start],
+        )
+    ):
+        return "じゅう"
     if base == "年中" and previous in {"１", "1", "一"}:
         return "ねんじゅう"
     if base == "御" and text.startswith("礼", end):
@@ -308,7 +346,9 @@ def adjusted_tokens(
     for start, base, reading in tokens:
         if start < end:
             continue
-        if start in numbers and not (
+        if base == "一昨" and text.startswith("日", start + 2) and start + 3 in boundaries:
+            base, reading = "一昨日", "おととい"
+        elif start in numbers and not (
             (base == "十分" and reading == "じゅうぶん")
             or (base == "五月" and reading == "さつき")
             or text.startswith(("さん", "様", "君", "氏"), start + len(numbers[start][0]))
