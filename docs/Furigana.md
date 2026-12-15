@@ -49,3 +49,11 @@ Run `python scripts/train_reading_guides.py /path/to/inputs` from the repository
 - [train.sent](https://raw.githubusercontent.com/kakaobrain/g2pM/master/data/train.sent) `6029a6881e97e79163d0e66879e8c47eb83b6a4e208b3f5622ed2029a160dc39`
 - [train.lb](https://raw.githubusercontent.com/kakaobrain/g2pM/master/data/train.lb) `4476a4cf96046f41e1d826318322f583f39c88fd141604135c6484e36f63c616`
 - [korean.jsonl](https://kaikki.org/dictionary/Korean/kaikki.org-dictionary-Korean.jsonl) `c160b1dadd49b14109c2c1a29a616cc44064a738f91d2b98c1cdf457b90fde7f`
+
+## Optional Japanese neural readings
+
+After installing this Linux version, run `.venv/bin/python scripts/linux/install-neural-readings.py` from the checkout and restart the app. Enable either Japanese reading option. The installer downloads about 112 MB from the [Yomikata ONNX export](https://huggingface.co/sevenc-nanashi/yomikata-onnx/tree/ab4c0856eddfb143d7ba0b8bd79d259cd5f10360) and checks each file against its pinned SHA-256. See [Yomikata](https://github.com/passaglia/yomikata) and the [export notices](https://huggingface.co/sevenc-nanashi/yomikata-onnx/blob/main/NOTICE.md). To disable it, move the printed `yomikata-v1` directory out of the app's models folder and restart. The default location on Linux is `~/.config/puripuly-heart/models/yomikata-v1`.
+
+The model supports 130 ambiguous spellings such as 表 and 今日. It does not resolve every ambiguity, including 方 and 行って. Both Japanese converters use existing dictionary tokens. A Japanese run with surrounding context and eligible words triggers one CPU pass, even with several targets. Mixed-language captions can have separate Japanese runs. The first eligible run loads the model. Subsequent calls can reuse the last 128 token sequences and target positions in memory. Caption processing sends no text to a server.
+
+Only labels matching the original spelling with a softmax score of at least 0.95 can replace a reading. That score does not guarantee accuracy. Existing rule changes, unsupported words and inputs exceeding 128 model tokens including the two boundary markers keep their usual readings. Missing assets leave the normal converter active. If verification or inference fails, restart after repairing the model files.

@@ -4,6 +4,7 @@ import re
 from collections.abc import Iterator
 
 from .context import corrections
+from .neural import disambiguate
 from .resolution import HAN
 
 _DIGITS = "一二三四五六七八九"
@@ -344,6 +345,8 @@ def adjusted_tokens(
                 numbers[m.start()] = (m[0], reading)
     end = 0
     previous = previous_reading = ""
+    resolved = []
+    eligible = set()
     for start, base, reading in tokens:
         if start < end:
             continue
@@ -369,7 +372,12 @@ def adjusted_tokens(
             contextual = _contextual(text, start, base, reading, before)
             if before and reading and contextual == reading:
                 contextual = corrections("ja").get(f"{before}|{base}|{reading}", reading)
+            if contextual == reading and reading:
+                eligible.add(len(resolved))
             reading = contextual
-        yield start, base, reading
+        resolved.append((start, base, reading))
         end = start + len(base)
         previous, previous_reading = base, reading
+    predictions = disambiguate(resolved, eligible)
+    for i, (start, base, reading) in enumerate(resolved):
+        yield start, base, predictions.get(i, reading)
