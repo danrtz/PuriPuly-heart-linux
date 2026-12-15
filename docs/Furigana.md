@@ -2,6 +2,10 @@
 
 For the multilingual option in 2.14.0, open **Settings → Overlay → Reading Guides**. Select Japanese furigana, Korean romanization or Mandarin pinyin. The Japanese guide downloads a dictionary on first use.
 
+Both Japanese options check word boundaries before adjusting common dates, times, counters and nationality suffixes. The rules cover selected expressions with small numbers in kanji or digits. Readings can still be ambiguous, especially for names, dates versus durations, and quantities versus fractions.
+
+Reading Guides also recognizes selected Traditional Chinese spellings for Mandarin phrase lookup and composed or decomposed Korean syllables for romanization. These adjustments affect the guides only. The original spelling and caption positions are preserved.
+
 ## Existing Linux option
 
 Enable **Japanese Furigana** in Settings → Overlay. It is off by default and persists across restarts. The CLI setting is `overlay.furigana.enabled`.

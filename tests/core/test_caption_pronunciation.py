@@ -1,0 +1,84 @@
+import unicodedata
+from pathlib import Path
+
+import pytest
+import unidic_lite
+
+from puripuly_heart.core.overlay.furigana import japanese_readings
+from puripuly_heart.core.readings.converter import ReadingConverter
+from puripuly_heart.core.readings.resolution import resolve
+from puripuly_heart.domain.readings import ReadingContext
+
+
+@pytest.fixture(scope="module")
+def converter():
+    return ReadingConverter(Path(unidic_lite.DICDIR))
+
+
+def guide(converter, text, language):
+    runs = resolve(text, ReadingContext(target_language=language), frozenset({"ja", "zh", "ko"}))
+    annotation, cacheable = converter.convert(text, runs)
+    assert cacheable
+    assert "".join(span.text for span in annotation.spans) == text
+    return "".join(span.reading or span.text for span in annotation.spans)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("日本人ですか？", "にほんじんですか？"),
+        ("中国人と韓国人", "ちゅうごくじんとかんこくじん"),
+        ("日本人形", "にっぽんにんぎょう"),
+        ("日本 人", "にっぽん にん"),
+        ("四月一日", "しがつついたち"),
+        ("４月１日", "しがつついたち"),
+        ("九月二十日", "くがつはつか"),
+        ("一日中", "いちにちじゅう"),
+        ("一日だけ", "いちにちだけ"),
+        ("七月七日", "しちがつなのか"),
+        ("4時半", "よじはん"),
+        ("十九時", "じゅうくじ"),
+        ("三分後", "さんぷんご"),
+        ("6分間", "ろっぷんかん"),
+        ("十分です", "じゅうぶんです"),
+        ("五月さん", "さつきさん"),
+        ("一本", "いっぽん"),
+        ("二本", "にほん"),
+        ("三本", "さんぼん"),
+        ("三本さん", "みもとさん"),
+        ("一匹", "いっぴき"),
+        ("四人", "よにん"),
+        ("一週間", "いっしゅうかん"),
+        ("二十歳", "はたち"),
+        ("２０歳代", "２０さいだい"),
+        ("二本松", "にほんまつ"),
+        ("四月一日に会おう", "しがつついたちにあおう"),
+    ],
+)
+def test_japanese_guides_agree(converter, text, expected):
+    parts = japanese_readings(text, "ja")
+    assert "".join(s.text for s in parts) == text
+    assert "".join(s.reading or s.text for s in parts) == expected
+    assert guide(converter, text, "ja") == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("銀行行長", "yínhánghángzhǎng"),
+        ("重慶", "chóngqìng"),
+        ("音樂", "yīnyuè"),
+        ("銀行A银行", "yínhángAyínháng"),
+        ("快樂", "kuàilè"),
+        ("髮", "fà"),
+        ("旅行", "lǚxíng"),
+    ],
+)
+def test_mandarin_preserves_original_script(converter, text, expected):
+    assert guide(converter, text, "zh") == expected
+
+
+@pytest.mark.parametrize("language", ["ko", "auto"])
+def test_decomposed_korean_keeps_offsets(converter, language):
+    text = "🎧 " + unicodedata.normalize("NFD", "같이") + "! 서울"
+    assert guide(converter, text, language) == "🎧 gachi! seoul"

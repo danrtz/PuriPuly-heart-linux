@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import csv
+import unicodedata
 from collections.abc import Iterator
 from pathlib import Path
 
 from .annotation import ReadingAnnotation, ReadingScheme, ReadingSpan, grapheme_ends, valid_reading
+from .japanese import adjusted_tokens
 from .resolution import HAN, HANGUL, LanguageRuns
 
 _KANA_TO_HIRAGANA = str.maketrans(
@@ -12,10 +14,18 @@ _KANA_TO_HIRAGANA = str.maketrans(
 )
 
 
+_TRADITIONAL = str.maketrans(
+    "銀慶樂長還錢頭發覺說話會應該國過處數學習車師醫間時區機場",
+    "银庆乐长还钱头发觉说话会应该国过处数学习车师医间时区机场",
+)
+
+
 def _mandarin(text: str) -> Iterator[tuple[int, int, str]]:
     from pypinyin import Style, lazy_pinyin
 
-    syllables = lazy_pinyin(text, style=Style.TONE, errors=list, v_to_u=True)
+    syllables = lazy_pinyin(
+        text.translate(_TRADITIONAL), style=Style.TONE, errors=list, v_to_u=True
+    )
     if len(syllables) != len(text):
         return
     for match in HAN.finditer(text):
@@ -27,7 +37,7 @@ def _korean(text: str) -> Iterator[tuple[int, int, str]]:
     from ko_pron import romanise
 
     for match in HANGUL.finditer(text):
-        yield *match.span(), romanise(match.group(), "rr")
+        yield *match.span(), romanise(unicodedata.normalize("NFC", match.group()), "rr")
 
 
 class ReadingConverter:
@@ -56,6 +66,7 @@ class ReadingConverter:
             self._tagger = _MeCab.Tagger(args)
         node = self._tagger.parseToNode(text)
         offset = 0
+        tokens = []
         while node is not None:
             word, node = node, node.next
             base = word.surface
@@ -65,15 +76,13 @@ class ReadingConverter:
             if start < offset or (start > offset and not text[offset:start].isspace()):
                 raise ValueError("Japanese token does not match source range")
             offset = start + len(base)
-            if not HAN.search(base) or word.stat != MECAB_NOR_NODE:
-                continue
-            fields = next(csv.reader([word.feature]))
-            if len(fields) <= 17:
-                continue
-            reading = fields[17].translate(_KANA_TO_HIRAGANA)
-            if base == "日本" and node is not None and node.surface in {"語", "人"}:
-                if text.startswith(node.surface, offset):
-                    reading = "にほん"
+            reading = ""
+            if HAN.search(base) and word.stat == MECAB_NOR_NODE:
+                fields = next(csv.reader([word.feature]))
+                if len(fields) > 17:
+                    reading = fields[17].translate(_KANA_TO_HIRAGANA)
+            tokens.append((start, base, reading))
+        for start, base, reading in adjusted_tokens(text, tokens):
             left, right = 0, len(base)
             while left < right and reading and base[left] == reading[0]:
                 left += 1

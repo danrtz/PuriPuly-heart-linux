@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from puripuly_heart.core.readings.annotation import ReadingAnnotation
+from puripuly_heart.core.readings.japanese import adjusted_tokens
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,16 +55,21 @@ def japanese_readings(text: str, language: str | None) -> tuple[RubySegment, ...
         return tuple(RubySegment(char, "？" if has_kanji(char) else "") for char in text)
     segments: list[RubySegment] = []
     offset = 0
-    for index, (base, reading) in enumerate(tokens):
-        if base == "日本" and index + 1 < len(tokens) and tokens[index + 1][0] in {"語", "人"}:
-            reading = "ニホン"
+    aligned = []
+    for base, reading in tokens:
         start = text.find(base, offset)
-        if start > offset:
-            segments.append(RubySegment(text[offset:start]))
-        offset = start + len(base)
+        if start < 0:
+            return tuple(RubySegment(char, "？" if has_kanji(char) else "") for char in text)
         reading = "".join(
             chr(ord(char) - 0x60) if "ァ" <= char <= "ヶ" else char for char in reading
         )
+        aligned.append((start, base, reading))
+        offset = start + len(base)
+    offset = 0
+    for start, base, reading in adjusted_tokens(text, aligned):
+        if start > offset:
+            segments.append(RubySegment(text[offset:start]))
+        offset = start + len(base)
         if not has_kanji(base):
             segments.append(RubySegment(base))
             continue
