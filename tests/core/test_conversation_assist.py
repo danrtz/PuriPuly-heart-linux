@@ -519,3 +519,118 @@ async def test_local_stream_decodes_complete_rows_and_rejects_conflicting_times(
         assert [r.text for r in rows] == ["予定を確認してみるね", "いいですね"]
     finally:
         await model.close()
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("一人にしてほしい", "space"),
+        ("今日はそっとしてほしい", "space"),
+        ("もうその話はやめてください", "boundary"),
+        ("今は話したくない笑", "boundary"),
+        ("そろそろ寝るね", "farewell"),
+        ("また落ちた、最高だね笑", "frustration"),
+        ("そのアバター可愛いね", "compliment"),
+        ("アップデートした？", "neutral"),
+        ("寂しくないよ", "neutral"),
+        ("今日は一人にしないで", "neutral"),
+        ("I need some space", "space"),
+        ("No quiero hablar de eso", "boundary"),
+        ("혼자 있고 싶어", "space"),
+        ("晚安", "farewell"),
+    ],
+)
+def test_social_cues(source, expected):
+    assert mood(source) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "cue"),
+    [
+        ("少し一人にしてください", "わかりました"),
+        ("それ以上聞かないで", "わかった"),
+        ("もう一度言ってくれる？", "言うね"),
+        ("声の音量どうかな？", "マイクテスト"),
+        ("本名を教えて", "秘密"),
+    ],
+)
+async def test_japanese_private_fallbacks_are_readable_and_without_probing(source, cue):
+    model = LocalReplyModel()
+    rows = await model.generate([("peer", source)], "ja", "en")
+    assert rows and cue in rows[0].text
+    assert all(row.meaning and "？" not in row.text and "?" not in row.meaning for row in rows)
+
+
+async def test_same_evening_invitation_follows_self_and_ignores_other_speaker():
+    model = LocalReplyModel()
+    question = ("peer1", "今晩一緒に遊びませんか？")
+    refusal = "Sorry, I can't play tonight."
+    rows = await model.generate([("me", refusal), question], "ja", "en")
+    assert rows and rows[0].text == "すみません、今夜は難しいです"
+    assert not any(
+        "難しい" in r.text for r in await model.generate([("peer2", refusal), question], "ja", "en")
+    )
+    assert not any(
+        "難しい" in r.text
+        for r in await model.generate(
+            [("me", refusal), ("me", "Actually I can play."), question], "ja", "en"
+        )
+    )
+
+
+async def test_boundary_overrides_playful_style_and_filters_model_questions_in_other_languages():
+    model = LocalReplyModel(AssistPreferences(style="playful"))
+
+    async def lines(system, body, limit, **kwargs):
+        assert "No questions" in system and "playful" not in system
+        yield "Pourquoi ?|Why?"
+        yield "D'accord.|Okay."
+
+    model._lines = lines
+    rows = await model.generate([("peer", "Pas envie d'en parler.")], "fr", "en")
+    assert [r.text for r in rows] == ["D'accord."]
+
+
+def test_compliments_and_teasing_preserve_point_of_view():
+    assert "ありがとう" in starter("そのアバター可愛いね", "ja", "en", "auto")
+    assert "バレ" in starter("また迷子？笑", "ja", "en", "auto")
+    assert not distinct(
+        ReplyOption("ありがとう", "", "Thanks"),
+        (ReplyOption("ありがとう、うれしい！", "", "Thanks, I'm glad."),),
+        "その服いいね",
+    )
+
+
+async def test_repeated_request_for_space_keeps_an_appropriate_option():
+    service = ConversationAssist(AsyncMock(), LocalReplyModel())
+    service._model.start = AsyncMock()
+    try:
+        for n in range(2):
+            event = peer(n + 1, "ちょっと一人にしてほしい")
+            service.observe(event)
+            await service._job
+            assert service.options_for(event.utterance_id)[0].text == "わかった、またね"
+    finally:
+        await service.close()
+
+
+async def test_japanese_praise_is_not_an_invitation_to_correct_the_other_speaker():
+    model = LocalReplyModel()
+    rows = await model.generate([("peer", "日本語すごく上手だね！")], "ja", "en")
+    assert "ありがとう" in rows[0].text
+    assert not any("勉強" in r.text for r in rows)
+    assert not await model.generate([("peer", "日本語が上手になりたい")], "ja", "en")
+    assert mood("このカレー辛いね") == "neutral"
+
+
+async def test_personal_question_excludes_reversed_english_gloss():
+    model = LocalReplyModel(AssistPreferences(interests="guitar"))
+
+    async def lines(system, body, limit, **kwargs):
+        yield "ギターも弾きますね|You play guitar too."
+        yield "ギターを弾くよ|I play guitar."
+        yield "そっちは？|You?"
+
+    model._lines = lines
+    rows = await model.generate([("peer", "休みの日は何してる？")], "ja", "en")
+    assert [row.meaning for row in rows] == ["I play guitar.", "You?"]
