@@ -2,9 +2,13 @@
 
 For the multilingual option in 2.14.0, open **Settings → Overlay → Reading Guides**. Select Japanese furigana, Korean romanization or Mandarin pinyin. The Japanese guide downloads a dictionary on first use.
 
-Both Japanese options check word boundaries before adjusting common dates, times, counters and nationality suffixes. The rules cover selected expressions with small numbers in kanji or digits, weekday names and common compounds. For example, 三泊 reads さんぱく and 六件 reads ろっけん. The tokenizer’s surname tag helps distinguish 武田家 (たけだけ) from 私の家 (わたしのいえ). These rules work offline without an additional model. Casual captions prefer わたし for the pronoun 私. Context helps distinguish people from comparisons (参加者の方 versus 朝の方が早い) and dates from durations (３月１日 versus １日中). Readings can still be ambiguous, especially for names, dates versus durations, and quantities versus fractions.
+Both Japanese options check word boundaries before adjusting common dates, times, counters and nationality suffixes. The rules cover selected expressions with small numbers in kanji or digits, weekday names and common compounds. For example, 三泊 reads さんぱく and 六件 reads ろっけん. The tokenizer’s surname tag helps distinguish 武田家 (たけだけ) from 私の家 (わたしのいえ). These rules work offline without an additional model. They also distinguish a polite reference to a person (日本の方ですか) from a comparison (日本の方が好き). Casual captions prefer わたし for the pronoun 私. Context helps distinguish people from comparisons (参加者の方 versus 朝の方が早い) and dates from durations (３月１日 versus １日中). Readings can still be ambiguous, especially for names, dates versus durations, and quantities versus fractions.
 
-Reading Guides also recognizes selected Traditional Chinese spellings for Mandarin phrase lookup and composed or decomposed Korean syllables for romanization. Pinyin follows common spoken changes for 一 and 不 and uses nearby words to distinguish readings of 得. Third-tone pairs generally keep dictionary tones. Korean guides handle selected compound boundaries and verb sound changes. Proper names and unusual word boundaries can still be wrong. These adjustments affect the guides only. The original spelling and caption positions are preserved.
+**Mandarin pinyin** shows a pronunciation guide for speech. It recognizes selected Traditional Chinese spellings and uses nearby words for readings such as 得 and 地. It also handles common neutral syllables, 一 and 不, and [third-tone changes](https://www.open.edu/openlearn/mod/oucontent/view.php?id=108700&section=2.1). For example, 你好 shows ní hǎo, while 你，好 keeps nǐ and hǎo separate. Rhythm can change the grouping of longer sequences. The guide estimates that grouping from written words and punctuation.
+
+**Korean romanization** accepts composed and decomposed Hangul. It uses [Revised Romanization](https://www.korean.go.kr/front_eng/roman/roman_01.do) with additional rules for selected compounds, verb endings and administrative names. For example, 신문로 gives sinmunno and 인왕리 gives inwang-ri. Speakers may pronounce loanwords differently, and the list of place names is limited.
+
+All three guides preserve the original text and caption positions. Proper names and ambiguous word boundaries can still produce wrong readings.
 
 ## Existing Linux option
 
@@ -36,7 +40,7 @@ Both Japanese paths use the preceding token, current spelling and dictionary rea
 
 For Mandarin, the model checks either immediate neighbor of a marked character. It requires three unanimous examples per context or 95% agreement over at least 100 examples for a character default. Conflicting predictions keep the existing reading. The model skips nondefault dictionary readings and leaves 一, 不, 个, 得 and 地 to the existing rules. Traditional spelling conversion is selective.
 
-For Korean, agreeing phonetic Hangul entries identify where to insert ㄴ in compounds such as 물엿 and 수학여행. The lookup also supports a single trailing particle. Romanization still comes from ko_pron. Names and alternate pronunciations can differ.
+For Korean, agreeing phonetic Hangul entries identify where to insert ㄴ in compounds such as 물엿 and 수학여행. The lookup also recognizes selected trailing particles and combinations such as 에서는. Romanization still comes from ko_pron. Names and alternate pronunciations can differ.
 
 The three tables are loaded independently on first use. Missing files fall back to the usual rules. No recordings, network access, additional inference service or GPU allocation are needed for these lookups.
 

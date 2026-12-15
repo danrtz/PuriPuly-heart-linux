@@ -181,7 +181,7 @@ _COMPOUNDS = {
     "通り": (
         "どおり",
         frozenset(
-            "予定 計画 予想 普段 希望 期待 言葉 注文 指示 約束 イメージ 公約 通常 平常 時間 ふだん 狙い 発表 願い 望み これまで いつも タイトル 名前 内容 筋 道理 定刻 理論 教科書 文字 駅前 商店街 表参道 立花 指 竹下 目黒 小町 明治 平和 銀座 中央 公園 本町".split()
+            "予定 計画 予想 普段 希望 期待 言葉 注文 指示 約束 イメージ 公約 通常 平常 時間 ふだん 狙い 発表 願い 望み これまで いつも タイトル 名前 内容 筋 道理 定刻 理論 教科書 文字 駅前 商店街 表参道 立花 家具屋 指 竹下 目黒 小町 明治 平和 銀座 中央 公園 本町".split()
         ),
     ),
     "作り": (
@@ -226,7 +226,9 @@ _COMPOUNDS = {
     ),
     "口": (
         "ぐち",
-        frozenset("キズ 傷 投入 差し込み 東 西 南 北 中央 非常 八重洲 改札 出入 乗車 窓".split()),
+        frozenset(
+            "キズ 傷 投入 差し込み 東 西 南 北 中央 非常 八重洲 改札 出入り 出入 乗車 窓".split()
+        ),
     ),
     "組": (
         "ぐみ",
@@ -258,10 +260,68 @@ _COMPOUNDS = {
         ),
     ),
     "買い": ("がい", frozenset("信用 指名 まとめ 大人 衝動 爆 先物 現物 ジャケ 青田 箱".split())),
-    "好み": ("ごのみ", frozenset("私 自分 あなた 君 子供 若者 男性 女性 人 彼 彼女".split())),
+    "好み": (
+        "ごのみ",
+        frozenset("私 自分 あなた アナタ 茶人 君 子供 若者 男性 女性 人 彼 彼女".split()),
+    ),
     "醤油": ("じょうゆ", frozenset("わさび だし 薄口 濃口 生 刺身 たまり 酢 出汁 減塩".split())),
     "処": ("どころ", {"食事", "飲み", "休み", "見", "酒", "甘味", "そば", "お食事"}),
     "坂": ("ざか", {"神楽", "宮益", "乃木", "道玄", "赤", "桜"}),
+    "好き": (
+        "ずき",
+        frozenset(
+            "VR VRChat VRC ＶＲ FPS PC AI アバター 音楽 料理 ゲーム 読書 動物 猫 犬 旅行 旅 車 酒 お酒 甘い物 甘いもの 菓子 お菓子 花 自然 温泉 映画 漫画 アニメ 釣り 写真 スポーツ 野球 人間 世話 話 パン 本 コーヒー 辛いもの サッカー ダンス カラオケ 歌 ポケモン".split()
+        ),
+    ),
+    "星": ("ぼし", {"一番", "いちばん", "流れ", "綺羅", "勝ち", "負け", "白", "黒"}),
+    "止め": (
+        "どめ",
+        frozenset("日焼け 通行 痛み 滑り 咳 車 髪 色 血 雨 足 下痢 酔い".split()),
+    ),
+    "不足": (
+        "ぶそく",
+        frozenset(
+            "水 食料 人 人手 睡眠 運動 栄養 経験 勉強 準備 練習 努力 予算 資金 資源 説明 時間 能力 人員 技術 確認 認識 電力 知識 愛情 注意 材料".split()
+        ),
+    ),
+    "払い": (
+        "ばらい",
+        frozenset(
+            "現金 カード 分割 前 後 月 年 日 一括 先 即 都度 給料 着 元 ツケ ボーナス リボ 厄".split()
+        ),
+    ),
+    "試合": (
+        "じあい",
+        frozenset("国際 交流 練習 公式 親善 挑戦 決勝 名 初 好 大".split()),
+    ),
+    "畑": (
+        "ばたけ",
+        frozenset(
+            "花 お花 野菜 ひまわり ヒマワリ ぶどう ブドウ 葡萄 茶 麦 小麦 芋 いも じゃがいも りんご みかん 大根 そば 蕎麦 菜の花 ラベンダー".split()
+        ),
+    ),
+    "焼酎": ("じょうちゅう", {"麦", "芋", "いも", "黒糖", "米", "そば"}),
+    "通い": ("がよい", {"病院", "学校", "塾", "ジム", "大学", "習い事", "毎日", "歯医者"}),
+    "汁": (
+        "じる",
+        frozenset(
+            "味噌 みそ 豚 とん 貝 魚 肉 草 雑煮 大根 潮 青 煮 絞り しぼり 吸い なめこ けんちん すまし".split()
+        ),
+    ),
+    "粉": ("こ", frozenset("小麦 そば 蕎麦 片栗 きな パン 天ぷら 米 薄力 強力".split())),
+    "音": (
+        "おん",
+        frozenset(
+            "システム メール 通知 着信 操作 電子 効果 警告 アラーム 爆 発信 機械 雑 環境 心 生活 録".split()
+        ),
+    ),
+    "付け": ("づけ", frozenset("義務 位置 意味 動機 理由 関連 格 名 裏".split())),
+    "物": (
+        "もの",
+        frozenset(
+            "洗濯 食べ 飲み 読み 書き 忘れ 買い 贈り 落とし 持ち 編み 探し 乗り 着る 宝 揚げ 借り 預かり".split()
+        ),
+    ),
     "時計": (
         "どけい",
         frozenset("腕 置き 掛け 目覚まし 砂 懐中 体内 置 ブランド 機械 鳩 電波 掛 高級".split()),
@@ -269,6 +329,66 @@ _COMPOUNDS = {
 }
 
 
+_FOLLOWING = {
+    "御": (
+        ("お", tuple("茶 菓子 風呂 酒 手洗 願い 知らせ 祝い 土産 礼".split())),
+        ("おん", tuple("社 柱祭".split())),
+    ),
+    "今日": (("きょう", tuple("一日 中 も は の予定 から まで だった だけ こそ".split())),),
+    "生": (
+        (
+            "なま",
+            tuple(
+                "配信 放送 中継 演奏 写真 動画 ビール 映像 音声 実況 出演 ライブ 豆 餃子 卵 野菜 魚 肉 チョコ クリーム ハム".split()
+            ),
+        ),
+    ),
+    "今": (
+        ("いま", tuple("気になる 大人気 大注目 人気 話題 注目 流行 一番 最も すぐ 現在".split())),
+        ("こん", tuple("シーズン シリーズ 大会 期 学期 年度 学年 世紀".split())),
+    ),
+    "前": (("ぜん", tuple("議長 会長 社長 首相 大統領 シーズン 年度 学期 政権".split())),),
+    "同人": (
+        ("どうじん", tuple("誌 イベント 活動 サークル 作品 ゲーム 作家 音楽 即売会".split())),
+    ),
+    "実": (
+        ("じっ", tuple("体験 社会 店舗 生活 世界 際 戦 験 績 質 感 効 施".split())),
+        ("み", tuple("が熟 がなっ がつく のつく に育 をつけ を結".split())),
+    ),
+    "白": (("はく", ("内障",)),),
+    "何": (("なに", tuple("サイズ 色 味 何 ？ はなくとも".split())),),
+    "四": (("よっ", ("つ",)),),
+    "七": (("しち", tuple("福神 五三 転八倒".split())),),
+    "一": (("いっ", tuple("戸建 回転 瞬 生懸命".split())),),
+}
+_PRECEDING = {
+    "下": (
+        (
+            "した",
+            tuple("木の 桜の 屋根の 机の ベッドの テーブルの 橋の 階段の 足の 画面の".split()),
+        ),
+    ),
+    "縁": (
+        (
+            "ふち",
+            tuple(
+                "花弁の 葉の 眼鏡の 窓の コップの 皿の ウィンドウの 崖の テーブルの 帽子の".split()
+            ),
+        ),
+    ),
+    "表し": (("ひょうし", tuple("敬意を 謝意を 感謝を 哀悼の意を 祝意を 遺憾の意を".split())),),
+    "通り": (("どおり", ("これまで",)),),
+}
+_WORDS = {
+    "各校": "かっこう",
+    "台北": "たいぺい",
+    "近々": "ちかぢか",
+    "帆船": "はんせん",
+    "歯肉": "しにく",
+    "施工": "せこう",
+    "御礼": "おれい",
+    "明後日": "あさって",
+}
 _FAMILY = {
     "母": "かあ",
     "父": "とう",
@@ -290,7 +410,7 @@ _PERSON = re.compile(
     r"ご(?:覧|存じ|存知|利用|希望|参加|検討中|来場|予約|登録|入会|購入|興味))の|"
     r"好きな|苦手な|得意な|必要な|興味がある|お持ちでない|お持ちで無い|お越しになった|"
     r"(?:[一-龯]{1,8}者|[０-９0-9一二三四五六七八九十数]+(?:代|名|人))の|初めて来た|ご覧になった|若い|お疲れの|お困りの|慣れた|希望する|来られた|いただく|頂いた|"
-    r"お越しの|ご参加の|お申し込みの|ご検討中の|申し込まれた|参加された|受験する|希望される|お探しの|経験のある|お持ちの|なさった|興味のある|くださった|されている|している|くださる|おられる|いらっしゃる|された|いただいた|招待した|お子さま連れの|参加した|利用した|登録した|思われた|経験がない|お好きな|さまざまな|様々な)$"
+    r"お越しの|ご参加の|お申し込みの|ご検討中の|申し込まれた|参加された|受験する|希望される|お探しの|経験のある|お持ちの|なさった|興味のある|くださった|されている|している|くださる|おられる|いらっしゃる|された|いただいた|招待した|お子さま連れの|参加した|利用した|登録した|思われた|開設した|招かれた|ご覧の|同じ境遇の|お住まいの|入会した|お申し込みになる|お考えの|されなかった|していない|されていない|いただける|できる|働く|お会いした|通勤する|通学する|お悩みの|勤めている|経験がない|お好きな|さまざまな|様々な)$"
 )
 _PERSON_AFTER = re.compile(
     r"が(?:働|参加|来場|集ま|登録|応募|利用)|へのご案内|のための|も(?:安心|ご安心|ご利用)|のみご利用|の皆様|にもおすすめ|に最適|には無料|専用|"
@@ -300,8 +420,11 @@ _PERSON_AFTER = re.compile(
 _COMPARISON = re.compile(
     r"が(?:ずっと|もっと|断然|少し)?(?:いい|良|よい|早|速|安|高|大き|小さ|強|弱|好き|楽|便利|簡単|まし|マシ|得|上手|安全|面白|正しい|近い|遠い|適切|優れ)"
 )
+_MINUTE_CONTEXT = tuple(
+    "の動画 の曲 の休憩 の制限 の短い の時間 のスピーチ の番組 の遅れ の場所 の距離 のところ の所要 のとこ の道のり の授業".split()
+)
 _DURATION = re.compile(
-    r"も早|よろしく|何も|数分|で読|の約|に?[０-９0-9]+(?:万|件|時間)|でした|になり|になる|を過ご|を楽し|が終|が始|を満喫|の仕事|の雨量|の生活|の終わり|の始まり|の流れ|中|あたり|当たり|ごと|につき|平均|目|だけ|かけ|券|過ご|に?[一二三四五六七八九十何０-９0-9]+(?:回|本|時間|分|枚|杯)"
+    r"おき|も早|よろしく|何も|数分|で読|の約|に?[０-９0-9]+(?:万|件|時間)|でした|になり|になる|を過ご|を楽し|が終|が始|を満喫|の仕事|の雨量|の生活|の終わり|の始まり|の流れ|中|あたり|当たり|で上達|で上手|ででき|で完成|で終|で十分|ごと|につき|平均|目|だけ|かけ|券|過ご|に?[一二三四五六七八九十何０-９0-9]+(?:回|本|時間|分|枚|杯)"
 )
 _WEEK_RANGE = re.compile(
     r"(?<![〇零一二三四五六七八九十百千万億兆\d])[月火水木金土日][〜～][月火水木金土日]"
@@ -310,15 +433,67 @@ _WEEK_RANGE = re.compile(
 
 def _contextual(text: str, start: int, base: str, reading: str, previous: str) -> str:
     end = start + len(base)
+    for kana, contexts in _FOLLOWING.get(base, ()):
+        if text.startswith(contexts, end):
+            return kana
+    for kana, contexts in _PRECEDING.get(base, ()):
+        if text.endswith(contexts, 0, start):
+            return kana
+    if base in _WORDS:
+        return _WORDS[base]
     if base in _FAMILY and text.startswith(("さん", "ちゃん", "さま", "様"), end):
         kin = _FAMILY[base]
         return kin.removeprefix("お") if previous == "お" else kin
     if base == "家" and previous == "お" and not text.startswith(("騒動", "芸", "柄"), end):
         return "うち"
-    if base == "御" and text.startswith("社", end):
-        return "おん"
-    if base == "明後日":
-        return "あさって"
+    if base == "柱" and previous == "御" and text.startswith("祭", end):
+        return "ばしら"
+    if base == "祭" and text.endswith("御柱", 0, start):
+        return "さい"
+    if base == "何時" and (
+        previous == "今"
+        or text.startswith(("何分", "半", "ですか", "に集合", "に会", "ぐらい"), end)
+    ):
+        return "なんじ"
+    if (
+        base == "方"
+        and text.endswith(
+            (
+                "日本の",
+                "台湾の",
+                "アメリカの",
+                "中国の",
+                "韓国の",
+                "地元の",
+                "海外の",
+                "外国の",
+                "どちらの",
+            ),
+            0,
+            start,
+        )
+        and text.startswith(
+            (
+                "ですか",
+                "でしょうか",
+                "なんですか",
+                "です。",
+                "と話",
+                "とお話",
+                "に会",
+                "がいらっしゃ",
+            ),
+            end,
+        )
+    ):
+        return "かた"
+    if (
+        base == "頭"
+        and text.startswith("文字", end)
+        and not text.startswith(("文字D", "文字Ｄ"), end)
+    ):
+        return "かしら"
+
     if (
         base == "方"
         and reading == "ほう"
@@ -340,50 +515,6 @@ def _contextual(text: str, start: int, base: str, reading: str, previous: str) -
         return "がた"
     if base == "沿い" and previous and (HAN.search(previous) or previous.endswith("どおり")):
         return "ぞい"
-    if base == "生" and text.startswith(
-        (
-            "配信",
-            "放送",
-            "中継",
-            "演奏",
-            "写真",
-            "動画",
-            "ビール",
-            "映像",
-            "音声",
-            "実況",
-            "出演",
-            "ライブ",
-            "豆",
-            "餃子",
-            "卵",
-            "野菜",
-            "魚",
-            "肉",
-            "チョコ",
-            "クリーム",
-            "ハム",
-        ),
-        end,
-    ):
-        return "なま"
-    if base == "今" and text.startswith(
-        (
-            "気になる",
-            "大人気",
-            "大注目",
-            "人気",
-            "話題",
-            "注目",
-            "流行",
-            "一番",
-            "最も",
-            "すぐ",
-            "現在",
-        ),
-        end,
-    ):
-        return "いま"
     if (
         base == "分"
         and previous.isdecimal()
@@ -428,10 +559,6 @@ def _contextual(text: str, start: int, base: str, reading: str, previous: str) -
         or previous in {"号", "何", "全", "新", "別", "本", "病", "管理", "研究"}
     ):
         return "とう"
-    if base == "今" and text.startswith(
-        ("シーズン", "シリーズ", "大会", "期", "学期", "年度", "学年", "世紀"), end
-    ):
-        return "こん"
     if base == "後" and previous == "その" and not text.startswith(("で", "すぐ", "に続"), end):
         return "ご"
     if (
@@ -445,34 +572,110 @@ def _contextual(text: str, start: int, base: str, reading: str, previous: str) -
         and not text.startswith(("にし", "にする", "に回", "に続", "の方"), end)
     ):
         return "のち"
-    if base == "前" and text.startswith(
-        ("議長", "会長", "社長", "首相", "大統領", "シーズン", "年度", "学期", "政権"), end
-    ):
-        return "ぜん"
     if base == "月" and (previous == "ひと" or text.startswith(("会費", "単位"), end)):
         return "つき"
-    if base == "同人" and text.startswith(
-        ("誌", "イベント", "活動", "サークル", "作品", "ゲーム", "作家", "音楽", "即売会"), end
-    ):
-        return "どうじん"
     if (
         base == "学"
         and text.startswith(("科", "校", "級", "期"), end)
         and not text.startswith(("科学", "校舎", "期間"), end)
     ):
         return "がっ"
-    if base == "間" and text.endswith("いつの", 0, start) and text.startswith("に", end):
-        return "ま"
-    if base == "七" and text.startswith("福神", end):
-        return "しち"
+    if base == "間":
+        if text.endswith("いつの", 0, start) and text.startswith("に", end):
+            return "ま"
+        if (
+            previous in {"その", "あの", "どの"}
+            or (previous == "この" and not text.startswith(("、", "にわた"), end))
+            or text.endswith(
+                ("見ぬ", "知らぬ", "気づかぬ", "気付かぬ", "している", "する", "寝ている"), 0, start
+            )
+        ):
+            return "あいだ"
+
+    if base == "主" and text.startswith("に", end) and not previous:
+        return "おも"
+    if (
+        base == "主"
+        and text.startswith("として", end)
+        and previous in {"", "は", "が", "を", "に", "、", "で", "と"}
+    ):
+        return "しゅ"
+
+    if base == "呪い" and previous == "お":
+        return "まじない"
+    if (
+        base == "話"
+        and (previous.isdecimal() or previous in _VALUES)
+        and not text.startswith(("す", "し合"), end)
+    ):
+        return "わ"
+    if base == "種" and (
+        text.startswith(
+            ("をま", "を蒔", "を植", "を取", "を水", "を育", "から育", "から植", "が発芽"), end
+        )
+        or text.endswith(
+            ("花の", "草の", "野菜の", "果物の", "悩みの", "話の", "スイカの", "りんごの"), 0, start
+        )
+    ):
+        return "たね"
+    if base == "色" and previous in {
+        "文字",
+        "背景",
+        "肌",
+        "空",
+        "虹",
+        "桃",
+        "ローズ",
+        "チーク",
+        "水",
+        "クリーム",
+        "オレンジ",
+        "灰",
+        "緑",
+        "べっこう",
+    }:
+        return "いろ"
+    if base == "色" and (previous.isdecimal() or previous == "全"):
+        return "しょく"
+    if base == "峰" and previous == "最高":
+        return "ほう"
+    if base == "一" and (
+        (previous == "第" and text.startswith("線", end))
+        or text.startswith(("等賞", "等地", "等席", "品料理", "品目"), end)
+    ):
+        return "いっ"
+    if (
+        base == "一"
+        and text.startswith(("塗り", "休み", "息", "晩", "つ", "口", "目で"), end)
+        and not text.startswith("口座", end)
+    ):
+        return "ひと"
+    if (
+        base == "一"
+        and text.startswith("品", end)
+        and previous in {"の", "な", "い"}
+        and not text.startswith(("品料理", "品目"), end)
+    ):
+        return "ひと"
+    if (
+        base == "品"
+        and previous == "一"
+        and text.endswith(("の一", "な一", "い一"), 0, start)
+        and not text.startswith(("料理", "目"), end)
+    ):
+        return "しな"
+    if base == "星" and re.search(
+        r"(?:[一二三四五六七八九\d]|ひと|ふた|みっ|よっ|いつ)つ$", text[max(0, start - 3) : start]
+    ):
+        return "ぼし"
+    if base == "柱" and previous.endswith("本") and previous[:-1] in _VALUES:
+        return "ばしら"
     if base == "巻" and (previous.isdecimal() or previous in _VALUES):
         return "かん"
     if base == "付" and previous.endswith("日") and previous[:-1].isdecimal():
         return "づけ"
     if base == "夜" and text.endswith("十五", 0, start) and not text.startswith("連続", end):
         return "や"
-    if base == "一" and text.startswith("戸建", end):
-        return "いっ"
     if base == "日本" and (
         text.startswith(
             (
@@ -522,18 +725,25 @@ def _contextual(text: str, start: int, base: str, reading: str, previous: str) -
         return "じゅう"
     if base == "年中" and previous in {"１", "1", "一"}:
         return "ねんじゅう"
-    if base == "御" and text.startswith("礼", end):
-        return "お"
-    if base == "施工":
-        return "せこう"
+
     if base == "他" and (
         end == len(text) or text.startswith(("、", "に", "は", "も", "を", "と", "。"), end)
     ):
         return "ほか"
     if base == "言う" and reading == "ゆう":
         return "いう"
-    if base == "御礼":
-        return "おれい"
+    if base == "島":
+        if previous in {"石垣", "竹富", "八丈", "見附", "種子", "西表", "波照間", "阿嘉"}:
+            return "じま"
+        if previous in {"屋久", "大久野", "能古", "佐渡", "沖ノ", "友ヶ", "小豆", "奄美大", "淡路"}:
+            return "しま"
+    if base == "石仏" and not text.startswith(("駅", "町"), end):
+        return "せきぶつ"
+
+    if base == "頭文字" and not text.startswith(("D", "Ｄ"), end):
+        return "かしらもじ"
+    if base == "和名" and not text.startswith("類聚", end):
+        return "わめい"
     if (
         base == "行っ"
         and reading == "いっ"
@@ -631,10 +841,23 @@ def adjusted_tokens(
             unit == "分"
             and text.startswith("の", m.end())
             and not text.endswith(("徒歩", "車で", "歩いて", "約", "およそ"), 0, m.start())
-            and not text.startswith(
-                ("の場所", "の距離", "のところ", "の所要", "のとこ", "の道のり", "の授業"), m.end()
-            )
+            and not text.startswith(_MINUTE_CONTEXT, m.end())
         ) or (unit == "歳" and text.startswith("代", m.end())):
+            continue
+        if (
+            raw in {"1", "１", "一"}
+            and unit == "人"
+            and (
+                text.startswith("称", m.end())
+                or (text.endswith("第", 0, m.start()) and text.startswith("者", m.end()))
+                or (
+                    text.startswith("前", m.end())
+                    and not text.startswith(("前に", "前を", "前へ"), m.end())
+                )
+            )
+        ):
+            if m.end() in boundaries:
+                numbers[m.start()] = (m[0], "いちにん")
             continue
         if unit == "通" and text.startswith(("り", "常", "信", "過"), m.end()):
             continue
