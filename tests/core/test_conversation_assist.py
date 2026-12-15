@@ -691,3 +691,136 @@ async def test_exit_is_not_an_interview():
     model._lines = lines
     rows = await model.generate([("peer", "Hasta mañana.")], "es", "en")
     assert [r.text for r in rows] == ["Descansa, nos vemos."]
+
+
+@pytest.mark.parametrize(
+    "cue",
+    [
+        "うんうん。",
+        "えっと…",
+        "ちょっと待って、今考えてる",
+        "嗯嗯",
+        "ㅋㅋㅋ",
+        "Um...",
+        "Euh…",
+        "Déjame pensar.",
+        "No need to respond.",
+    ],
+)
+async def test_only_standalone_listening_cues_skip_reply_work(cue):
+    model = PendingModel()
+    service = ConversationAssist(AsyncMock(), model)
+    try:
+        service.observe(peer(1, cue))
+        assert service._job is None and not model.requests
+        model.ready.set()
+        service.observe(peer(2, "えっと、次はどうする？"))
+        await service._job
+        assert model.requests[0][0] == [("peer", "えっと、次はどうする？")]
+    finally:
+        await service.close()
+
+
+def test_translated_topic_recalls_self_without_another_speakers_story():
+    memory = ReplyMemory()
+    memory.remember(uuid4(), "me", "I am learning photography")
+    memory.remember(uuid4(), "peer2", "My photography exhibition")
+    for i in range(15):
+        memory.remember(uuid4(), "peer1", f"separate topic {i}")
+    context = memory.context(uuid4(), "peer1", "写真の話、覚えてる？", "Remember photography?")
+    assert context[0] == ("earlier me", "I am learning photography")
+    assert "exhibition" not in str(context)
+    assert "photography" not in str(
+        memory.context(uuid4(), "peer1", "次のゲームは？", "What game is next?")
+    )
+
+
+def test_mixed_group_register_stays_with_speaker_until_they_switch():
+    turns = [("peer1", "お願いします")] + [("peer2", "そうだね")] * 6
+    assert reply_style(turns + [("peer1", "また今度")], "auto") == "polite"
+    assert reply_style(turns + [("peer1", "そうだね"), ("peer1", "また今度")], "auto") == "auto"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "最高、また落ちた",
+        "Great, it crashed again",
+        "真棒，又掉线了",
+        "좋네 또 튕겼어 ㅋㅋ",
+        "Genial, se cayó otra vez",
+        "Super, ça a encore planté",
+    ],
+)
+def test_irony_requires_a_setback(text):
+    assert mood(text) == "frustration"
+    assert mood("このゲーム最高だね！") != "frustration"
+
+
+async def test_teasing_gives_way_to_boundaries_and_surprise_is_not_consent():
+    model = LocalReplyModel(AssistPreferences(style="playful"))
+    rows = await model.generate([("peer", "からかわないでよ。")], "ja", "en")
+    assert rows and all("?" not in r.meaning for r in rows)
+    rows = await model.generate([("peer", "二人でデートしない？")], "ja", "en")
+    assert any("友達" in row.text for row in rows)
+    for source in ("アップデートしない？", "彼とデートしない？", "昨日デートしたよ"):
+        assert not await model.generate([("peer", source)], "ja", "en")
+
+
+async def test_interest_is_only_supplied_when_relevant_and_never_overrides_recent_choice():
+    model = LocalReplyModel(AssistPreferences(interests="guitar"))
+    bodies = []
+
+    async def lines(system, body, limit, **kwargs):
+        bodies.append(body)
+        yield "どうしようかな|Let me think."
+
+    model._lines = lines
+    question = ("peer", "どこに行こうか？")
+    rows = await model.generate([("me", "I want to take photos."), question], "ja", "en")
+    assert "写真" in rows[0].text and "my_interests" not in bodies[-1]
+    for turns in [
+        [("me", "I don't want to take photos."), question],
+        [("peer2", "I want to take photos."), question],
+    ]:
+        assert all("写真" not in r.text for r in await model.generate(turns, "ja", "en"))
+    await model.generate([("peer", "趣味は何ですか？")], "ja", "en")
+    assert bodies[-1]["my_interests"] == "guitar"
+    assert not distinct(
+        ReplyOption("どこがいい？", "", "Where do you want to go?"), (), question[1]
+    )
+
+
+async def test_concrete_suggestion_beats_filler_and_filler_remains_a_fallback():
+    model = StreamingModel()
+
+    async def stream(turns, reply, meaning):
+        yield ReplyOption("なるほど", "", "I see.")
+        if len(turns) == 1:
+            yield ReplyOption("山の方が涼しそうだね", "", "The mountains sound cooler.")
+
+    model.stream = stream
+    service = ConversationAssist(AsyncMock(), model)
+    try:
+        for i, expected in enumerate(["山", "なるほど"]):
+            event = peer(i + 1, "今日は暑いね")
+            service.observe(event)
+            await service._job
+            assert [
+                row.text.startswith(expected) for row in service.options_for(event.utterance_id)
+            ] == [True]
+    finally:
+        await service.close()
+
+
+async def test_frustration_rejects_blame_and_near_identical_reactions():
+    model = LocalReplyModel()
+
+    async def lines(system, body, limit, **kwargs):
+        yield "運が悪いね|You're unlucky."
+        yield "やったね|Good work."
+        yield "大変だね|Rough stuff."
+
+    model._lines = lines
+    rows = await model.generate([("peer", "最高、また落ちたよ")], "ja", "en")
+    assert [r.text for r in rows] == ["それはきついね"]
