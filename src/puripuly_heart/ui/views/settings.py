@@ -7308,6 +7308,7 @@ class SettingsView(ft.Column):
         interests = ft.TextField(
             value=prefs.interests,
             label=t("assist.interests"),
+            width=520,
             hint_text=t("assist.example"),
             max_length=200,
             multiline=True,
