@@ -958,3 +958,13 @@ https://en.wiktionary.org/wiki/Special:History/물엿 (example history)
 Selected compound spellings and derived insertion indices from phonetic Hangul.
 This adapted table is distributed under CC BY-SA 4.0.
 https://creativecommons.org/licenses/by-sa/4.0/
+
+ja_context.json.gz
+Compact weights trained using the National Diet Library, Japan, Aozora
+furigana corpus and synthetic Japanese contexts. The corpus is marked
+No Copyright by its publisher.
+https://github.com/ndl-lab/huriganacorpus-aozora
+https://github.com/ndl-lab/huriganacorpus-aozora/blob/main/LICENSE
+Synthetic labels were checked with pakutoma's Jasmine Yomi 0.8B Q4_K_M.
+https://huggingface.co/pakutoma/jasmine-yomi-0.8b-GGUF
+No Jasmine model files or original Aozora texts are distributed.

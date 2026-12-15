@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator
 
+from .compact import choose as compact_reading
 from .context import corrections
 from .neural import disambiguate
 from .resolution import HAN
@@ -372,6 +373,8 @@ def adjusted_tokens(
             contextual = _contextual(text, start, base, reading, before)
             if before and reading and contextual == reading:
                 contextual = corrections("ja").get(f"{before}|{base}|{reading}", reading)
+            if contextual == reading and reading:
+                contextual = compact_reading(text, start, base, reading)
             if contextual == reading and reading:
                 eligible.add(len(resolved))
             reading = contextual

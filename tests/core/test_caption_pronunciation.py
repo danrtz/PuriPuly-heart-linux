@@ -213,3 +213,35 @@ def test_missing_correction_table(converter, monkeypatch, tmp_path):
         assert guide(converter, "물엿", "ko") == "muryeot"
     finally:
         context.corrections.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("音楽に詳しい方にお願いします。", "おんがくにくわしいかたにおねがいします。"),
+        ("右の方へ。", "みぎのほうへ。"),
+        ("赤い実がなる。", "あかいみがなる。"),
+        ("交渉を行った。", "こうしょうをおこなった。"),
+        ("歩いて行った。", "あるいていった。"),
+        ("富士川の水", "ふじがわのみず"),
+        ("空の色を見る。", "そらのいろをみる。"),
+    ],
+)
+def test_compact_japanese_context(converter, text, expected):
+    assert guide(converter, text, "ja") == expected
+    assert "".join(x.reading or x.text for x in japanese_readings(text, "ja")) == expected
+
+
+def test_compact_fallback(monkeypatch, tmp_path):
+    from puripuly_heart.core.readings import compact
+
+    monkeypatch.setattr(compact, "__file__", str(tmp_path / "core" / "readings" / "compact.py"))
+    compact.models.cache_clear()
+    try:
+        assert compact.choose("赤い実がなる。", 2, "実", "じつ") == "じつ"
+        (tmp_path / "data").mkdir()
+        (tmp_path / "data" / "ja_context.json.gz").write_bytes(b"partial")
+        compact.models.cache_clear()
+        assert compact.choose("赤い実がなる。", 2, "実", "じつ") == "じつ"
+    finally:
+        compact.models.cache_clear()
