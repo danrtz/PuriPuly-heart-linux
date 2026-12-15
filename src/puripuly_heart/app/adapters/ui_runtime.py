@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
@@ -86,9 +86,11 @@ from puripuly_heart.config.prompts import resolve_system_prompt
 from puripuly_heart.config.settings_vnext.schema import AppSettingsVNext
 from puripuly_heart.config.translation_values import provider_llm_for_translation
 from puripuly_heart.core.http_extensions import (
+    LoadedHttpExtension,
     http_extension_secret_key_prefix,
 )
-from puripuly_heart.core.local_translation.devices import list_llama_vulkan_devices
+from puripuly_heart.core.local_translation.devices import gemma_device_choices
+from puripuly_heart.core.messages import TransactionResult
 from puripuly_heart.core.openrouter.openrouter_handoff import is_effectively_exhausted
 from puripuly_heart.core.orchestrator.self_translation_channel import TextSubmissionAdmission
 from puripuly_heart.core.telemetry import (
@@ -104,9 +106,9 @@ def _llama_gpu_device_options() -> tuple[GpuDeviceOption, ...]:
         GpuDeviceOption(
             device_id=device.device_id,
             display_name=device.display_name,
-            backend_name=device.device_id,
+            backend_name=device.native_id,
         )
-        for device in list_llama_vulkan_devices()
+        for device in gemma_device_choices()
     )
 
 
@@ -380,6 +382,22 @@ class UiSettingsRuntimeAdapter:
     merge_provider_settings: Callable[[AppSettingsVNext], AppSettingsVNext]
     telemetry_enabled_settings: Callable[[AppSettingsVNext, bool], AppSettingsVNext]
 
+    def preset_runtime_converged(self, candidate: AppSettingsVNext) -> bool:
+        return self.application.preset_runtime_converged(candidate)
+
+    async def apply_preset_candidate(
+        self,
+        candidate: AppSettingsVNext,
+        *,
+        http_extension: LoadedHttpExtension | None = None,
+        publish_runtime_state: Callable[[], Awaitable[None]] | None = None,
+    ) -> TransactionResult:
+        return await self.application.apply_preset_candidate(
+            candidate,
+            http_extension=http_extension,
+            publish_runtime_state=publish_runtime_state,
+        )
+
     async def on_dashboard_language_change(
         self,
         change: LanguageSelectionChange,
@@ -500,6 +518,7 @@ class UiProviderRuntimeAdapter:
     chatgpt: ChatGptAccountOwner | None = None
     connection_readiness: LlmConnectionReadinessOwner | None = None
     model_assets: ModelAssetsApplication | None = None
+    gemini_key_changed: Callable[[], Awaitable[None]] | None = None
     _alibaba_workspace: AlibabaWorkspaceOwner | None = field(default=None, init=False)
 
     def alibaba_workspace(self) -> AlibabaWorkspaceOwner:
@@ -706,10 +725,8 @@ class UiProviderRuntimeAdapter:
 
     async def persist_provider_secret_change(self, key: str, value: str) -> bool:
         succeeded = await self.provider_settings.change_secret(key, value)
-        if succeeded:
-            rebind = getattr(self.provider_application, "rebind_rolling_stt_secret", None)
-            if callable(rebind):
-                rebind(key, value)
+        if succeeded and key == "gemini_api_key" and self.gemini_key_changed is not None:
+            await self.gemini_key_changed()
         if succeeded and key in {"alibaba_api_key_beijing", "alibaba_api_key_singapore"}:
             await self.apply_providers(persist_settings=False)
         current = self.settings.canonical

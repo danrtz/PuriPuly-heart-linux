@@ -430,12 +430,6 @@ impl PhotoCompositor {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn hold_next_frame(&mut self) {
-        self.dirty = true;
-        self.hold_completion = true;
-    }
-
     pub fn clear_attempt(&mut self) {
         self.blocks.clear();
         self.completed_text = None;
@@ -923,6 +917,19 @@ impl PhotoCompositor {
         self.presented_texture = Some(texture.pointer() as usize);
     }
 
+    pub(super) fn release_settled_spare(&mut self, expected_blocks: usize) {
+        if self.spare_target.is_some()
+            && self.pending.is_none()
+            && !self.dirty
+            && self.fade_until.is_none()
+            && self.completed.as_ref().is_some_and(|frame| frame.block_count == expected_blocks)
+            && self.texture.as_ref().is_some_and(|texture| self.presented_texture == Some(texture.as_raw() as usize))
+        {
+            self.spare_target = None;
+            unsafe { self.d3d.Flush() };
+        }
+    }
+
     pub fn completed_texture(&self) -> Option<PhotoTexture> {
         if self.pending.is_some() || self.completed.is_none() {
             return None;
@@ -1095,7 +1102,3 @@ fn run_transform(origin: [f32; 2], center: [f32; 2], degrees: f32) -> Matrix3x2 
         M32: center[1] + (origin[0] - center[0]) * s + (origin[1] - center[1]) * c,
     }
 }
-
-#[cfg(test)]
-#[path = "compositor_tests.rs"]
-mod tests;

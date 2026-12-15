@@ -37,14 +37,13 @@ class SelfCaptureProviderAdapter:
             channel.provider_id == config.provider_id
             and channel.has_resources
             and channel.provider_live
-            and (
-                not config.local_gpu
-                or (
-                    runtime.snapshot.gpu.phase == "ready"
-                    and "self" in runtime.snapshot.gpu.active_channels
-                )
-            )
         )
+
+    async def validate_configuration(self) -> None:
+        provider = self._require_runtime().current_provider("self")
+        validate = getattr(provider, "validate_configuration", None)
+        if validate is not None:
+            await validate()
 
     async def replace(
         self,

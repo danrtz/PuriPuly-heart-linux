@@ -33,6 +33,7 @@ from puripuly_heart.core.diagnostics import (
     safe_exception_fields,
     sanitize_diagnostic_fields,
 )
+from puripuly_heart.core.gpu_devices import managed_process_environment
 from puripuly_heart.core.lifecycle import LifecycleScope, start_lifecycle_task
 from puripuly_heart.core.messages import ErrorDiagnostics
 from puripuly_heart.runtime_layout import current_runtime_layout
@@ -132,12 +133,14 @@ class DefaultASRWorkerProcessFactory(ASRWorkerProcessFactoryPort):
         self,
         *,
         mode: ASRWorkerMode,
+        cuda_dir: Path | None = None,
         operation_id: str | None = None,
         request_id: str | None = None,
     ) -> ASRWorkerClientPort:
         async with self._startup_lock:
             return await self._start_owned(
                 mode=mode,
+                cuda_dir=cuda_dir,
                 operation_id=operation_id,
                 request_id=request_id,
             )
@@ -146,6 +149,7 @@ class DefaultASRWorkerProcessFactory(ASRWorkerProcessFactoryPort):
         self,
         *,
         mode: ASRWorkerMode,
+        cuda_dir: Path | None,
         operation_id: str | None,
         request_id: str | None,
     ) -> ASRWorkerClientPort:
@@ -155,7 +159,7 @@ class DefaultASRWorkerProcessFactory(ASRWorkerProcessFactoryPort):
                 code="startup_cleanup_failed",
                 cleanup_complete=False,
             )
-        executable = self.executable_path or self.resolve_default_executable()
+        executable = (self.executable_path or self.resolve_default_executable()).resolve()
         if not executable.is_file():
             error = ASRWorkerClosedError(
                 "worker executable unavailable", code="worker_executable_missing"
@@ -215,11 +219,18 @@ class DefaultASRWorkerProcessFactory(ASRWorkerProcessFactoryPort):
                 encoding="utf-8",
             )
             os.chmod(manifest_path, 0o600)
+            env = managed_process_environment(executable)
+            if mode == "persistent" and cuda_dir is not None:
+                directory = str(cuda_dir.resolve())
+                env["PURIPULY_ASR_CUDA_DIR"] = directory
+                env["PATH"] = os.pathsep.join((directory, env["PATH"]))
             process = await asyncio.create_subprocess_exec(
                 *self.command_prefix,
                 str(executable),
                 "--config",
                 str(manifest_path),
+                cwd=executable.parent,
+                env=env,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -425,7 +436,7 @@ class _DefaultASRWorkerClient(ASRWorkerClientPort):
     _pending: dict[str, asyncio.Future[dict[str, object]]] = field(
         init=False, default_factory=dict, repr=False
     )
-    _native_requests: set[str] = field(init=False, default_factory=set, repr=False)
+    _transcriptions: set[str] = field(init=False, default_factory=set, repr=False)
     _events: asyncio.Queue[ASRWorkerEvent | None] = field(init=False, repr=False)
     _write_lock: asyncio.Lock = field(init=False, repr=False)
     _close_lock: asyncio.Lock = field(init=False, repr=False)
@@ -497,7 +508,7 @@ class _DefaultASRWorkerClient(ASRWorkerClientPort):
         *,
         model_path: Path,
         device_id: str,
-        backend: Literal["cpu", "vulkan"] = "vulkan",
+        backend: Literal["cpu", "vulkan", "cuda"] = "vulkan",
         channel: Literal["self", "peer"] | None = None,
         n_threads: int = 2,
     ) -> ASRWorkerActivation:
@@ -519,6 +530,8 @@ class _DefaultASRWorkerClient(ASRWorkerClientPort):
             device=_device_from_payload(raw_device),
             model_load_seconds=_required_float(raw_activation, "model_load_seconds"),
             warmup_seconds=_required_float(raw_activation, "warmup_seconds"),
+            model_arch=_optional_string(raw_activation, "model_arch"),
+            backend=_optional_string(raw_activation, "backend"),
         )
 
     async def transcribe(
@@ -653,7 +666,7 @@ class _DefaultASRWorkerClient(ASRWorkerClientPort):
                                 )
                             except ASRWorkerClosedError:
                                 pass
-                            if self._native_requests:
+                            if self._transcriptions:
                                 await self.process.wait()
                             else:
                                 try:
@@ -770,8 +783,8 @@ class _DefaultASRWorkerClient(ASRWorkerClientPort):
         future: asyncio.Future[dict[str, object]] = asyncio.get_running_loop().create_future()
         self._pending[resolved_request_id] = future
         native_request = request_type in {"activate", "transcribe"}
-        if native_request:
-            self._native_requests.add(resolved_request_id)
+        if request_type == "transcribe":
+            self._transcriptions.add(resolved_request_id)
         try:
             await self._send(
                 {
@@ -866,7 +879,7 @@ class _DefaultASRWorkerClient(ASRWorkerClientPort):
         request_id = payload.get("request_id")
         if not isinstance(request_id, str):
             return
-        self._native_requests.discard(request_id)
+        self._transcriptions.discard(request_id)
         future = self._pending.get(request_id)
         if future is None or future.done():
             return
@@ -1057,7 +1070,7 @@ def _worker_failure_fields(payload: object) -> tuple[dict[str, object], int]:
             fields[key] = value
         else:
             rejected += 1
-    for key, accepted in (("channel", {"self", "peer"}), ("backend", {"cpu", "Vulkan"})):
+    for key, accepted in (("channel", {"self", "peer"}), ("backend", {"cpu", "Vulkan", "CUDA"})):
         if key not in payload:
             continue
         value = payload[key]
@@ -1180,6 +1193,15 @@ def _device_from_payload(payload: object) -> ASRWorkerDevice:
         memory_total_bytes=_required_int(payload, "memory_total_bytes"),
         memory_free_bytes=_required_int(payload, "memory_free_bytes"),
     )
+
+
+def _optional_string(payload: dict[object, object], key: str) -> str | None:
+    if key not in payload:  # Older v3 workers did not report bound model metadata.
+        return None
+    value = payload[key]
+    if not isinstance(value, str) or not value:
+        raise ASRWorkerClosedError(f"worker string field is invalid: {key}")
+    return value
 
 
 def _required_int(payload: dict[object, object], key: str) -> int:

@@ -65,6 +65,10 @@ CARD_COMMANDS = frozenset({"secrets.delete", "auth.logout", "overlay.position.re
 CLI_ONLY_COMMANDS = frozenset(
     {
         "app.stop",
+        "voice_input.set",
+        "presets.save",
+        "presets.rename",
+        "presets.apply",
         "audio.test",
         "audio.target.set",
         "models.install",
@@ -83,9 +87,19 @@ CLI_ONLY_COMMANDS = frozenset(
         "overlay.lock",
         "overlay.size",
         "overlay.calibrate",
+        "photo.test_coordinates",
     }
 )
-CLI_ONLY_QUERIES = frozenset({"audio.processes", "audio.target", "photo.status"})
+CLI_ONLY_QUERIES = frozenset(
+    {
+        "audio.processes",
+        "audio.target",
+        "photo.status",
+        "presets.inspect",
+        "voice_input.status",
+        "voice_input.interpret",
+    }
+)
 QUERY_DOMAINS = {
     "app.status": "app",
     "settings.current": "settings",
@@ -182,6 +196,7 @@ def model_safe_catalog(catalog: dict) -> dict:
             return safe_audio_device_label(value)
         return value if value is None or type(value) in (bool, int, float) else None
 
+    private = private_fields()
     return {
         "fields": [field for field in catalog.get("fields", ()) if field in SETTINGS_FIELDS],
         "field_schemas": {
@@ -192,7 +207,7 @@ def model_safe_catalog(catalog: dict) -> dict:
         "choices": {
             field: options(value)
             for field, value in catalog.get("choices", {}).items()
-            if field in SETTINGS_FIELDS and field not in private_fields()
+            if field in SETTINGS_FIELDS and field not in private
         },
     }
 

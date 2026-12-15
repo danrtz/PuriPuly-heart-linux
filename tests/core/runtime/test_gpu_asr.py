@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -23,10 +25,16 @@ from puripuly_heart.core.audio.ownership import (
     AudioSegmentSettingsSnapshot,
 )
 from puripuly_heart.core.clock import FakeClock
+from puripuly_heart.core.local_asr.local_stt_assets import (
+    COHERE_GPU_MODEL_ID,
+    LOCAL_QWEN_GPU_MODEL_ID,
+)
 from puripuly_heart.core.runtime.gpu_asr import (
     GpuASRChannel,
     GpuASRDecodeDropped,
     GpuASRManualRetryRequired,
+    GpuASRPendingTurn,
+    GpuASRRuntimeError,
     GpuASRRuntimeState,
     GpuASRWorkDiscarded,
     GpuASRWorkExpired,
@@ -100,7 +108,9 @@ class FakeASRWorkerClient:
             await self.discovery_gate.wait()
         return (DEVICE,)
 
-    async def activate(self, *, model_path: Path, device_id: str) -> ASRWorkerActivation:
+    async def activate(
+        self, *, model_path: Path, device_id: str, backend: str = "vulkan"
+    ) -> ASRWorkerActivation:
         self.activate_calls.append((model_path, device_id))
         self.activation_started.set()
         if self.activation_gate is not None:
@@ -185,6 +195,7 @@ class FakeASRWorkerFactory:
         self,
         *,
         mode: ASRWorkerMode,
+        cuda_dir: Path | None = None,
         operation_id: str | None = None,
         request_id: str | None = None,
     ) -> FakeASRWorkerClient:
@@ -208,6 +219,53 @@ async def _activate(
         model_id="qwen-gpu",
         device_id="vulkan:0",
     )
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (LOCAL_QWEN_GPU_MODEL_ID, COHERE_GPU_MODEL_ID),
+        (COHERE_GPU_MODEL_ID, LOCAL_QWEN_GPU_MODEL_ID),
+    ],
+)
+async def test_different_gpu_model_cannot_preempt_active_owner_but_loads_after_release(
+    tmp_path, first, second
+):
+    clients = [FakeASRWorkerClient(), FakeASRWorkerClient()]
+    factory = FakeASRWorkerFactory(list(clients))
+    runtime = SharedGpuASRRuntime(process_factory=factory, clock=FakeClock(_now=1.0))
+
+    async def activate(channel, model_id):
+        return await runtime.activate_channel(
+            channel,
+            owner=_GPU_OWNERS[channel],
+            model_path=tmp_path / model_id,
+            model_id=model_id,
+            device_id="auto",
+        )
+
+    try:
+        await activate("self", first)
+        with pytest.raises(GpuASRRuntimeError, match="share one model"):
+            await activate("peer", second)
+        assert runtime.active_channels == {"self"}
+        assert runtime.configured_model_id == first
+        assert clients[0].close_calls == 0
+        audio = np.zeros(160, dtype=np.float32)
+        assert (
+            await runtime.submit("self", audio, speech_end_at=1.0, language_hint="en")
+        ).text == "self-1"
+        await runtime.deactivate_channel("self", owner=_GPU_OWNERS["self"])
+        await activate("peer", second)
+        assert runtime.configured_model_id == second
+        assert clients[1].activate_calls == [(tmp_path / second, "auto")]
+        assert (
+            await runtime.submit("peer", audio, speech_end_at=1.0, language_hint="ko")
+        ).text == "peer-1"
+        assert clients[0].close_calls == 1
+        assert factory.modes == ["persistent", "persistent"]
+    finally:
+        await runtime.close()
 
 
 async def test_one_worker_and_model_are_shared_until_last_channel_deactivates() -> None:
@@ -528,6 +586,58 @@ async def test_pending_work_expires_exactly_at_twelve_seconds_before_start() -> 
     assert expiry[0].fields["channel"] == "peer"
     assert "rtf" not in expiry[0].fields
     await runtime.close()
+
+
+async def test_withdrawing_swept_peer_releases_pcm_while_self_stays_active() -> None:
+    gate = asyncio.Event()
+    client = FakeASRWorkerClient(transcribe_gate=gate)
+    clock = FakeClock(_now=100.0)
+    ticks: asyncio.Queue[asyncio.Event] = asyncio.Queue()
+
+    async def sleep_until_tick(interval: float) -> None:
+        tick = asyncio.Event()
+        ticks.put_nowait(tick)
+        await tick.wait()
+        clock.advance(interval)
+
+    runtime = SharedGpuASRRuntime(
+        process_factory=FakeASRWorkerFactory([client]),
+        clock=clock,
+        sleep=sleep_until_tick,
+    )
+    try:
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            await _activate(runtime)
+            await _activate(runtime, "peer")
+            active = tasks.create_task(runtime.submit_pcm16("self", b"\0\0", speech_end_at=100))
+            await client.started.wait()
+            pcm = bytes(32_000)
+            unsubmitted_refs = sys.getrefcount(pcm)
+            turn = GpuASRPendingTurn()
+            peer = tasks.create_task(
+                runtime.submit_pcm16("peer", pcm, speech_end_at=100, turn=turn)
+            )
+            await asyncio.sleep(0)
+            assert runtime.pending_count == 1
+            (await ticks.get()).set()
+            next_tick = await ticks.get()
+
+            await runtime.withdraw_pending_turn(turn)
+            await asyncio.wait({peer})
+            assert peer.cancelled()
+            del peer
+            retired_refs = sys.getrefcount(pcm)
+            assert retired_refs == unsubmitted_refs
+            assert runtime.pending_count == 0
+            assert not active.done()
+
+            next_tick.set()
+            gate.set()
+            assert (await active).text == "self-1"
+            assert [channel for _, channel, _ in client.transcribe_calls] == ["self"]
+    finally:
+        gate.set()
+        await runtime.close()
 
 
 async def test_pending_reaper_parks_and_wakes_behind_active_decode() -> None:
@@ -911,6 +1021,128 @@ async def test_started_native_failure_retains_worker_decode_only_timing() -> Non
     await runtime.close()
 
 
+async def test_offline_cuda_cache_miss_never_downloads_and_limits_vulkan_wait(
+    monkeypatch, tmp_path
+):
+    from puripuly_heart.core.local_asr import cuda_package
+    from puripuly_heart.core.local_translation import gpu_package
+
+    card = replace(DEVICE, device_id="gpu-2", description="NVIDIA GeForce RTX 4080")
+
+    async def discover(_):
+        return DEVICE, card
+
+    async def fetch(*args):
+        pytest.fail("offline ASR must never start a download")
+
+    monkeypatch.setattr(FakeASRWorkerClient, "discover", discover)
+    monkeypatch.setattr(
+        gpu_asr_module, "supports_cuda", lambda name, *, asr: name == card.description
+    )
+    monkeypatch.setattr(gpu_package, "user_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(gpu_package, "_fetch", fetch)
+    runtime = SharedGpuASRRuntime(
+        process_factory=FakeASRWorkerFactory([FakeASRWorkerClient()]), allow_cuda_download=False
+    )
+    try:
+        await runtime.discover_devices()
+        assert runtime.preparing_cuda("auto")
+        assert not runtime.preparing_cuda(DEVICE.device_id)
+        assert not runtime.preparing_cuda("vulkan:" + card.device_id)
+        with pytest.raises(gpu_package.GpuDownloadDeferred):
+            await runtime._prepare_cuda(card.device_id, LOCAL_QWEN_GPU_MODEL_ID)
+        assert not list(tmp_path.rglob(cuda_package.PACKAGE.version))
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.parametrize("code", ["decode_failure", "backend_failure", "out_of_memory"])
+async def test_cuda_decode_failure_pins_vulkan_recovery_and_does_not_retry_on_reopen(
+    monkeypatch, tmp_path, code
+):
+    card = replace(DEVICE, device_id="gpu-2", description="NVIDIA GeForce RTX 4080")
+    preparations = []
+
+    class Worker(FakeASRWorkerClient):
+        async def discover(self):
+            return DEVICE, card
+
+        async def activate(self, *, model_path, device_id, backend):
+            activation = await super().activate(model_path=model_path, device_id=device_id)
+            return replace(activation, device=card, backend=backend)
+
+    async def prepare(_runtime, device_id, model_id):
+        preparations.append(device_id)
+        return tmp_path
+
+    monkeypatch.setattr(gpu_asr_module, "supports_cuda", lambda name, *, asr: asr)
+    monkeypatch.setattr(SharedGpuASRRuntime, "_prepare_cuda", prepare)
+    first = Worker(transcribe_error=ASRWorkerRequestError(code, attempt_started=True))
+    second, third = Worker(), Worker()
+    factory = FakeASRWorkerFactory([Worker(), first, second, third])
+    runtime = SharedGpuASRRuntime(process_factory=factory, clock=FakeClock())
+
+    async def activate():
+        return await runtime.activate_channel(
+            "self",
+            owner=_GPU_OWNERS["self"],
+            model_path=tmp_path / "model.gguf",
+            model_id=LOCAL_QWEN_GPU_MODEL_ID,
+            device_id="auto",
+        )
+
+    try:
+        await runtime.discover_devices()
+        assert (await activate()).backend == "cuda"
+        with pytest.raises(GpuASRDecodeDropped):
+            await runtime.submit("self", np.ones(1600, dtype=np.float32), speech_end_at=0)
+        assert (await activate()).backend == "vulkan"
+        assert first.is_closed
+        assert second.activate_calls == [(tmp_path / "model.gguf", card.device_id)]
+        assert not second.transcribe_calls
+        await runtime.deactivate_channel("self", owner=_GPU_OWNERS["self"])
+        assert (await activate()).backend == "vulkan"
+        assert preparations == [card.device_id]
+    finally:
+        await runtime.close()
+
+
+async def test_disabling_during_cuda_preparation_cancels_download_without_worker_fallback(
+    monkeypatch,
+):
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def discover(_worker):
+        return (replace(DEVICE, description="NVIDIA GeForce RTX 4080"),)
+
+    async def prepare(_runtime, device_id, model_id):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(FakeASRWorkerClient, "discover", discover)
+    monkeypatch.setattr(gpu_asr_module, "supports_cuda", lambda name, *, asr: asr)
+    monkeypatch.setattr(SharedGpuASRRuntime, "_prepare_cuda", prepare)
+    factory = FakeASRWorkerFactory([FakeASRWorkerClient()])
+    runtime = SharedGpuASRRuntime(process_factory=factory)
+    await runtime.discover_devices()
+    loading = asyncio.create_task(_activate(runtime))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1)
+        await runtime.deactivate_channel("self", owner=_GPU_OWNERS["self"])
+        with pytest.raises(asyncio.CancelledError):
+            await loading
+        assert cancelled.is_set()
+        assert factory.modes == ["discovery"]
+        assert runtime.state == GpuASRRuntimeState.STOPPED
+    finally:
+        await runtime.close()
+        await asyncio.gather(loading, return_exceptions=True)
+
+
 async def test_decode_failure_restarts_once_without_replaying_failed_utterance() -> None:
     native_failure = ASRWorkerRequestError(
         "decode_failure",
@@ -1285,7 +1517,7 @@ async def test_scoped_gpu_transcript_precedes_owned_file_cleanup(
     )
     session = await backend.open_session(projection=STTSessionProjection("scoped", "probe"))
     request = _scoped_gpu_request("self", "probe")
-    raw = bytearray(np.array([-32768, -16385, -1, 0, 1, 16385, 32767], dtype="<i2").tobytes())
+    raw = bytearray(np.arange(-32768, 32768, dtype="<i2").tobytes())
     original = bytes(raw)
     await session.begin_turn(request)
     await session.send_turn_audio(

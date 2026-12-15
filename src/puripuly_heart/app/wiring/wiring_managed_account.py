@@ -30,6 +30,7 @@ from puripuly_heart.app.services.settings.settings_transaction_result import (
 from puripuly_heart.app.services.translation_enable import TranslationEnableOwner
 from puripuly_heart.config.settings_vnext.schema import AppSettingsVNext
 from puripuly_heart.config.translation_values import MANAGED_GEMMA_MODELS
+from puripuly_heart.config.voice_routing import DirectVoiceCredentialStatus
 from puripuly_heart.core.diagnostics import emit_failure, exception_diagnostics
 from puripuly_heart.core.hardware_fingerprint import get_raw_hardware_fingerprint
 from puripuly_heart.core.installation_auth import InstallationAuth, managed_broker_base_url
@@ -108,6 +109,7 @@ class ManagedTranslationRuntimeAccess:
         TranslationRuntimeConfigurationPort | None,
     ]
     rebuild_llm: Callable[[], Awaitable[object]]
+    ensure_selected: Callable[[], Awaitable[bool]] | None = None
 
     def presence(self) -> tuple[bool, bool]:
         runtime = self.llm_runtime_provider()
@@ -385,6 +387,9 @@ def compose_managed_account(
     managed_gemma: ManagedGemmaTranslationOwner | None = None,
     sync_local_translation_demand: Callable[[], Awaitable[None]] | None = None,
     installation_auth: InstallationAuth | None = None,
+    direct_voice_state: Callable[[], tuple[bool, bool]] | None = None,
+    sync_direct_voice: Callable[[], Awaitable[None]] | None = None,
+    retry_direct_voice_credential: Callable[[], DirectVoiceCredentialStatus] | None = None,
 ) -> ManagedAccountComponents:
     auth_owner: ManagedAuthOwner | None = None
 
@@ -462,6 +467,7 @@ def compose_managed_account(
         ingress_provider=ingress_provider,
         founder_dialog=founder_dialog,
         persist_settings=persist_settings,
+        direct_voice_state=direct_voice_state,
     )
     translation_owner: TranslationEnableOwner | None = None
 
@@ -508,6 +514,7 @@ def compose_managed_account(
         founder_route=usage_owner.should_route_to_founder_letter,
         pending_sink=auth_owner.set_pending,
         runtime_ensurer=runtime.ensure,
+        ensure_selected_runtime=runtime.ensure_selected,
         usage_refresh_sink=usage_owner.schedule_usage_refresh,
         usage_refresh_now=lambda: usage_owner.refresh(auto_show_founder_letter=False),
         runtime_sink=lambda enabled: _set_runtime_enabled(
@@ -528,6 +535,11 @@ def compose_managed_account(
         log_error=log_error,
         founder_letter_sink=translation_adapter.show_founder_letter,
         teardown=teardown_translation,
+        sync_direct_voice=sync_direct_voice,
+        retry_direct_voice_credential=retry_direct_voice_credential,
+        direct_voice_selected_provider=(
+            (lambda: direct_voice_state()[0]) if direct_voice_state is not None else (lambda: False)
+        ),
     )
     pkce_flow = OpenRouterPkceFlowOwner(
         client_factory=lambda: OpenRouterPKCEClient(

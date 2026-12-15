@@ -16,7 +16,9 @@ from puripuly_heart.app.adapters.sync_secret_store import (
 from puripuly_heart.app.ports.provider_channel_runtime import ProviderChannelResetPort
 from puripuly_heart.app.ports.secret_store import SecretStorePort
 from puripuly_heart.app.wiring import wiring_llm_factory as _llm_factory
+from puripuly_heart.core.audio.gate import VrcMicAudioGate
 from puripuly_heart.core.local_asr.local_asr_provider_runtime import LocalASRProviderRuntimePort
+from puripuly_heart.core.local_asr.local_asr_provisioning import LocalASRInstallResultHandler
 from puripuly_heart.core.local_asr.local_stt_huggingface_xet_adapter import (
     HuggingFaceXetDownloadAdapter,
 )
@@ -25,8 +27,10 @@ from puripuly_heart.core.openrouter.openrouter_credentials import (
 )
 from puripuly_heart.core.peer_capture import (
     PeerCaptureAdmissionPort,
+    PeerCaptureSessionConfig,
     PeerCaptureTargetResolverPort,
 )
+from puripuly_heart.core.runtime.direct_voice_capture import DirectVoiceCaptureFactory
 from puripuly_heart.core.runtime.local_asr_provisioning import (
     LocalASRProvisioningOwner,
     ProvisioningDiagnosticSink,
@@ -42,7 +46,7 @@ from puripuly_heart.core.runtime.self_capture import (
     SelfCaptureStateChanged,
     SelfCaptureVadFactory,
 )
-from puripuly_heart.core.self_capture import SelfCaptureAdmissionPort
+from puripuly_heart.core.self_capture import SelfCaptureAdmissionPort, SelfCaptureSessionConfig
 
 from .wiring_composition import (
     create_audio_test_capture_adapter,
@@ -130,6 +134,7 @@ _WIRING_SECRET_KEYS_FOR_COMPATIBILITY_GUARD = (
     "alibaba_api_key_singapore",
     "alibaba_api_key",
     "local_llm_api_key",
+    "photo_api_key",
     "custom_stt_api_key",
 )
 
@@ -147,6 +152,8 @@ def compose_self_capture_session_owner(
     state_changed: SelfCaptureStateChanged | None = None,
     diagnostic_sink: SelfCaptureDiagnosticSink | None = None,
     audio_gate_reset: Callable[[], object] | None = None,
+    audio_gate: VrcMicAudioGate | None = None,
+    get_direct_voice: DirectVoiceCaptureFactory[SelfCaptureSessionConfig] | None = None,
 ) -> SelfCaptureSessionOwner:
     return SelfCaptureSessionOwner(
         admission=admission,
@@ -159,6 +166,8 @@ def compose_self_capture_session_owner(
         state_changed=state_changed,
         diagnostic_sink=diagnostic_sink,
         audio_gate_reset=audio_gate_reset,
+        audio_gate=audio_gate,
+        get_direct_voice=get_direct_voice,
     )
 
 
@@ -177,6 +186,7 @@ def compose_peer_capture_session_owner(
     state_changed=None,
     diagnostic_sink=None,
     local_asr_diagnostic_sink=None,
+    get_direct_voice: DirectVoiceCaptureFactory[PeerCaptureSessionConfig] | None = None,
 ) -> PeerCaptureSessionOwner:
     return PeerCaptureSessionOwner(
         admission=admission,
@@ -191,6 +201,7 @@ def compose_peer_capture_session_owner(
         state_changed=state_changed,
         diagnostic_sink=diagnostic_sink,
         local_asr_diagnostic_sink=local_asr_diagnostic_sink,
+        get_direct_voice=get_direct_voice,
     )
 
 
@@ -204,11 +215,13 @@ def create_local_asr_provisioning_owner(
     *,
     model_root: Path | None = None,
     state_changed: ProvisioningStateChanged | None = None,
+    gpu_install_result: LocalASRInstallResultHandler | None = None,
     diagnostic_sink: ProvisioningDiagnosticSink | None = None,
 ) -> LocalASRProvisioningOwner:
     return LocalASRProvisioningOwner(
         model_root=model_root,
         state_changed=state_changed,
+        gpu_install_result=gpu_install_result,
         diagnostic_sink=diagnostic_sink,
         huggingface_downloader=HuggingFaceXetDownloadAdapter(),
     )

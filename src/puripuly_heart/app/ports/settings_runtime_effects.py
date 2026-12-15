@@ -51,6 +51,8 @@ class SettingsRuntimeEffectsPort(Protocol[SettingsT]):
         self,
         current_settings: SettingsT | None,
         next_settings: SettingsT,
+        *,
+        desktop_baseline: SettingsT | None = None,
     ) -> SettingsRuntimeTransition[SettingsT]: ...
 
     def activate_before_persist(
@@ -69,6 +71,10 @@ class SettingsRuntimeEffectsPort(Protocol[SettingsT]):
     def apply_activation_notice(self, settings: SettingsT) -> None: ...
 
     def sync_stt_signatures(self, settings: SettingsT) -> None: ...
+
+    def preset_configuration_converged(self, settings: SettingsT) -> bool: ...
+
+    async def apply_preset_configuration(self, settings: SettingsT) -> None: ...
 
     def state(self, settings: SettingsT) -> SettingsRuntimeState: ...
 

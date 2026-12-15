@@ -6,6 +6,20 @@ import flet as ft
 
 if sys.platform.startswith("linux"):
     PuriListView = ft.ListView
+    PuriCaptionColumn = ft.Column
+
+    class PuriCaptionSlot(ft.Column):
+        def __init__(self, *, compact=False, **kwargs):
+            super().__init__(**kwargs)
+            self.compact = compact
+
+    class PuriReadingText(ft.Text):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.reading_runs = []
+            self.reading_size = 14
+            self.reading_band = 18
+            self.reserve_readings = False
 
     class PuriScrollView(ft.ListView):
         def __init__(self, *, content: ft.Control, follow_to_end: bool = False, **kwargs):
@@ -26,6 +40,18 @@ if sys.platform.startswith("linux"):
             self.controls = [control]
 
 else:
-    from puri_scroll import PuriListView, PuriScrollView
+    from puri_scroll import (
+        PuriCaptionColumn,
+        PuriCaptionSlot,
+        PuriListView,
+        PuriReadingText,
+        PuriScrollView,
+    )
 
-__all__ = ["PuriListView", "PuriScrollView"]
+__all__ = [
+    "PuriCaptionColumn",
+    "PuriCaptionSlot",
+    "PuriReadingText",
+    "PuriListView",
+    "PuriScrollView",
+]

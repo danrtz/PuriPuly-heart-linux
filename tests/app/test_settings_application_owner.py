@@ -141,6 +141,8 @@ class FakeRuntimeEffects:
         self,
         current_settings: AppSettingsVNext | None,
         next_settings: AppSettingsVNext,
+        *,
+        desktop_baseline: AppSettingsVNext | None = None,
     ) -> SettingsRuntimeTransition[AppSettingsVNext]:
         self.events.append("prepare")
         return SettingsRuntimeTransition(

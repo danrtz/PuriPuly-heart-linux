@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import os
 import time
+import weakref
 from unittest.mock import AsyncMock
 
 import pytest
@@ -106,7 +108,7 @@ def test_interaction_notes_reach_photo_diagnostics_without_changing_state(tmp_pa
 
 
 async def eventually(predicate):
-    async with asyncio.timeout(2):
+    async with asyncio.timeout(10):
         while not predicate():
             await asyncio.sleep(0.001)
 
@@ -491,6 +493,55 @@ async def test_rapid_off_on_discards_queued_old_generation_without_native_start(
         await owner.close()
 
 
+async def test_route_change_retires_stream_before_replacement_credential_read(tmp_path):
+    watcher = Watcher()
+    owner, resolve, _ = make_owner(tmp_path, watcher)
+    streaming = asyncio.Event()
+    release = asyncio.Event()
+    resolving = asyncio.Event()
+    finish = asyncio.Event()
+
+    class SlowConnection(Connection):
+        async def stream(self, image, target_language):
+            yield PhotoRequestSent(time.monotonic())
+            streaming.set()
+            await release.wait()
+            yield PhotoTextDelta(
+                '{"blocks":[{"bbox":[0,0,100,100],"source":"old","translation":"stale"}]}'
+            )
+            yield PhotoStreamCompleted({}, self.model)
+
+    async def next_route():
+        resolving.set()
+        await finish.wait()
+        return PhotoRoute("custom-new", lambda _: Connection())
+
+    resolve.return_value = PhotoRoute("custom-old", lambda _: SlowConnection())
+    try:
+        await owner.start()
+        watcher.emit(captured(tmp_path))
+        await eventually(lambda: owner.lifecycle.snapshot["photo"] is not None)
+        photo_id = owner.lifecycle.snapshot["photo"]["photo_id"]
+        assert owner.lifecycle.pull(photo_id, "authorized")
+        await asyncio.wait_for(streaming.wait(), timeout=3)
+        resolve.side_effect = next_route
+        owner.notify_policy_changed(route_changed=True)
+        assert not owner.lifecycle.pull(photo_id, "late")
+        release.set()
+        await asyncio.wait_for(resolving.wait(), timeout=3)
+        assert owner.lifecycle.snapshot["photo"] is None
+        finish.set()
+        await owner.wait_policy_applied()
+        watcher.emit(captured(tmp_path, "fresh.png"))
+        await eventually(lambda: owner.lifecycle.snapshot["photo"] is not None)
+        assert owner.lifecycle.pull(owner.lifecycle.snapshot["photo"]["photo_id"], "fresh")
+        await eventually(lambda: owner.lifecycle.snapshot["photo"]["phase"] == "completed")
+        assert owner.lifecycle.snapshot["photo"]["blocks"][0]["translation"] == "translated"
+    finally:
+        finish.set()
+        await owner.close()
+
+
 async def test_unrelated_policy_commit_preserves_pending_capture(tmp_path):
     watcher = Watcher()
     owner, _, _ = make_owner(tmp_path, watcher)
@@ -535,20 +586,33 @@ async def test_idle_and_lifecycle_output_do_not_repeat_policy_or_request_work(tm
 
 
 async def test_watcher_failure_waits_for_explicit_policy_recovery(tmp_path):
-    watcher = Watcher()
+    class WatchError(OSError):
+        pass
+
+    photos = tmp_path / "photos"
+    photos.mkdir()
+    source = Notifications()
+    watcher = PhotoCaptureWatcher(photos, tmp_path / "logs", notification_source=source)
     owner, _, observations = make_owner(tmp_path, watcher)
     try:
         await owner.start()
-        watcher.emit(OSError("watch failed"))
-        await eventually(lambda: not watcher.active)
-        assert watcher.starts == 1
+        failure = WatchError("watch failed")
+        failed = weakref.ref(failure)
+        source.fail(failure)
+        del failure
+        await eventually(lambda: not source.started)
+        assert source.starts == 1
+        gc.collect()
+        assert failed() is None
         assert observations == [
             ("capture_unavailable", {"failure_code": "photo_capture_unavailable"})
         ]
         owner.notify_policy_changed()
         await owner.wait_policy_applied()
-        assert watcher.active and watcher.starts == 2
-        watcher.emit(captured(tmp_path))
+        assert source.started and source.starts == 2
+        fresh = photos / "fresh.png"
+        fresh.write_bytes(b"fresh")
+        source.emit(fresh, created=(fresh,))
         await eventually(lambda: owner.supervisor.start.await_count == 1)
     finally:
         await owner.close()

@@ -48,6 +48,7 @@ class SettingsModal:
         two_column: bool = False,
         left_column_sections: int = 1,
         multi_select: bool = False,
+        min_selected: int = 1,
         on_selection_change: Callable[[tuple[str, ...]], None] | None = None,
     ):
         """Initialize settings modal.
@@ -72,6 +73,7 @@ class SettingsModal:
         self._two_column = two_column
         self._left_column_sections = left_column_sections
         self._multi_select = multi_select
+        self._min_selected = max(0, int(min_selected))
         self._on_selection_change = on_selection_change
         self._dialog: ft.AlertDialog | None = None
         self._option_list: PuriListView | ft.Row | None = None
@@ -321,6 +323,7 @@ class SettingsModal:
                 ],
                 spacing=8,
                 horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                tight=True,
             )
         else:
             content = ft.Text(
@@ -336,7 +339,7 @@ class SettingsModal:
             bgcolor=bg_color,
             border_radius=16,
             border=border,
-            padding=ft.Padding.all(24),
+            padding=ft.Padding.symmetric(horizontal=24, vertical=12),
             alignment=ft.Alignment.CENTER,
             on_click=None if option.disabled else lambda e, val=option.value: self._select(val),
             on_hover=None if option.disabled else self._on_item_hover,
@@ -435,7 +438,7 @@ class SettingsModal:
         """Handle option selection."""
         if self._multi_select:
             if value in self._selected:
-                if len(self._selected) <= 1:
+                if len(self._selected) <= self._min_selected:
                     return
                 self._selected.remove(value)
             else:

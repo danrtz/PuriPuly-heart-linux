@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 
+from puripuly_heart.config.voice_routing import DirectVoiceCredentialStatus
 from puripuly_heart.core.messages import TransactionResult
 
 
@@ -20,6 +21,8 @@ class TranslationEnableState:
     managed_local_key_available: bool
     managed_release_service_available: bool
     ingress_frozen: bool
+    direct_voice_selected: bool = False
+    direct_voice_ready: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,8 +78,12 @@ class TranslationEnableOwner:
     teardown: TranslationEnableTeardown | None = None
     starting_sink: TranslationEnableStartingSink | None = None
     mutation_settled: Callable[[], None] | None = None
+    sync_direct_voice: TranslationEnableTeardown | None = None
+    retry_direct_voice_credential: Callable[[], DirectVoiceCredentialStatus] | None = None
+    direct_voice_selected_provider: Callable[[], bool] | None = None
     intent_enabled: bool = False
     generation: int = 0
+    ensure_selected_runtime: Callable[[], Awaitable[bool]] | None = None
     _ingress_stopped: bool = field(init=False, default=False, repr=False)
     _active_requests: dict[asyncio.Task | None, int] = field(
         init=False, default_factory=dict, repr=False
@@ -89,6 +96,25 @@ class TranslationEnableOwner:
 
     def intent_matches(self, *, enabled: bool, generation: int) -> bool:
         return generation == self.generation and self.intent_enabled == bool(enabled)
+
+    def reconcile_prepared_runtime(self) -> bool:
+        if not self.intent_enabled:
+            return True
+        state = self.state_provider()
+        if (
+            self._ingress_stopped
+            or state.ingress_frozen
+            or not state.runtime_available
+            or not state.llm_available
+            or (state.managed_selected and not state.managed_local_key_available)
+        ):
+            return False
+        if not state.translation_enabled:
+            self.clear_context()
+            self.runtime_sink(True)
+            self.dashboard_sink(True)
+            self.log_basic("[Translation] Enabled")
+        return True
 
     def _publish_starting(self, starting: bool) -> None:
         if self.starting_sink is not None:
@@ -134,7 +160,21 @@ class TranslationEnableOwner:
         if enabled:
             self._publish_starting(True)
         try:
-            if enabled and state.managed_selected:
+            if (
+                enabled
+                and not state.direct_voice_selected
+                and self.ensure_selected_runtime is not None
+            ):
+                selected_ready = await self.ensure_selected_runtime()
+                if not self.intent_matches(enabled=True, generation=request_generation):
+                    return False
+                state = self.state_provider()
+                if not selected_ready and not state.managed_selected:
+                    self.runtime_sink(False)
+                    self.dashboard_sink(False)
+                    self.log_error("Translation is ON but LLM provider is not configured.")
+                    return False
+            if enabled and state.managed_selected and not state.direct_voice_selected:
                 if not await self._prepare_managed(
                     request_generation, state, allow_authorization=allow_authorization
                 ):
@@ -145,16 +185,36 @@ class TranslationEnableOwner:
             ):
                 return False
             state = self.state_provider()
-            if enabled and not state.llm_available:
+            if enabled and state.direct_voice_selected and not state.direct_voice_ready:
+                credential = (
+                    self.retry_direct_voice_credential()
+                    if self.retry_direct_voice_credential is not None
+                    else "missing"
+                )
+                if credential != "available":
+                    if not previous_enabled:
+                        self.dashboard_sink(False)
+                    self.log_error(
+                        "Cannot read the Gemini API key. Check the credential store and retry."
+                        if credential == "unknown"
+                        else "Gemini Live Translate requires a Gemini API key."
+                    )
+                    return False
+            if enabled and not state.direct_voice_selected and not state.llm_available:
                 self.runtime_sink(False)
                 self.dashboard_sink(False)
                 self.log_error("Translation is ON but LLM provider is not configured.")
                 return False
-            self.clear_context()
+            if not state.direct_voice_selected:
+                self.clear_context()
             self.runtime_sink(enabled)
             if enabled:
                 try:
-                    await self.warmup()
+                    if state.direct_voice_selected:
+                        if self.sync_direct_voice is not None:
+                            await self.sync_direct_voice()
+                    else:
+                        await self.warmup()
                 except BaseException:
                     if self.intent_matches(enabled=True, generation=request_generation):
                         self.runtime_sink(False)
@@ -163,7 +223,10 @@ class TranslationEnableOwner:
                 if not self.intent_matches(enabled=True, generation=request_generation):
                     return False
             else:
-                await self._teardown()
+                if state.direct_voice_selected and self.sync_direct_voice is not None:
+                    await self.sync_direct_voice()
+                if not state.direct_voice_selected:
+                    await self._teardown()
             applied = self.state_provider().translation_enabled
             if applied != previous_enabled:
                 self.log_basic("[Translation] Enabled" if applied else "[Translation] Disabled")
@@ -195,6 +258,16 @@ class TranslationEnableOwner:
         if result.transaction_result is not None:
             self.result_sink(result.transaction_result)
         if result.ready:
+            if self.ensure_selected_runtime is not None:
+                selected = await self.ensure_selected_runtime()
+                if not self.intent_matches(enabled=True, generation=request_generation):
+                    return False
+                if not selected:
+                    self.runtime_sink(False)
+                    self.dashboard_sink(False)
+                    return False
+                self.usage_refresh_sink()
+                return True
             current = self.state_provider()
             if not current.llm_available:
                 await self.runtime_ensurer("if_missing")
@@ -221,6 +294,13 @@ class TranslationEnableOwner:
         await self.teardown()
 
     def disable_for_managed_exhaustion(self, *, reopen_founder_letter: bool) -> None:
+        direct_voice_selected = (
+            self.direct_voice_selected_provider()
+            if self.direct_voice_selected_provider is not None
+            else self.state_provider().direct_voice_selected
+        )
+        if direct_voice_selected:
+            return
         self.record_intent(False)
         self.pending_sink(False)
         self._publish_starting(False)

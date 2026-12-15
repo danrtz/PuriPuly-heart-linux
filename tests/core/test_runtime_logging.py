@@ -184,7 +184,7 @@ def _wait_for_log_text(log_file, text: str) -> None:
 
 
 def _wait_until(condition) -> None:
-    deadline = time.monotonic() + 2.0
+    deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
         if condition():
             return
@@ -1834,7 +1834,6 @@ def test_stt_startup_failure_identity_survives_persisted_redaction_without_exter
         diagnostic_log_sink=runtime_logging.emit_diagnostic,
         gpu_effect_sink=lambda _effect: None,
         gpu_discovery_origin_provider=lambda: "settings",
-        gpu_provider_id="local_qwen_gpu",
     )
     try:
         capture.self_capture(

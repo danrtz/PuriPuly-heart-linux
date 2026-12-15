@@ -6,6 +6,7 @@ from threading import Lock
 from typing import Callable, Literal, Protocol, cast
 
 from puripuly_heart.config.vad_defaults import DEFAULT_STABLE_VAD_HANGOVER_MS
+from puripuly_heart.core.chatbox_format import DEFAULT_CHATBOX_SOURCE_FORMAT
 
 TranslationRuntimeConfigField = Literal[
     "source_language",
@@ -17,9 +18,11 @@ TranslationRuntimeConfigField = Literal[
     "peer_source_mode",
     "system_prompt",
     "chatbox_include_source",
+    "chatbox_source_format",
     "fallback_transcript_only",
     "translation_enabled",
     "peer_translation_enabled",
+    "self_direct_voice",
     "concurrency_limit",
     "integrated_context_enabled",
     "hangover_s",
@@ -58,6 +61,7 @@ class TranslationRuntimeConfig:
     peer_source_mode: str = "manual"
     system_prompt: str = ""
     chatbox_include_source: bool = True
+    chatbox_source_format: str = DEFAULT_CHATBOX_SOURCE_FORMAT
     fallback_transcript_only: bool = False
     translation_enabled: bool = True
     peer_translation_enabled: bool = False
@@ -74,6 +78,7 @@ class TranslationRuntimeConfig:
     low_latency_spec_retry_max: int = 1
     low_latency_finalize_wait_ms: int = 400
     low_latency_awaiting_vad_timeout_s: float = 3.0
+    self_direct_voice: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.concurrency_limit, bool) or not isinstance(self.concurrency_limit, int):
@@ -99,6 +104,10 @@ class TranslationRuntimeConfig:
         object.__setattr__(self, "target_language", target_language)
         object.__setattr__(self, "self_target_languages", normalized_targets)
 
+    @property
+    def chatbox_retention_format(self) -> str | None:
+        return self.chatbox_source_format if self.chatbox_include_source else None
+
 
 def translation_configs_match(
     left: TranslationRuntimeConfig,
@@ -115,6 +124,7 @@ def translation_configs_match(
         left.system_prompt,
         left.translation_enabled,
         left.peer_translation_enabled,
+        left.self_direct_voice,
         left.integrated_context_enabled,
         left.context_time_window_s,
         left.context_max_entries,
@@ -131,6 +141,7 @@ def translation_configs_match(
         right.system_prompt,
         right.translation_enabled,
         right.peer_translation_enabled,
+        right.self_direct_voice,
         right.integrated_context_enabled,
         right.context_time_window_s,
         right.context_max_entries,
@@ -216,12 +227,13 @@ _FIELDS_BY_CATEGORY: dict[
     ),
     TranslationRuntimeConfigCategory.PROMPT: frozenset({"system_prompt"}),
     TranslationRuntimeConfigCategory.OUTPUT: frozenset(
-        {"chatbox_include_source", "fallback_transcript_only"}
+        {"chatbox_include_source", "chatbox_source_format", "fallback_transcript_only"}
     ),
     TranslationRuntimeConfigCategory.ENABLEMENT: frozenset(
         {
             "translation_enabled",
             "peer_translation_enabled",
+            "self_direct_voice",
             "integrated_context_enabled",
         }
     ),

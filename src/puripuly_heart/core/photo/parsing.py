@@ -3,7 +3,10 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from json.decoder import scanstring
 from typing import Literal
+
+from .prompt import LAYOUT_HINTS
 
 BBox = tuple[int, int, int, int]
 
@@ -17,6 +20,7 @@ class PhotoBlock:
     bbox: BBox
     source: str
     translation: str
+    layout: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +45,7 @@ class BlockComplete:
     bbox: BBox
     source: str
     translation: str
+    layout: str | None = None
     kind: Literal["block_complete"] = field(default="block_complete", init=False)
 
 
@@ -56,8 +61,9 @@ _PUNCTUATION = {
 
 
 class PhotoBlockParser:
-    def __init__(self, *, google: bool = False) -> None:
-        self._fields = ("box_2d" if google else "bbox", "source", "translation")
+    def __init__(self, *, google: bool = False, custom: bool = False) -> None:
+        self._boxes = ("bbox_2d", "box_2d", "bbox") if custom else ("box_2d" if google else "bbox",)
+        self._fields = (*self._boxes, "source", "layout", "translation")
         self._state = "preamble"
         self._depth = 0
         self._string: list[str] | None = None
@@ -70,6 +76,7 @@ class PhotoBlockParser:
         self._bbox: BBox | None = None
         self._source: str | None = None
         self._translation: str | None = None
+        self._layout: str | None = None
         self._blocks: list[PhotoBlock] = []
         self._error: PhotoParseError | None = None
         self._finished = False
@@ -115,7 +122,9 @@ class PhotoBlockParser:
                 token = "".join(self._string)
                 self._string = None
                 try:
-                    value = json.loads(token)
+                    value, end = scanstring(token, 1)
+                    if end != len(token):
+                        value = json.loads(token)
                 except ValueError:
                     self._fail("invalid JSON string")
                 self._accept_string(value, events)
@@ -179,10 +188,11 @@ class PhotoBlockParser:
             self._bbox = None
             self._source = None
             self._translation = None
+            self._layout = None
             self._state = "block_key"
             return
         if self._state == "field_value":
-            if self._field_name == self._fields[0]:
+            if self._field_name in self._boxes:
                 if char != "[":
                     self._fail("bbox must be an array")
                 self._depth += 1
@@ -219,13 +229,14 @@ class PhotoBlockParser:
             if self._bbox is None or self._source is None or self._translation is None:
                 self._fail("incomplete block")
             self._depth -= 1
-            block = PhotoBlock(self._bbox, self._source, self._translation)
+            block = PhotoBlock(self._bbox, self._source, self._translation, self._layout)
             events.append(
                 BlockComplete(
                     index=len(self._blocks),
                     bbox=block.bbox,
                     source=block.source,
                     translation=block.translation,
+                    layout=block.layout,
                 )
             )
             self._blocks.append(block)
@@ -250,7 +261,7 @@ class PhotoBlockParser:
         elif self._state == "block_key":
             if value not in self._fields:
                 self._fail(f"unexpected block field {value!r}")
-            if value in self._seen_fields:
+            if value in self._seen_fields or (value in self._boxes and self._bbox is not None):
                 self._fail(f"duplicate block field {value!r}")
             self._seen_fields.add(value)
             self._field_name = value
@@ -258,6 +269,9 @@ class PhotoBlockParser:
         elif self._state == "field_value" and self._field_name == "source":
             self._source = value
             self._emit_source(events)
+            self._state = "field_separator"
+        elif self._state == "field_value" and self._field_name == "layout":
+            self._layout = value if value in LAYOUT_HINTS else None
             self._state = "field_separator"
         elif self._state == "field_value" and self._field_name == "translation":
             self._translation = value

@@ -8,6 +8,8 @@ import tempfile
 
 import websockets
 
+from puripuly_heart.core.overlay.manifest import OVERLAY_CONTRACT_VERSION
+
 repo = pathlib.Path(__file__).resolve().parents[3]
 parser = argparse.ArgumentParser(
     description="Test native subtitles against a separate simulated Monado headset; never changes your active VR runtime."
@@ -118,8 +120,8 @@ async def run():
                 manifest.write_text(
                     json.dumps(
                         {
-                            "contract_version": 15,
-                            "app_version": "2.7.0",
+                            "contract_version": OVERLAY_CONTRACT_VERSION,
+                            "app_version": "2.14.0",
                             "overlay_instance_id": "linux-integration-test",
                             "bridge_url": f"ws://127.0.0.1:{port}",
                             "session_token": "isolated-test",
@@ -155,7 +157,9 @@ async def run():
                     ), (revision, status)
                 assert any(
                     e.get("latest_applied_revision") == 3
-                    and e.get("classification") == "no_drawable_content"
+                    and e.get("classification") == "intentional_hidden"
+                    and e.get("confirmed_hide") is True
+                    and e.get("observed_runtime_visible") is False
                     for e in status
                 )
                 print(

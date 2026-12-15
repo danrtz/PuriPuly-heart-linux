@@ -50,12 +50,6 @@ class WindowsDirectoryNotifications:
             raise RuntimeError("Photo directory notifications require Windows")
         self._loop = asyncio.get_running_loop()
         self._available.clear()
-        with self._lock:
-            self._paths.clear()
-            self._created.clear()
-            self._rescan = False
-            self._failure = None
-            self._notified = False
         self._active = True
         try:
             for root in dict.fromkeys(roots):
@@ -113,6 +107,12 @@ class WindowsDirectoryNotifications:
         try:
             await run_owned_thread_call(lambda: self._join(watches))
         finally:
+            with self._lock:
+                self._paths.clear()
+                self._created.clear()
+                self._rescan = False
+                self._failure = None
+                self._notified = False
             self._loop = None
             self._available.set()
 
@@ -352,3 +352,88 @@ class _DirectoryWatch:
             if event is not None:
                 kernel.CloseHandle(event)
             self._ready.set()
+
+
+class LinuxDirectoryNotifications:
+    def __init__(self) -> None:
+        self._watch = None
+        self._directories: dict[int, Path] = {}
+
+    async def start(self, roots: tuple[Path, ...]) -> None:
+        from inotify_simple import INotify
+
+        self._roots = roots
+        self._watch = INotify(nonblocking=True)
+        await run_owned_thread_call(self._register)
+
+    def _register(self) -> None:
+        from inotify_simple import flags
+
+        mask = (
+            flags.CREATE
+            | flags.MOVED_TO
+            | flags.MOVED_FROM
+            | flags.DELETE
+            | flags.MODIFY
+            | flags.DELETE_SELF
+            | flags.MOVE_SELF
+        )
+        for root in self._roots:
+            closest = root
+            while not closest.is_dir() and closest.parent != closest:
+                closest = closest.parent
+            directories = [closest]
+            if closest == root and root == self._roots[0]:
+                directories.extend(Path(path) for path, _, _ in os.walk(root) if Path(path) != root)
+            for directory in directories:
+                try:
+                    self._directories[self._watch.add_watch(directory, mask)] = directory
+                except FileNotFoundError:
+                    continue
+
+    async def wait_changes(self) -> DirectoryChanges:
+        from inotify_simple import flags
+
+        loop = asyncio.get_running_loop()
+        ready = asyncio.Event()
+        fd = self._watch.fileno()
+        loop.add_reader(fd, ready.set)
+        try:
+            while True:
+                await ready.wait()
+                ready.clear()
+                paths, created = set(), set()
+                refresh = False
+                for event in self._watch.read(timeout=0):
+                    if event.mask & flags.Q_OVERFLOW:
+                        refresh = True
+                        continue
+                    directory = self._directories.get(event.wd)
+                    if directory is None:
+                        continue
+                    if event.mask & (flags.IGNORED | flags.MOVE_SELF | flags.DELETE_SELF):
+                        self._directories.pop(event.wd, None)
+                        refresh = True
+                        continue
+                    path = directory / event.name
+                    if not any(
+                        root == path or root in path.parents or path in root.parents
+                        for root in self._roots
+                    ):
+                        continue
+                    paths.add(path)
+                    if event.mask & (flags.CREATE | flags.MOVED_TO):
+                        created.add(path)
+                        refresh |= bool(event.mask & flags.ISDIR)
+                if refresh:
+                    await run_owned_thread_call(self._register)
+                if paths or refresh:
+                    return DirectoryChanges(frozenset(paths), frozenset(created), rescan=refresh)
+        finally:
+            loop.remove_reader(fd)
+
+    async def close(self) -> None:
+        if self._watch is not None:
+            self._watch.close()
+            self._watch = None
+        self._directories.clear()

@@ -13,6 +13,7 @@ from puripuly_heart.composition.application_runtime import compose_application_r
 from puripuly_heart.core.diagnostics import emit_failure, exception_diagnostics
 from puripuly_heart.core.lifecycle import SHUTDOWN_PHASE_CLOSE_LOGGING_DIAGNOSTICS
 from puripuly_heart.core.messages import ErrorDiagnostics
+from puripuly_heart.core.readings import ReadingService
 from puripuly_heart.core.runtime_logging import (
     RuntimeLoggingSinks,
     install_headless_console_privacy_filter,
@@ -89,6 +90,7 @@ class HeadlessApplicationPresentation:
     """Nonvisual scheduling, localization, event consumption and interaction state."""
 
     debug_ui_preview = False
+    mic_final_sink = None
 
     def __init__(self) -> None:
         self.application: UiApplicationPort | None = None
@@ -156,7 +158,11 @@ class HeadlessApplicationPresentation:
                 emit_failure(logger, diagnostics)
 
     def create_ui_event_bridge(
-        self, *, event_queue: object, runtime_logging: object
+        self,
+        *,
+        event_queue: object,
+        runtime_logging: object,
+        reading_service: ReadingService | None = None,
     ) -> UIEventBridge:
         app = self.application
         if app is None:

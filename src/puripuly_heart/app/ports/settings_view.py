@@ -16,7 +16,15 @@ from puripuly_heart.config.provider_values import (
     QwenRegion,
     STTProviderName,
 )
-from puripuly_heart.config.translation_values import TranslationConnection, TranslationModel
+from puripuly_heart.config.translation_values import (
+    ASR_LLM_VOICE_ROUTE,
+    TranslationConnection,
+    TranslationModel,
+)
+from puripuly_heart.core.chatbox_format import (
+    DEFAULT_CHATBOX_CUSTOM_FORMAT,
+    DEFAULT_CHATBOX_SOURCE_FORMAT,
+)
 from puripuly_heart.core.messages import TransactionResult
 
 
@@ -129,6 +137,8 @@ class ProviderSettingsSnapshot:
     verified: ProviderVerificationSnapshot
     qwen_api_host_beijing: str = ""
     qwen_api_host_singapore: str = ""
+    self_voice_route: str = ASR_LLM_VOICE_ROUTE
+    peer_voice_route: str = ASR_LLM_VOICE_ROUTE
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +166,15 @@ class GeneralSettingsSnapshot:
     photo_enabled: bool = True
     photo_route: str = "managed"
     photo_delete_translated: bool = False
+    photo_base_url: str = "http://127.0.0.1:11434/v1"
+    photo_model: str = ""
+    photo_extra_body_json: str = "{}"
+    photo_coordinates: str = "auto"
+    chatbox_source_format: str = DEFAULT_CHATBOX_SOURCE_FORMAT
+    chatbox_custom_format: str = DEFAULT_CHATBOX_CUSTOM_FORMAT
+    japanese_furigana: bool = False
+    korean_romanization: bool = False
+    mandarin_pinyin: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,12 +271,32 @@ class ChatboxSourceSettingsIntent:
 
 
 @dataclass(frozen=True, slots=True)
+class ChatboxSourceFormatSettingsIntent:
+    format: str
+    custom_format: str
+
+
+@dataclass(frozen=True, slots=True)
 class ActivationNoticeSettingsIntent:
     enabled: bool
 
 
 @dataclass(frozen=True, slots=True)
 class ClipboardSettingsIntent:
+    enabled: bool
+
+
+ReadingSetting = Literal["japanese_furigana", "korean_romanization", "mandarin_pinyin"]
+READING_SETTINGS: tuple[ReadingSetting, ...] = (
+    "japanese_furigana",
+    "korean_romanization",
+    "mandarin_pinyin",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ReadingSettingsIntent:
+    setting: ReadingSetting
     enabled: bool
 
 
@@ -271,6 +310,14 @@ class PhotoRouteSettingsIntent:
     route: str
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class PhotoServerSettingsIntent:
+    base_url: str | None = None
+    model: str | None = None
+    extra_body_json: str | None = None
+    coordinates: str | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class PhotoDeleteTranslatedSettingsIntent:
     enabled: bool
@@ -281,6 +328,7 @@ class PhotoStatusSnapshot:
     route: str | None
     remaining: int | None = None
     allowance: int | None = None
+    coordinates: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -356,11 +404,14 @@ ImmediateSettingsIntent: TypeAlias = (
     | OscConnectionSettingsIntent
     | VrcMicInterceptSettingsIntent
     | ChatboxSourceSettingsIntent
+    | ChatboxSourceFormatSettingsIntent
     | ActivationNoticeSettingsIntent
     | ClipboardSettingsIntent
     | HighPrioritySettingsIntent
+    | ReadingSettingsIntent
     | PhotoEnabledSettingsIntent
     | PhotoRouteSettingsIntent
+    | PhotoServerSettingsIntent
     | PhotoDeleteTranslatedSettingsIntent
     | PeerExpectedLanguagesIntent
     | CustomVocabularySettingsIntent
@@ -400,6 +451,16 @@ class ScribeSpeakerDiarizationEdit:
 @dataclass(frozen=True, slots=True)
 class PeerSttProviderEdit:
     provider: STTProviderName
+
+
+@dataclass(frozen=True, slots=True)
+class SelfVoiceRouteEdit:
+    route: str
+
+
+@dataclass(frozen=True, slots=True)
+class PeerVoiceRouteEdit:
+    route: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -484,6 +545,8 @@ ProviderSettingsEdit: TypeAlias = (
     | SonioxSpeakerDiarizationEdit
     | ScribeSpeakerDiarizationEdit
     | PeerSttProviderEdit
+    | SelfVoiceRouteEdit
+    | PeerVoiceRouteEdit
     | SttGpuDeviceEdit
     | LlmGpuDeviceEdit
     | TranslationSelectionEdit
@@ -527,6 +590,7 @@ __all__ = [
     "AudioInputSettingsIntent",
     "AudioSettingsChange",
     "AudioSettingsIntent",
+    "ChatboxSourceFormatSettingsIntent",
     "ChatboxSourceSettingsIntent",
     "CloudFreeTierProvidersEdit",
     "ScribeSpeakerDiarizationEdit",
@@ -565,9 +629,11 @@ __all__ = [
     "PeerVadHangoverIntent",
     "PeerVadPreRollIntent",
     "PeerVadSpeechThresholdIntent",
+    "PeerVoiceRouteEdit",
     "PhotoDeleteTranslatedSettingsIntent",
     "PhotoEnabledSettingsIntent",
     "PhotoRouteSettingsIntent",
+    "PhotoServerSettingsIntent",
     "PhotoStatusSnapshot",
     "PromptApplyIntent",
     "PromptSettingsSnapshot",
@@ -578,8 +644,12 @@ __all__ = [
     "QwenBeijingApiHostEdit",
     "QwenRegionEdit",
     "QwenSingaporeApiHostEdit",
+    "READING_SETTINGS",
+    "ReadingSetting",
+    "ReadingSettingsIntent",
     "SelfSttProviderEdit",
     "SelfVadSettingsIntent",
+    "SelfVoiceRouteEdit",
     "SettingsApplyOutcome",
     "SttGpuDeviceEdit",
     "SystemPromptEdit",

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -16,7 +17,13 @@ from puripuly_heart.app.ports.ui_models import (
     OverlayPeerPresentationState,
 )
 from puripuly_heart.core.messages import ErrorDiagnostics
-from puripuly_heart.core.runtime.output import UIEventBridgePort
+from puripuly_heart.core.readings import ReadingService
+from puripuly_heart.core.runtime.output import UIEventBridgePort as OutputEventBridgePort
+from puripuly_heart.domain.models import Transcript
+
+
+class UIEventBridgePort(OutputEventBridgePort, Protocol):
+    def refresh_readings(self) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +43,9 @@ class SettingsRenderResult:
 
 
 class UiPresentationPort(Protocol):
+    @property
+    def mic_final_sink(self) -> Callable[[Transcript], None] | None: ...
+
     @property
     def debug_ui_preview(self) -> bool: ...
 
@@ -67,6 +77,7 @@ class UiPresentationPort(Protocol):
         *,
         event_queue: object,
         runtime_logging: object,
+        reading_service: ReadingService | None = None,
     ) -> UIEventBridgePort: ...
 
     def set_dashboard_translation_enabled(self, enabled: bool) -> None: ...

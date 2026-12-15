@@ -64,8 +64,6 @@ from puripuly_heart.app.services.local_asr.local_asr_readiness import (
     LocalASRReadinessAsyncEffect,
     LocalASRReadinessChannelProvider,
     LocalASRReadinessEffectSink,
-    LocalASRReadinessGpuPendingSink,
-    LocalASRReadinessGpuStateProvider,
     LocalASRReadinessGpuValidator,
     LocalASRReadinessLoadLogSink,
     LocalASRReadinessOwner,
@@ -83,6 +81,7 @@ from puripuly_heart.app.services.provider.provider_credential_verification impor
 from puripuly_heart.config.alibaba_connection import AlibabaConnection
 from puripuly_heart.core.local_asr.local_asr_provider_runtime import ProviderRuntimeRecoveryQuiesce
 from puripuly_heart.core.peer_capture import (
+    PeerCaptureAdmission,
     PeerCaptureAdmissionPort,
     PeerCaptureTargetResolverPort,
 )
@@ -211,14 +210,12 @@ def create_local_asr_diagnostics_owner(
     diagnostic_log_sink: LocalASRDiagnosticLogSink,
     gpu_effect_sink: LocalASRDiagnosticsGpuEffectSink,
     gpu_discovery_origin_provider: LocalASRGpuDiscoveryOriginProvider,
-    gpu_provider_id: str,
 ) -> LocalASRDiagnosticsOwner:
     return LocalASRDiagnosticsOwner(
         basic_log_sink=basic_log_sink,
         diagnostic_log_sink=diagnostic_log_sink,
         gpu_effect_sink=gpu_effect_sink,
         gpu_discovery_origin_provider=gpu_discovery_origin_provider,
-        gpu_provider_id=gpu_provider_id,
     )
 
 
@@ -256,8 +253,6 @@ def create_local_asr_readiness_owner(
     rebuild_self_provider: LocalASRReadinessAsyncEffect,
     probe_self_provider: LocalASRReadinessAsyncEffect,
     validate_gpu_activation: LocalASRReadinessGpuValidator,
-    gpu_state_provider: LocalASRReadinessGpuStateProvider,
-    retain_gpu_pending: LocalASRReadinessGpuPendingSink,
     load_log_sink: LocalASRReadinessLoadLogSink,
 ) -> LocalASRReadinessOwner:
     return LocalASRReadinessOwner(
@@ -270,8 +265,6 @@ def create_local_asr_readiness_owner(
         rebuild_self_provider=rebuild_self_provider,
         probe_self_provider=probe_self_provider,
         validate_gpu_activation=validate_gpu_activation,
-        gpu_state_provider=gpu_state_provider,
-        retain_gpu_pending=retain_gpu_pending,
         load_log_sink=load_log_sink,
     )
 
@@ -487,7 +480,7 @@ def create_peer_capture_audio_loop_adapter(
 def create_peer_capture_admission_adapter(
     *,
     runtime_available: Callable[[], bool],
-    ensure_local_ready: Callable[[], Awaitable[bool]],
+    ensure_local_ready: Callable[[], Awaitable[PeerCaptureAdmission]],
 ) -> PeerCaptureAdmissionPort:
     from puripuly_heart.app.adapters.peer_capture.peer_capture_admission import (
         PeerCaptureAdmissionAdapter,

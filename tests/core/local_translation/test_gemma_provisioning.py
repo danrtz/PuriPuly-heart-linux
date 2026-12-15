@@ -65,6 +65,10 @@ class CoordinatedDownloader(FakeDownloader):
 
 
 class BurstDownloader(FakeDownloader):
+    def __init__(self, contents):
+        super().__init__(contents)
+        self.middle_observed = asyncio.Event()
+
     async def download(self, request, *, cancel_event, on_progress):
         self.requests.append(request)
         content = self.content_by_name[request.remote_path]
@@ -72,6 +76,8 @@ class BurstDownloader(FakeDownloader):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content)
         on_progress(HuggingFaceDownloadProgress(1, len(content)))
+        on_progress(HuggingFaceDownloadProgress(2, len(content)))
+        await asyncio.wait_for(self.middle_observed.wait(), timeout=5)
         on_progress(HuggingFaceDownloadProgress(len(content), len(content)))
         return path
 
@@ -214,6 +220,31 @@ async def test_missing_install_downloads_pinned_files_and_promotes_atomically(
     assert updates[0].state == "downloading"
     assert updates[-1].state == "ready"
     assert updates[-1].percent == 100
+
+
+@pytest.mark.asyncio
+async def test_installed_only_activation_does_not_download_missing_assets(tmp_path, monkeypatch):
+    contents = _pin_small_assets(monkeypatch)
+    downloader = FakeDownloader(contents)
+    install_dir = tmp_path / "gemma"
+
+    with pytest.raises(provisioning.GemmaProvisioningError) as failed:
+        await provisioning.ensure_gemma_installed(
+            downloader=downloader, install_dir=install_dir, allow_download=False
+        )
+    assert failed.value.failure_code == "missing_file"
+    assert downloader.requests == []
+    assert not install_dir.exists()
+
+    installed = await provisioning.ensure_gemma_installed(
+        downloader=downloader, install_dir=install_dir
+    )
+    downloader.requests.clear()
+    reused = await provisioning.ensure_gemma_installed(
+        downloader=downloader, install_dir=install_dir, allow_download=False
+    )
+    assert reused == installed
+    assert downloader.requests == []
 
 
 @pytest.mark.asyncio
@@ -579,11 +610,18 @@ async def test_all_submitted_progress_failures_are_observed(tmp_path, monkeypatc
     spec = assets.e4b_gemma_spec()
     asset = spec.assets[0]
     downloader = BurstDownloader(contents)
+    final_observed = asyncio.Event()
 
     async def fail_progress(update):
-        if update.downloaded_bytes:
-            await asyncio.sleep(0)
-            raise RuntimeError(f"progress-{update.downloaded_bytes}")
+        if update.filename is None:
+            return
+        if update.downloaded_bytes == 1:
+            await asyncio.wait_for(final_observed.wait(), timeout=5)
+        elif update.downloaded_bytes == 2:
+            asyncio.get_running_loop().call_soon(downloader.middle_observed.set)
+        else:
+            final_observed.set()
+        raise RuntimeError(f"progress-{update.downloaded_bytes}")
 
     with pytest.raises(BaseExceptionGroup) as caught:
         await provisioning.ensure_gemma_installed(
@@ -593,8 +631,9 @@ async def test_all_submitted_progress_failures_are_observed(tmp_path, monkeypatc
             spec=spec,
         )
 
-    assert sorted(str(error) for error in caught.value.exceptions) == [
+    assert [str(error) for error in caught.value.exceptions] == [
         "progress-1",
+        "progress-2",
         f"progress-{asset.size_bytes}",
     ]
 
