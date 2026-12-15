@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>app.puripuly.heart.macos</string>
+<key>CFBundleName</key><string>PuriPuly Heart</string>
+<key>CFBundleDisplayName</key><string>PuriPuly Heart</string>
+<key>CFBundleExecutable</key><string>Heart</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>2.14.0</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>ATSApplicationFontsPath</key><string>Fonts</string>
+<key>CFBundleIconFile</key><string>Heart.icns</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
+<key>NSMicrophoneUsageDescription</key><string>Translate your own speech when you start the microphone. Audio stays on this Mac.</string>
+<key>NSAudioCaptureUsageDescription</key><string>Transcribe the playback of the application you select for conversation captions.</string>
+<key>NSHumanReadableCopyright</key><string>PuriPuly Heart contributors · AGPL-3.0-or-later</string>
+</dict></plist>
