@@ -6,6 +6,7 @@ from difflib import SequenceMatcher
 from typing import Protocol
 from uuid import UUID
 
+from puripuly_heart.core.readings.japanese import spicy_context
 from puripuly_heart.domain.models import SpeakerAssignment, SpeakerKey
 
 from .protocol import ReplyOption
@@ -136,7 +137,7 @@ class ReplyMemory:
 
 
 _LISTENING = re.compile(
-    r"(?:え[ーえっ]*と+|あのー+|うんうん|ふんふん|ちょっと待って[、, ]*今考えてる|返事はいらないよ?"
+    r"(?:もう答えなくていい|(?:ちょっと|少し)?待ってね[、, ]*考え中|等一下让我想想|잠시만 생각 좀 할게요|え[ーえっ]*と+|あのー+|うんうん|ふんふん|ちょっと待って[、, ]*今考えてる|返事はいらないよ?"
     r"|u+h+|u+m+|m+h+m+|uh[ -]?huh|let me think|no need to (?:reply|respond)"
     r"|음+|어+음+|응응|嗯+|呃+|那个[…]+|déjame pensar|euh+|laisse-moi réfléchir"
     r"|[wｗ]{2,}|笑+|ㅋ{2,}|哈{2,}|(?:ha){2,}|(?:ja){2,}|lol|mdr)"
@@ -171,11 +172,13 @@ def is_question(row: ReplyOption) -> bool:
 _REACTIONS = tuple(
     re.compile(pattern, re.I)
     for pattern in (
+        r"\b(?:congratulations|congrats|you did it|that.s amazing|well done|great job)\b",
+        r"\b(?:call me|you can call me|is fine as a name)\b",
         r"\b(?:rough|(?:sounds?|that.s|really|must be) (?:tough|hard))\b",
         r"\b(?:frustrating|frustrated|so annoying|so frustrating|so irritating|maddening|qué rabia|qué coraje)\b",
         r"\b(?:making me blush|got flustered|i.m blushing)\b",
         r"\b(?:sleep well|sweet dreams|rest well|get some rest)\b",
-        r"\b(?:no worries|don.t worry about it|no problem|no big deal|it.s okay|it.s fine)\b",
+        r"\b(?:no worries|don.t worry|no problem|no big deal|it.s okay|it.s fine|it.s all? ?right|that.s okay)\b",
         r"\b(?:glad to hear|makes me happy|happy you said|thanks, i.m happy)\b",
         r"\b(?:you caught me|you found out|you got me)\b",
     )
@@ -200,7 +203,12 @@ def _core(row: ReplyOption) -> str:
 def distinct(
     row: ReplyOption, others: tuple[ReplyOption, ...], source: str, translation: str = ""
 ) -> bool:
-    if _close(row.text, source) or _close(row.meaning, translation):
+    greeting = re.fullmatch(
+        r"(?:おっ|あっ|あ|やあ)?[、, ]*(?:こんにちは|おはよう(?:ございます)?|こんばんは|はじめまして|初めまして|おやすみ(?:なさい)?|またね|안녕하세요|你好|hello|good (?:morning|evening|night))[ー！!。、〜~. ]*",
+        source,
+        re.I,
+    )
+    if not greeting and (_close(row.text, source) or _close(row.meaning, translation)):
         return False
     if others:
         if re.search(r"(?:した|った|てる|いる|する|くる)んだね[。！!]*$", row.text):
@@ -208,6 +216,27 @@ def distinct(
                 row.text
             ) & _terms(source):
                 return False
+        if re.search(
+            r"\b(?:you (?:said|mentioned|wanted)|you like|you.re saying)\b", row.meaning, re.I
+        ) and not is_question(row):
+            return False
+        if re.fullmatch(
+            r"(?:わかる|だよね|そう思う|いいです(?:よ)?|大丈夫です|そうだね|うん|そうそう)[。！!]*",
+            row.text,
+        ):
+            return False
+        when = re.search(
+            r"(?:[一二三四五六七八九十\d]+時(?:半)?(?:以降|から|まで|より前|より後))", row.text
+        )
+        if when and any(when[0] in prev.text for prev in others):
+            return False
+        terms = _terms(row.meaning)
+        if (
+            len(terms) >= 2
+            and not is_question(row)
+            and any(terms <= _terms(item.meaning) and not is_question(item) for item in others)
+        ):
+            return False
         core = _core(row)
         if len(core) >= 3 and any(core == _core(item) for item in others):
             return False
@@ -254,7 +283,7 @@ def distinct(
 _DATE_INVITE = re.compile(
     r"(?<!アップ)デート(?:しない|しよう|しませんか|に行かない|に行こう|どう)(?:よ|か|かな)?[?？!！。～〜 ]*$"
 )
-_SETBACK = r"(?:落ちた|クラッシュ|失敗|負けた|壊れた|最悪|ミスった|切断された|(?:接続|通信|回線).{0,5}切れ|crashed|broke again|又掉线|又断线|또 튕|se cayó|encore planté)"
+_SETBACK = r"(?:落ちた|クラッシュ|失敗|負けた|壊れた|最悪|ミスった|切断された|(?:接続|通信|回線).{0,5}切れ|crashed|broke again|又掉线|又断线|崩溃了|闪退了|또 튕|게임.{0,6}꺼졌|se cayó|encore planté)"
 _IRONY = r"(?:最高|さすが|great|perfect|真棒|좋네|genial|génial|super)"
 _MOODS = (
     (
@@ -263,7 +292,7 @@ _MOODS = (
     ),
     (
         "boundary",
-        r"話したくな[いく]|からかわないで|stop teasing|别逗我了|놀리지 마|聞かないで|触れないで|やめて(?:ほしい|ください|[。！]|$)|don't want to talk about|rather not discuss|drop the subject|그만해|말하고 싶지 않|不想谈|不想聊|no quiero hablar|pas envie d.en parler",
+        r"話したくな[いく]|からかわないで|stop teasing|别逗我了|놀리지 마|聞かないで|触れないで|やめて(?:ほしい|ください|[。！]|$)|don't want to talk about|rather not discuss|drop the subject|그만해|말하고 싶지 않|不想谈|不想聊|不想.{0,8}(?:说话|聊天)|(?:얘기|대화|말)(?:하고|하기|하기가) 싶지 않|말 걸지 마|no quiero hablar|pas envie d.en parler",
     ),
     (
         "repair",
@@ -275,11 +304,11 @@ _MOODS = (
     ),
     (
         "support",
-        r"(?:友達|友だち)と(?:けんか|喧嘩|ケンカ)し(?:た|ちゃった)|(?:寂し|さみし|悲し)(?!くな)|亡くな|落ち込|つらい|辛い|しんど|失恋|孤独|lonely|griev|passed away|depress|heartbroken|难过|伤心|去世|孤独|힘들|슬퍼|외로|triste|falleci|décédé",
+        r"(?:友達|友だち)と(?:けんか|喧嘩|ケンカ)し(?:た|ちゃった)|(?:寂し|さみし|さびし|悲し)(?!くな)|亡くな|落ち込|つらい|辛い|しんど|失恋|孤独|lonely|griev|passed away|depress|heartbroken|难过|伤心|去世|孤独|힘들|되는 일이 없|全然うまくいかない|什么都做不好|슬퍼|외로|triste|falleci|décédé",
     ),
     (
         "privacy",
-        r"どこに住|どこ住|本名|何歳|住所|住在哪|几岁|어디 살아|몇 살|how old|real name|where do you live|dónde vives|où habites",
+        r"どこに住|どこ住|本名|何歳|住所|住在哪|几岁|어디 (?:살아|사세요|사시)|몇 살|how old|real name|where do you live|dónde vives|où habites",
     ),
     (
         "flirt",
@@ -291,7 +320,7 @@ _MOODS = (
     ),
     (
         "compliment",
-        r"(?:日本語|英語|韓国語|中国語|歌|発音|話し方).{0,8}(?:上手|うまい|上手い|うまっ|すごい)(?!になり|くなり)|(?:アバター|アバタ|服|衣装|髪型|声|絵).{0,12}(?:かわい|可愛|素敵|いいね|似合|かっこい)|(?:cute|nice|great) (?:avatar|outfit|voice)",
+        r"(?:日本語|英語|韓国語|中国語|歌|発音|話し方).{0,8}(?:上手|うまい|上手い|うまっ|すごい)(?!になり|くなり)|(?:アバター|アバタ|服|衣装|髪型|声|絵).{0,12}(?:かわい|可愛|素敵|いいね|似合|かっこい)|(?:cute|nice|great) (?:avatar|outfit|voice)|你.{0,4}(?:衣服|衣裳|发型|头像).{0,6}(?:好看|漂亮)|(?:옷|머리|아바타).{0,8}잘 어울",
     ),
     (
         "frustration",
@@ -332,18 +361,105 @@ _MOODS = (
 )
 
 
+_REPORTED = re.compile(
+    r"(?:って|と)(?:昨日|よく|前に|さっき)?(?:言われ|言って|言った|褒め|言えば|聞いた)|んだって|って聞|"
+    r"^(?:彼|彼女|友達|うちの|この子|あの子|その子|あの人|弟|妹|兄|姉)|"
+    r"(?:夸我|说我|说他|说她|저보고|저한테.{0,16}(?:했|칭찬)|다고 했)"
+)
+_PRAISE = re.compile(
+    r"(?:日本語|英語|発音|話し方|中国語|韓国語|アバター|髪型|歌|服|声|衣装|絵).{0,16}(?:上手|うま|素敵|自然|すごい|かわい|可愛|似合)|"
+    r"(?:日语|英语|中文|汉语).{0,10}(?:厉害|自然|好|棒)|(?:영어|일본어|한국어).{0,12}(?:잘하|잘한|잘해|칭찬)"
+)
+_DIRECT_NAME = re.compile(
+    r"^(?:(?:ねえ|おい|喂)[、，, ]*)?(?:[ァ-ヺー]{2,9}(?:さん|ちゃん|くん|君)?|[一-鿿ぁ-ん]{1,5}(?:さん|ちゃん|くん|君)|"
+    r"(?=[A-Za-z]+[、，:：])[A-Z][a-zA-Z0-9]{1,11}|(?:小|阿|老)[一-鿿]{1,2})[、,，:：\s]|^[가-힣]{2,4}(?:아|야|씨|님)[,，\s]"
+)
+_SIDE_NOTE = re.compile(
+    r"^(?:ちょっと|一旦)?(?:マイク|音量|音声|ミュート|離席|トイレ|afk\b|brb\b|one sec\b|麦克风|마이크)",
+    re.I,
+)
+
+
+def dialogue_thread(turns: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    who, source = turns[-1]
+    if (
+        len(turns) < 3
+        or not re.fullmatch(r"peer\d+", who)
+        or not _DRY_REACTION.fullmatch(source.strip("¡! "))
+    ):
+        return turns
+    for i in range(len(turns) - 2, max(-1, len(turns) - 5), -1):
+        role, text = turns[i]
+        if role == who:
+            return turns[: i + 1] + [turns[-1]]
+        if not _SIDE_NOTE.search(text) or len(text) > 24 or re.search(_SETBACK, text, re.I):
+            break
+    return turns
+
+
 def mood(text: str) -> str:
+    if _DIRECT_NAME.match(text) and not re.match(
+        r"^(?:マイク|ゲーム|アバター|ホント|スープ|ラーメン|カレー|ゴメン|ナイス|メタル|ギター|아니야|뭐야|진짜야|괜찮아|좋아|오랜만이야|오늘이야|여기야|그거야|다행이야|Hey|Hello|Hi|Wow|Sorry|Okay|Thanks|Well|Oh|Actually|Hola|Salut|Oui|Merci)[、，, ]",
+        text,
+    ):
+        return "addressed"
+    praise = _PRAISE.search(text)
+    if praise:
+        if _THIRD_PERSON.search(text) and not re.search(r"って言われ|と褒め|とほめ|って褒め", text):
+            return "observer"
+        if re.search(r"嫌|うんざり|苦手|やめて|って言えば|って言わないで", text):
+            return "boundary" if re.search("やめて|言わないで", text) else "observer"
+        if _REPORTED.search(text) or re.search(r"[「『].*(?:上手|うまい|すごい)", text):
+            return "reported"
+        if re.search(
+            r"(?:上手|うまく|自然|かわいく|良く|上手く)(?:じゃ|では)?(?:な[いく]|ありません)|下手|褒めてない|と思ったけど|不太好|못하",
+            text,
+        ):
+            return "criticism"
+        if re.search(
+            r"(?:日本語|英語|発音).{0,10}自然(?:です|だ)?ね|(?:你的|你).{0,10}(?:说得|厉害)|(?:한국어|영어|일본어).{0,8}잘하시",
+            text,
+        ):
+            return "compliment"
+    if re.search(
+        r"(?:一人|ひとり).{0,6}(?:たくない|たいわけじゃない|たいわけではない|たいんじゃな)|不想一个人|不是想一个人|혼자.{0,10}(?:싫|아니|않)",
+        text,
+    ):
+        return "company"
+    if re.search(
+        r"(?:話したくない|やめてほしい)(?:わけじゃ|わけでは)|落ち込んで(?:なんか)?ない|冗談じゃなく",
+        text,
+    ):
+        return "neutral"
+    if re.search(
+        r"(?:その|この|今の)話(?:題)?(?:は|を)?(?:もう)?(?:いい|しないで|やめ|終わり)|その冗談.{0,6}好きじゃない|話(?:題)?を変えよう|换个话题|다른 얘기 하자|别再问|그 얘기.{0,10}그만|얘기.{0,10}하지 말",
+        text,
+    ):
+        return "boundary"
+    if re.search(
+        r"放っておいて|静一静|誰とも話したくない|不想跟任何人说话|아무하고도 얘기하고 싶지 않", text
+    ):
+        return "space"
+    if re.search(r"辛い", text) and spicy_context(text, text.index("辛い")):
+        return "neutral"
+    if re.search(r"辛すぎ|太辣|好辣|很辣|매워", text):
+        return "spicy"
     if re.search(r"怖|恐|嫌", text):
         text = text.replace("ドキドキ", "")
-    if re.search(r"カレー|ラーメン|辛い味|唐辛子|キムチ|料理|辛いもの|辛い物", text):
-        text = text.replace("辛い", "")
-    return next((label for label, pattern in _MOODS if re.search(pattern, text, re.I)), "neutral")
+    tone = next((label for label, pattern in _MOODS if re.search(pattern, text, re.I)), "neutral")
+    if (
+        tone in ("space", "boundary", "support", "invitation", "farewell", "nervous")
+        and _REPORTED.search(text)
+        and not text.startswith(("友達と", "友だちと"))
+    ):
+        return "observer"
+    return tone
 
 
 _DRY_REACTION = re.compile(
-    r"(?:もう|いや|ほんと|ああ|うわ|はあ|まあ|やっぱり|oh|well|just|완전|참|真是|真|太|qué|bah|ah)?[、,\s…]*"
-    rf"(?:{_IRONY}|素晴らしい|すばらしい|すごい|最高かよ|nice|fantastic|brilliant|太好了|厉害|좋다|대단하네|parfait|magnífico)"
-    r"(?:だね|だなあ?|だよ|ですね|ね|です|かよ|啊|呀|了|な|よ)?[ー〜笑wｗㅋ哈.…。、!！ \-]*",
+    r"(?:もう|いやあ?|ほんと|ああ|うわ|はあ|まあ|やっぱり|oh|well|just|완전|아주|참|真是|真|太|qué|bah|ah)?[、,\s…]*"
+    rf"(?:{_IRONY}|素晴らしい|すばらしい|すごい|最高かよ|nice|fantastic|brilliant|太好了|棒极了|棒|厉害|좋다|대단하네|parfait|magnífico)"
+    r"(?:だね|だなあ?|だよ|だわ|ですね|ね|です|かよ|啊|呀|了|な|よ)?[ー〜笑wｗㅋ哈.…。、!！ \-]*",
     re.I,
 )
 _THIRD_PERSON = re.compile(
@@ -353,6 +469,7 @@ _THIRD_PERSON = re.compile(
 
 
 def conversation_mood(turns: list[tuple[str, str]]) -> str:
+    turns = dialogue_thread(turns)
     who, text = turns[-1]
     tone = mood(text)
     if tone in ("space", "boundary", "repair", "support", "privacy", "farewell"):
@@ -392,6 +509,19 @@ def conversation_mood(turns: list[tuple[str, str]]) -> str:
         )
     ):
         return "observer"
+    if not known and _DRY_REACTION.fullmatch(text.strip("¡! ")) and tone in ("neutral", "banter"):
+        for role, phrase in reversed(turns[-3:-1]):
+            if role == "me" and re.fullmatch(
+                r"(?:oh|wow|oh wow|oh no|oh dear|うん|えっ)[!.… ]*", phrase, re.I
+            ):
+                continue
+            if (
+                role == "peer"
+                and re.search(_SETBACK, phrase, re.I)
+                and not re.search(r"直った|解決|復活|戻れた|fixed|solved|recovered", phrase, re.I)
+            ):
+                return "setback"
+            break
     if tone not in ("neutral", "shared", "banter"):
         return tone
     if _DRY_REACTION.fullmatch(text.strip("¡! ")) and re.fullmatch(r"peer\d+", prior):
@@ -420,6 +550,7 @@ def conversation_mood(turns: list[tuple[str, str]]) -> str:
 
 
 def focused_dialogue(turns: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    turns = dialogue_thread(turns)
     who, source = turns[-1]
     if who == "peer":
         return turns
@@ -538,7 +669,7 @@ def japanese_responses(source: str, tone: str, style: str, previous: str) -> str
         return (
             "ありがとうございます。励みになります|Thank you. That's encouraging.\nまだまだですが、嬉しいです|I still have a lot to learn, but I’m glad."
             if polite
-            else "ありがとう！まだまだだけどね|Thanks! I've still got a ways to go, though.\nえ、本当？ありがとう！|Oh, really? Thanks!\nそう言ってもらえると嬉しいな|I'm glad to hear you say that."
+            else "ありがとう！まだまだだけどね|Thanks! I've still got a ways to go, though.\nもっと話してみようかな|Maybe I should try speaking more.\nそう言ってもらえると嬉しいな|I'm glad to hear you say that."
         )
     if (
         tone == "flirt"
@@ -642,18 +773,6 @@ def japanese_responses(source: str, tone: str, style: str, previous: str) -> str
             if polite
             else "ハードル上げないでよ！|Don't set the bar so high!\n期待しないでね|Don't get your hopes up!"
         )
-    if (
-        tone == "neutral"
-        and re.search(
-            r"(?:どんな|何の|何か).{0,5}(?:曲|音楽|歌).{0,5}(?:聴く|聴いて|聞く|聞いて)", source
-        )
-        and not re.search(r"人は|彼|友達|さん", source)
-    ):
-        return (
-            "どれにしようか迷いますね|It's hard to pick one.\nおすすめの曲はありますか？|Any songs you'd recommend?"
-            if polite
-            else "うーん、どれから話そうかな|Hmm, where do I start?\n逆におすすめある？|Got any recommendations yourself?"
-        )
     if tone == "space":
         return (
             "わかりました。失礼しますね|Of course. I'll leave you be."
@@ -673,13 +792,13 @@ def japanese_responses(source: str, tone: str, style: str, previous: str) -> str
         return (
             "もう少し話してもらえますか？|Could you speak a little more?"
             if polite
-            else "ちょっとマイクテストしようか|Let's do a quick mic check.\nもう少し話してみて|Try talking a little more."
+            else "ちょっとマイクテストしようか|Let's do a quick mic check.\nこっちの音量も確認するね|Let me check my volume too."
         )
     if tone == "privacy":
         return (
             "それは秘密にしておきます|I'd rather keep that private.\n別の話にしましょう|Let's change the subject."
             if polite
-            else "それは秘密だよ|That's a secret.\nそれはちょっと言いにくいな|I'd rather not say."
+            else "それは秘密だよ|That's a secret.\n違う話にしようよ|Let's talk about something else."
         )
     if re.search(
         r"聞き取れなかった|聞こえなかった|もう一度言って|もう一回言って", source
@@ -688,20 +807,6 @@ def japanese_responses(source: str, tone: str, style: str, previous: str) -> str
             "もう一度言いますね|I'll say it again.\nゆっくり話しますね|I'll speak slowly."
             if polite
             else "もう一回言うね|I'll say it again.\nゆっくり話すね|I'll speak slowly."
-        )
-    if (
-        re.search(r"今夜|今晩|今日の夜", source)
-        and re.search(r"遊ばない|遊びませんか|一緒に.+[？?]", source)
-        and re.search(
-            r"(?:i (?:can['’]t|cannot|won['’]t)(?: (?:play|join|make it|meet|come|hang out))?|i(?:['’]m| am) (?:busy|unavailable)) tonight|tonight (?:i['’]m busy|i can['’]t play)|(?:今夜|今晩).{0,10}(?:無理|忙しい|できない)",
-            previous,
-            re.I,
-        )
-    ):
-        return (
-            "すみません、今夜は難しいです|Sorry, tonight won't work."
-            if polite
-            else "ごめん、今夜は無理なんだ|Sorry, I can't tonight.\nまた今度にしよう|Let's do it another time."
         )
     return ""
 

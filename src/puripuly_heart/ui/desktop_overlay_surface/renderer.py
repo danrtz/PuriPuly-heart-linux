@@ -266,6 +266,23 @@ def _apply_caption_column_geometry(ft: Any, column: Any, plan: DesktopCaptionPla
     column.spacing = plan.slot_gap
 
 
+def _legible_replies(
+    options: tuple[ReplyOption, ...], width: float, height: float, gap: float
+) -> tuple[ReplyOption, ...]:
+    minimum = max(12, height * 0.105)
+    while len(options) > 1:
+        room = (width - gap * (len(options) + 1)) * 0.88 / len(options)
+        if all(
+            _estimated_caption_line_width(line, minimum) <= room
+            for option in options
+            for line in option
+            if line
+        ):
+            break
+        options = options[:-1]
+    return options
+
+
 def _layout_replies(
     ft: Any, plan: DesktopCaptionPlan, column: Any, divider: Any, rail: Any
 ) -> None:
@@ -285,6 +302,7 @@ def _layout_replies(
         column.offset = ft.Offset(0, -plan.slot_pitch / plan.window_height)
     height = plan.window_height * (0.35 if two else 0.42)
     gap = max(4, plan.window_width * 0.008)
+    options = _legible_replies(options, plan.window_width, height, gap)
     width = (plan.window_width - gap * (len(options) + 1)) / len(options)
     rail.left = gap
     rail.right = gap
@@ -305,7 +323,7 @@ def _reply_card(ft: Any, option: ReplyOption, width: float, height: float, index
         units = max(1, _estimated_caption_line_width(value, 1.0))
         return ft.Text(
             value,
-            size=min(height * fraction, width * 0.88 / units),
+            size=min(max(min(12, height * 0.215), height * fraction), width * 0.88 / units),
             color=color,
             font_family=_DESKTOP_CAPTION_FONT_FAMILY,
             weight=ft.FontWeight.BOLD if bold else ft.FontWeight.W_500,

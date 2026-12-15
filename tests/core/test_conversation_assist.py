@@ -1079,3 +1079,411 @@ async def test_mild_affection_is_not_a_commitment():
     assert all("好き" not in row.text for row in rows)
     assert conversation_mood([history[0], ("peer2", history[1][1])]) != "warm"
     assert conversation_mood([history[0], ("peer1", "もうやめてください")]) == "boundary"
+
+
+@pytest.mark.parametrize(
+    "source,allowed,blocked",
+    [
+        ("日本語の発音、あまり上手じゃない", "そうかな", "ありがとう"),
+        ("『日本語上手だね』って昨日言われたんだ！", "嬉しいね", "ありがとう"),
+        ("うちの弟、日本語が上手だよ", "嬉しいね", "ありがとう"),
+        ("あの子は今一人でいたいんだって", "そっと", "またね"),
+        ("一人でいたいわけじゃないよ。一緒にいてくれる？", "一緒", "またね"),
+        ("もうその話はいいよ。", "わかった", "？"),
+        ("今、声聞こえてる？", "マイクテスト", "聞こえてるよ"),
+        ("このワールド、初めて来たの？", "おすすめ", "初めてだ"),
+        ("お名前は何て呼べばいいですか？", "表示名", "データ"),
+        ("さっきの話、覚えてる？", "ヒント", "覚えてるよ"),
+        ("日本語、上手じゃん", "ありがとう", "そうかな"),
+        ("ほんとに辛いスープですね", "辛いもの", "ありがとう"),
+    ],
+)
+async def test_contrasting_speech_acts(source, allowed, blocked):
+    model = LocalReplyModel()
+    rows = await model.generate([("peer", source)], "ja", "en")
+    assert rows and allowed in rows[0].text
+    assert all(blocked not in r.text for r in rows)
+
+
+@pytest.mark.parametrize(
+    "language,source",
+    [
+        ("ja", "ミカ、日本語めっちゃ上手だね！"),
+        ("ja", "ミカちゃん、あとで二人で遊ばない？"),
+        ("zh", "小明，你要一起拍照吗？"),
+        ("ko", "민수야 같이 사진 찍을래?"),
+    ],
+)
+async def test_named_addressee_is_not_me_by_default(language, source):
+    model = LocalReplyModel()
+    model._lines = Mock(side_effect=AssertionError("must not call worker"))
+    assert not await model.generate([("peer", source)], language, "en")
+
+
+@pytest.mark.parametrize(
+    "language,source,expected",
+    [
+        ("zh", "我不是想一个人待着，能陪陪我吗？", "陪"),
+        ("ko", "혼자 있고 싶은 건 아니야. 같이 있어 줄래?", "같이"),
+        ("zh", "我今天不想聊这个了。", "换"),
+        ("ko", "그 얘기는 이제 그만하고 싶어.", "다른"),
+        ("zh", "他夸我日语说得好。", "夸"),
+        ("ko", "친구가 저보고 일본어 잘한다고 했어요.", "칭찬"),
+        ("zh", "我该怎么称呼你？", "昵称"),
+        ("ko", "뭐라고 부르면 될까요?", "닉네임"),
+        ("zh", "你第一次来这个世界吗？", "好玩"),
+        ("ko", "이 월드 처음 와 보세요?", "어디"),
+    ],
+)
+async def test_other_languages_keep_viewpoint_and_readings(language, source, expected):
+    rows = await LocalReplyModel().generate([("peer", source)], language, "en")
+    assert rows and expected in rows[0].text
+    assert all(r.pronunciation and r.meaning and "data" not in r.meaning.lower() for r in rows)
+
+
+@pytest.mark.parametrize(
+    "prior",
+    [
+        "I'm not available tonight.",
+        "I'm working tonight.",
+        "I won't be on tonight.",
+        "I have plans tonight.",
+        "Tonight won't work for me.",
+        "今夜は忙しい",
+    ],
+)
+async def test_schedule_carries_through_irrelevant_detail_but_not_correction(prior):
+    question = ("peer", "今夜一緒に遊ばない？")
+    model = LocalReplyModel()
+    before = [("me", prior), ("me", "I love this world.")]
+    rows = await model.generate(before + [question], "ja", "en")
+    assert "無理" in rows[0].text and not any("何時" in r.text for r in rows)
+    updated = await model.generate(
+        before + [("me", "Actually I'm free tonight."), question], "ja", "en"
+    )
+    assert "何時" in updated[0].text
+
+
+@pytest.mark.parametrize(
+    "language,question", [("zh", "今晚一起玩吗？"), ("ko", "오늘 밤에 같이 놀래?")]
+)
+async def test_do_not_accept_conflicting_invitations(language, question):
+    rows = await LocalReplyModel().generate(
+        [("me", "I can't make it tonight."), ("peer", question)], language, "en"
+    )
+    assert rows and "tonight" in rows[0].meaning.lower()
+    assert not any("what time" in r.meaning.lower() for r in rows)
+
+
+def test_grounded_reaction_across_interruption():
+    for words, expected in [
+        ("またゲームが落ちたよ", "frustration"),
+        ("試験に受かったよ", "milestone"),
+    ]:
+        before = ("peer1", words)
+        after = ("peer1", "最高だね。")
+        turns = [before, ("peer2", "マイク直すね"), after]
+        assert conversation_mood(turns) == expected
+        assert focused_dialogue(turns) == [before, after]
+        assert conversation_mood([before, ("peer2", "新しい靴を買った"), after]) == "ambiguous"
+    assert conversation_mood([("peer", "ゲームが落ちた"), ("peer", "最高だね")]) == "setback"
+    assert (
+        conversation_mood([("peer", "ゲームが落ちたけど直った"), ("peer", "最高だね")]) != "setback"
+    )
+
+
+@pytest.mark.parametrize(
+    "source,reading",
+    [
+        ("スープが辛いよ", "からい"),
+        ("今日は辛い一日だった", "つらい"),
+        ("仕事が辛い", "つらい"),
+        ("辛いものは苦手", "からい"),
+        ("カレーが辛かった", "からかった"),
+        ("何時ごろ？", "なんじごろ"),
+        ("VRChatで会おう", "ぶいあーるちゃっと"),
+        ("BGMが好き", "びーじーえむ"),
+    ],
+)
+def test_contextual_guide_for_spoken_suggestions(source, reading):
+    assert reading in _parse(source + "|Example", "ja")[0].pronunciation
+
+
+async def test_interests_and_level_without_an_extra_call():
+    m = LocalReplyModel(AssistPreferences(interests="metal", level="beginner"))
+    m._lines = Mock(side_effect=AssertionError("unexpected generation"))
+    assert (
+        "メタル" in (await m.generate([("peer", "最近どんな音楽聴いてる？")], "ja", "en"))[0].text
+    )
+    assert "ありがとう！" == (await m.generate([("peer", "日本語上手だね")], "ja", "en"))[0].text
+    assert (
+        "ジャズ"
+        in (
+            await m.generate(
+                [("me", "I love jazz."), ("peer", "最近どんな音楽聴いてる？")], "ja", "en"
+            )
+        )[0].text
+    )
+
+
+async def test_rejects_topic_drift_but_preserves_real_technical_discussion():
+    m = LocalReplyModel()
+
+    async def lines(*args, **kwargs):
+        yield "データは残ってる？|Do you still have the data?"
+        yield "落ち着こう|Let's take a breath."
+
+    m._lines = lines
+    rows = await m.generate([("peer", "サーバーが止まった")], "ja", "en")
+    assert [r.text for r in rows] == ["落ち着こう"]
+    rows = await m.generate([("peer", "データを消しちゃった")], "ja", "en")
+    assert "データ" in rows[0].text
+
+
+async def test_unlabelled_to_identified_cancels_stale_assist():
+    model = StreamingModel()
+    assist = ConversationAssist(AsyncMock(), model)
+    try:
+        current = peer(1, "行こうか")
+        assist.observe(current)
+        await asyncio.wait_for(model.started.wait(), 2)
+        assert assist.options_for(current.utterance_id)
+        old = assist._job
+        assignment = SpeakerAssignment(
+            SpeakerAttribution("identified", SpeakerKey("test", "room", "A"), "test", "room")
+        )
+        assist.observe(
+            replace(
+                current,
+                speaker_assignment=assignment,
+                peer_lineage_revision=PeerCaptionRevision(
+                    lineage=PeerCaptionLineage(object()), attribution_only=True
+                ),
+            )
+        )
+        await asyncio.gather(old, return_exceptions=True)
+        assert old.cancelled() and not assist.options_for(current.utterance_id)
+        assert not assist.examples()
+    finally:
+        await assist.close()
+
+
+async def test_optional_second_followup_waits_and_is_cancelled_by_speech(monkeypatch):
+    monkeypatch.setattr("puripuly_heart.core.overlay.conversation_assist._QUIET_SECONDS", 0.08)
+    model = StreamingModel()
+
+    async def stream(*args):
+        yield ReplyOption("おもしろいね", "", "That's interesting.")
+        yield ReplyOption("おすすめある？", "おすすめある？", "Any recommendations?")
+
+    model.stream = stream
+    moments = []
+
+    async def notify():
+        moments.append(len(assist.options_for(assist._current)))
+
+    assist = ConversationAssist(notify, model)
+    try:
+        assist.observe(peer(1, "アニメが好き"))
+        await assist._job
+        assert moments == [1, 2]
+        assist.observe(spoken(2, "Yes"))
+        assert not assist._options
+    finally:
+        await assist.close()
+
+
+def test_card_layout_prefers_legibility_over_tiny_text():
+    first = ReplyOption("短い", "みじかい", "Short")
+    long = ReplyOption("长句", "pīn yīn " * 10, "Long")
+    assert renderer._legible_replies((first, first, first), 1600, 140, 13) == (first,) * 3
+    assert renderer._legible_replies((first, long, first), 640, 56, 5) == (first,)
+    assert renderer._legible_replies((first, first, long), 640, 56, 5) == (first, first)
+
+
+@pytest.mark.parametrize(
+    "language,source,expected",
+    [
+        ("ja", "写真には写りたくないよ", "撮らない"),
+        ("zh", "别拍我了", "不拍"),
+        ("ko", "사진 찍기 싫어", "안 찍"),
+        ("ja", "秘密にしてね", "内緒"),
+        ("ko", "어디 사세요?", "비밀"),
+        ("zh", "数据保存了吗", "确认"),
+        ("ja", "データを保存したの？", "確認"),
+        ("ko", "데이터 저장했어?", "확인"),
+        ("ja", "また来週！", "またね"),
+        ("ja", "今のもう一回お願い", "もう一回"),
+    ],
+)
+async def test_consent_and_uncertainty(language, source, expected):
+    m = LocalReplyModel()
+    m._lines = Mock(side_effect=AssertionError("unnecessary model request"))
+    rows = await m.generate([("peer", source)], language, "en")
+    assert expected in rows[0].text
+
+
+async def test_ownership_needs_matching_local_evidence():
+    m = LocalReplyModel()
+    for prior, expected in [
+        ("I made my hat.", "私"),
+        ("I made my avatar.", "部分"),
+        ("She made my hat.", "部分"),
+    ]:
+        rows = await m.generate([("me", prior), ("peer", "この帽子、誰が作ったの？")], "ja", "en")
+        assert expected in rows[0].text
+    assert not await m.generate([("peer", "もう答えなくていいよ")], "ja", "en")
+
+
+def test_short_greeting_can_be_reciprocated_without_allowing_other_echoes():
+    assert distinct(
+        ReplyOption("こんばんは！", "", "Good evening!"), (), "こんばんは", "Good evening!"
+    )
+    assert not distinct(ReplyOption("帰ろう", "", "Time to go."), (), "帰ろう", "Time to go.")
+    assert (
+        conversation_mood(
+            [
+                ("peer1", "ゲームがまた落ちた"),
+                ("peer2", "ちょっと音量調整するね"),
+                ("peer1", "いやあ最高だわ"),
+            ]
+        )
+        == "frustration"
+    )
+    assert conversation_mood([("peer1", "游戏又崩溃了"), ("peer1", "太棒了")]) == "frustration"
+    assert (
+        conversation_mood([("peer1", "또 게임이 꺼졌네"), ("peer1", "아주 좋네")]) == "frustration"
+    )
+
+
+def test_presets_parse_in_every_supported_language():
+    from puripuly_heart.core.overlay.reply_policy import _CARDS
+
+    for variants in _CARDS.values():
+        for lang, phrases in zip(("ja", "ja", "zh", "ko"), variants, strict=True):
+            assert len(_parse(phrases, lang)) == len(phrases.splitlines()), phrases
+    row = _parse('「れん」でいいよ|"Ren" is fine.', "ja")[0]
+    assert row.text.startswith("「れん」") and row.meaning.startswith('"Ren"')
+
+
+@pytest.mark.parametrize(
+    "language,source",
+    [("ja", "なんて呼べばいい？"), ("ko", "어떻게 불러 드리면 돼요?"), ("zh", "怎么称呼你？")],
+)
+async def test_names_use_explicit_current_self_alias_only(language, source):
+    rows = await LocalReplyModel().generate(
+        [
+            ("me", "Call me Kai."),
+            ("peer", "Call me Sam."),
+            ("me", "Call me Ren."),
+            ("peer", source),
+        ],
+        language,
+        "en",
+    )
+    assert len(rows) == 1 and "Ren" in rows[0].text and "Ren" in rows[0].meaning
+
+
+@pytest.mark.parametrize("earlier", [None, "one"])
+async def test_presenter_removes_stale_options_on_attribution_change(earlier):
+    model = StreamingModel()
+    presenter = OverlayPresenter(OverlayCalibration(), conversation_assist=True)
+    presenter._assist = ConversationAssist(presenter._refresh_assist, model)
+    lineage = presenter.open_peer_caption_lineage()
+
+    def speaker(value):
+        return SpeakerAssignment(
+            SpeakerAttribution("identified", SpeakerKey("test", "room", value), "test", "room")
+        )
+
+    try:
+        initial = replace(
+            peer(1, "遊ぼうか"),
+            speaker_assignment=speaker(earlier) if earlier else None,
+            peer_lineage_revision=PeerCaptionRevision(lineage),
+        )
+        await presenter.emit(initial)
+        await asyncio.wait_for(model.started.wait(), 2)
+        assert presenter.snapshot().blocks[0].reply_options
+        await presenter.emit(
+            replace(
+                initial,
+                seq=2,
+                event_id="correction",
+                speaker_assignment=speaker("two"),
+                peer_lineage_revision=PeerCaptionRevision(lineage, attribution_only=True),
+            )
+        )
+        assert presenter.snapshot().blocks[0].primary_text == initial.text
+        assert not presenter.snapshot().blocks[0].reply_options
+        assert not presenter._assist.examples()
+    finally:
+        await presenter.close()
+
+
+@pytest.mark.parametrize(
+    "language,source",
+    [
+        ("ja", "このワールド、自分で作ったんだ"),
+        ("zh", "这个世界是我做的"),
+        ("ko", "이 월드는 제가 만들었어요"),
+    ],
+)
+async def test_followup_serves_a_different_purpose(language, source):
+    rows = await LocalReplyModel().generate([("peer", source)], language, "en")
+    assert "impressive" in rows[0].meaning and "hardest part" in rows[-1].meaning
+
+
+@pytest.mark.parametrize(
+    "language,source",
+    [("zh", "今天我不想跟任何人说话"), ("ko", "오늘은 아무하고도 얘기하고 싶지 않아")],
+)
+async def test_does_not_probe_around_a_boundary(language, source):
+    rows = await LocalReplyModel().generate([("peer", source)], language, "en")
+    assert rows and all("?" not in row.meaning for row in rows)
+
+
+async def test_correcting_earlier_constraint_retires_dependent_reply():
+    model = StreamingModel()
+    service = ConversationAssist(AsyncMock(), model)
+    try:
+        earlier = spoken(1, "I am free tonight.")
+        service.observe(earlier)
+        service.observe(peer(2, "今夜は？"))
+        await asyncio.wait_for(model.started.wait(), 2)
+        assert service._options
+        service.observe(replace(earlier, seq=3, text="I am not free tonight."))
+        assert not service._options and not service.examples()
+    finally:
+        await service.close()
+
+
+async def test_ambiguous_positive_reaction_does_not_assert_what_happened():
+    model = LocalReplyModel()
+
+    async def lines(*args, **kwargs):
+        yield "どうしたの？|What happened?"
+        yield "すごいね！|That's amazing!"
+
+    model._lines = lines
+    rows = await model.generate(
+        [("peer1", "またゲームが落ちた"), ("peer2", "このケーキおいしい"), ("peer1", "最高だね")],
+        "ja",
+        "en",
+    )
+    assert len(rows) == 1 and rows[0].text in ("何かあった？", "どうしたの？")
+    assert not distinct(
+        ReplyOption("八時以降でいいよ", "", "After eight is okay."),
+        (ReplyOption("八時以降ならどう？", "", "How about after eight?"),),
+        "六時に来れる？",
+    )
+    assert "好呀" in (await model.generate([("peer", "那我说慢点吧")], "zh", "en"))[0].text
+
+
+@pytest.mark.parametrize(
+    "language,source",
+    [("ja", "声小さくないかな"), ("zh", "声音太小了吗"), ("ko", "제 목소리 잘 들려요?")],
+)
+async def test_mic_check_gives_a_listener_side_alternative(language, source):
+    rows = await LocalReplyModel().generate([("peer", source)], language, "en")
+    assert len(rows) == 2 and "mic" in rows[0].meaning and "my volume" in rows[1].meaning
