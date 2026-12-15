@@ -1,22 +1,20 @@
 # Product-area verification
 
-Choose the observation that distinguishes the suspected failure from the next plausible one. An accepted command, a saved preference, a completed translation, and visible text are different results. Start at the first affected boundary and follow the same input far enough to support the intended claim.
+Choose the shortest path through the running app that reaches the changed behavior. For caption wrapping, start with [manual text](cli.md#manual-text). For missing speech captions, follow **one utterance** from capture to the display. Passing checks on unrelated inputs cannot establish that connection.
 
 ## Shared entrypoints and evidence
 
-| Question | Evidence to collect |
-| --- | --- |
-| Did the change reach the intended instance? | Identify the checkout or staged executable and the instance. Use the [CLI](cli.md), its `capabilities` and the terminal operation result; inspect effective state at the [resource owner](architecture.md). |
-| Did two stages exchange the same result? | Match the channel and turn/revision, operation, photo/attempt, or conversation across them. Prepared input is useful when it enters the changed production path. Unrelated passing component checks cannot establish that connection. |
-| Did the user see or interact with it? | Observe the affected GUI, desktop overlay, game, or headset. A packet, callback, renderer acknowledgment, or GPU readback answers a narrower question about delivery or rendering. |
+Match the loaded build and [CLI host](cli.md#entry-point-and-host-lifecycle) to the intended instance. Use the same `--config` for host and clients. A separate file alone does not isolate [runtime data](../src/puripuly_heart/runtime_layout.py), credentials, discovery, providers, telemetry, clipboard or output. Use synthetic inputs, disposable state and only authorized services and devices. On Windows, route Self OSC to an owned loopback sink even with OSC saved Off.
 
-Use synthetic content and disposable state. A separate settings file still shares some defaults: redirect secrets, discovery, provider endpoints, telemetry, clipboard inputs, and output destinations as relevant. [Runtime layout](../src/puripuly_heart/runtime_layout.py) locates those roots; [retained diagnostics](cli.md#retained-diagnostics-and-delivery-health) explain failures without making personal conversations or photos test fixtures.
+**Interruption and recovery:** Interrupt work while it is still pending, then send a distinct input. Silence alone cannot distinguish suppression of stale output from a broken restart. [Retained diagnostics](cli.md#retained-diagnostics-and-delivery-health) can help locate the last successful handoff.
 
-**Windows source GUI:** From the checkout, run `uv sync --locked --extra dev --extra build`, `pwsh -File scripts/ci/build-flet-dev-client.ps1`, then `uv run --locked python -m puripuly_heart.main run-gui`. The [development client](../scripts/ci/build-flet-dev-client.ps1) includes the project's Flutter controls; reuse it for Python-only changes and restart the host. Rebuild after [wheel](../extensions/puri_scroll/build_wheel.py) or Flutter changes. [Flutter CI](../.github/workflows/flutter-extension.yml) owns the SDK, wheel checks, and mounted tests. The packaged executable instead starts embedded Python.
+**Comparisons:** Keep inputs and environment fixed, name the start and end of the measured interval, and retain failed runs. Screenshots and GPU readbacks can change the timing you are measuring.
+
+**Windows source GUI:** From the checkout, run `uv sync --locked --extra dev --extra build`, then `pwsh -File scripts/ci/build-flet-dev-client.ps1` for the custom Flutter controls. Launch with `uv run --locked python -m puripuly_heart.main run-gui`. Restart after Python changes; rebuild the [client](../scripts/ci/build-flet-dev-client.ps1) after wheel or Flutter changes.
 
 ### Isolated Windows GUI from an agent
 
-Start the GUI as a child of a persistent Python cell, not as a named service waiting for a startup log. Keep the runner's own profile unchanged. In a copy of its environment, set `USERPROFILE` to a new temporary directory, `APPDATA` and `LOCALAPPDATA` to its `AppData\Roaming` and `AppData\Local`, and `FLET_APP_STORAGE_DATA`, `FLET_APP_STORAGE_CACHE` and `FLET_APP_STORAGE_TEMP` to separate directories inside it. Create those directories and prepare disposable settings there for the check.
+Use a persistent Python cell. In a **copy** of the environment, point `USERPROFILE` at a temporary `profile`, `APPDATA` and `LOCALAPPDATA` at its `AppData\Roaming` and `AppData\Local`, and `FLET_APP_STORAGE_DATA`, `FLET_APP_STORAGE_CACHE` and `FLET_APP_STORAGE_TEMP` at separate directories inside it. Create the directories and disposable settings file `config` there.
 
 ```python
 entry = [str(Path(".venv/Scripts/python.exe").resolve()), "-m", "puripuly_heart.main"]
@@ -26,74 +24,56 @@ with (profile / "gui.log").open("wb") as log:
 client = [*entry, "cli", "--config", str(config)]
 ```
 
-The launch cell returns immediately; the child PID is **not** proof of readiness. Within a fixed startup deadline, check `gui.poll()` for early exit and run `[*client, "app", "status"]` with `env=env` and a subprocess timeout. Inspect `gui.log` on failure. Observe the Dashboard separately for a visible-window claim. To finish, run `[*client, "app", "stop"]` with the same environment and a timeout, then `gui.wait(timeout=15)` before removing the disposable state.
+Within a startup deadline, check `gui.poll()` for early exit and run `[*client, "app", "status"]` with `env=env` and a timeout. Read `gui.log` on failure. For visual checks, observe the window itself. If the display is off, ask the owner to wake it. Stop with `[*client, "app", "stop"]` in the same environment with a timeout, then `gui.wait(timeout=15)` before cleanup.
 
 ## Settings and application management
 
-To distinguish a failed save from a failed activation, apply a harmless change in an isolated instance using Settings or [`settings apply`](cli.md#settings-and-runtime-state). Read the terminal result, saved value and effective state. Stop that instance, start a different process on the same state and compare. A preference that survives restart may still point to a provider that could not start. [Account controls](cli.md#credentials-authorization-and-consent) let you inspect sign-in separately from provider readiness.
+Change a preference in Settings or via [CLI](cli.md#settings-and-runtime-state). An accepted request may still be pending. Compare the [terminal result](cli.md#operation-results-and-retries), saved preference and [active resource](architecture.md). Restart on the same state to check persistence. A saved provider need not be connected.
 
-For changes to a control itself, exercise it in the assembled client. For example, follow a distinctive Settings card through scrolling, a reversal and a tab switch. A restored visible anchor answers the navigation question; callback counts and frame timings explain cost, not what was visible. The [wheel investigation](https://github.com/kapitalismho/PuriPuly-heart/issues/563) has the matched-input measurement method.
+For an incoming [OSC setting](vrchat-osc.md), use owned loopback ports and echo the advertised initial value before editing. Startup synchronization can otherwise ignore the change.
 
 **Main-window theme on Linux and Windows**. In an isolated profile, click the title-bar moon and check that the Dashboard and Settings use the dark palette. Reopen the app on the same profile and confirm dark mode is restored. Click the sun and verify that light mode is restored on the next launch.
 
 ## Speech recognition and translation
 
-Feed a known phrase through an owned source on the intended Self or Peer channel. Match its audio, final transcript, provider request and translation using [status and events](cli.md#events-and-privacy). When changing recovery, interrupt that stage and send a distinct fresh phrase: this separates a lost new result from a late old one. On Windows route Self OSC to an owned loopback sink even with saved OSC Off; [Peer capture](cli.md#peer-capture-and-audio-tests) requires consent.
+Feed a known phrase through Self or, with consent, Peer. Match the channel and turn in [events](cli.md#events-and-privacy) from final transcript to translation. A [prepared recording](../benchmarks/asr/README.md#prepared-application-input) supplied at the capture source exercises voice detection, recognition and publication without a physical microphone.
 
-Choose the entrypoint by the suspected loss. [Audio tests](cli.md#peer-capture-and-audio-tests) reach input/VAD; a generated tone from a selected Windows process exercises actual acquisition. [Component probes](cli.md#independent-component-checks) isolate a backend. [Manual text](cli.md#manual-text) starts after recognition, which makes it useful for an output bug but not a microphone bug.
-
-For a recognition comparison, replay the same recording at the same pace and compare ordered words and first usable text, not just the number of final events. The [ASR benchmark](../benchmarks/asr/README.md) defines what its decode and replay timings include.
-
-**GigaAM v4 on Windows CPU:** Try a fresh profile and one with `local_gigaam` saved and only v3 installed. Neither should show v4 as ready. Install v4, restart on the same settings, and inspect the selected model in the picker. With the matching staged worker, follow known Russian and English utterances through Self and Peer to a formatted final, translation and output. CPU Auto should use GigaAM for Russian and Granite for English. The configured source language is not a detected-language result.
+[Audio tests](cli.md#peer-capture-and-audio-tests) stop before recognition. [Backend probes](cli.md#independent-component-checks) bypass capture and publication. [Voice command interpretation](cli.md#voice-input) starts with a transcript and returns a plan without executing it.
 
 ## Captions and output
 
-For wrapping or clipping, submit long known [manual text](cli.md#manual-text) through the changed output path and inspect the text at the intended destination. Send a correction or clear it when revision order matters. The same turn can succeed on the Dashboard and fail on the headset. A packet at a local [OSC](vrchat-osc.md) receiver establishes packet order, not how long the game displayed the message.
+Submit known text and inspect wrapping, clipping and order on the target surface. For a stale VR caption, match the [scene revision](architecture.md#output-and-context) to the [native submission](../native/overlay/README.md), then observe the display. An [OSC packet](vrchat-osc.md) establishes what was sent, not what VRChat displayed.
 
-**Caption startup on Windows:** With VR selected and SteamVR stopped, enable captions. Check the fallback notice and the desktop window, then submit distinct manual text. Time the first visible window, the first readable new caption, and `overlay status` → `output.presentation_ready` separately; the notice is not READY. Compare with Desktop selected. Check that fallback left the saved target at VR, disable captions, then enable again with SteamVR running to exercise native startup.
+For motion, the [desktop probe](../scripts/measure_desktop_caption_motion.py) can capture the window. The [VR probe](../scripts/measure_vr_caption_motion.py) measures application submissions, not when a frame reached the headset.
 
 **Desktop captions on scaled Hyprland:** Use isolated settings and generated text with OSC, TALK and LISTEN off. On a fractional-scale output, enable desktop captions and verify a `puripuly-captions` layer in `hyprctl -j layers` at the saved logical bounds. The renderer's `WAYLAND_DEBUG=client` trace shows its buffer dimensions and scale. While unlocked, drag the move handle and resize with the minus and plus buttons. Check that a Japanese peer original and its translation are both readable. Lock it and confirm clicks reach an underlying test window, including after a size change. Restart and verify the saved position. A layer listing confirms placement, while a nonempty buffer and a visible caption establish rendering.
 
 To check interruption, click Captions on and then off in the Dashboard. Confirm in the overlay log that OFF reached the owner in `starting`, never transitioned to `connected`, and finished `off` with no overlay window or renderer. An OFF request queued behind a completed enable checks ordinary shutdown instead.
 
-For a stale SteamVR caption, distinguish the current Python revision, the texture the [native renderer](../native/overlay/README.md) submitted, and the physical display. Match capture/readback windows to submissions when comparing frames; a read spanning later work cannot identify the first submission. For History, revise one row while reading an older one and observe both its content and the reader's scroll position. The optional [History timing probe](../scripts/trace_history_entry.py) measures handler and scroll replies on a fresh source launch, not mouse release to visible pixels.
+SteamVR's Null Driver runs the real compositor without simulating streaming or headset optics. On Windows with [native build tools](../native/overlay/README.md#build-and-verification) and SteamVR installed:
 
-To separate a SteamVR-version regression in support logs, read the persisted `[Overlay] runtime_state` line. `steamvr_scene_app` reflects SteamVR scene focus (`present` with VRChat launched through SteamVR, `absent` without a SteamVR scene application), not headset visibility; `steamvr_version` should match SteamVR's settings or `vrserver.txt`, and `unknown` means no numeric version was reported.
+```powershell
+cargo build --locked --release --manifest-path native/overlay/Cargo.toml --example null_mirror --target-dir "$env:TEMP\ovt"
+$probe = "$env:TEMP\ovt\release\examples\null_mirror.exe"
+uv run --locked --extra dev --extra build python -m scripts.steamvr_null $probe
+```
+
+This checks isolation and readback without starting SteamVR. Reserve an idle session before live use. Add `--live` for calibration alone. If markers don't appear, change and disappear in both eyes under `build/steamvr-null/<run>`, the result is inconclusive.
+
+To observe the app, import `null_headset` from [scripts.steamvr_null](../scripts/steamvr_null.py) and pass the probe executable as a `Path`. Inside `with null_headset(probe) as vr:`, launch the app with `env={**app_env, **vr.env}`, sample both eyes with `vr.capture()` before and after input, then stop the app.
 
 ## Image translation
 
-To verify the complete photo path, offer a newly captured synthetic image, pull to authorize it, and follow that photo/attempt to the translated headset card. The [watcher](../src/puripuly_heart/core/photo/capture.py) establishes acquisition; the provider request establishes upload; the headset shows masking, text placement and legibility. They require different inputs and permissions. To check renderer recovery rather than provider quality, hold one request across a renderer change and count submissions for that same attempt.
+Offer a synthetic image. The offer alone must not upload it. Pull to authorize upload, then match the provider request and headset card to the same photo attempt.
 
-When only pixels are in question, the [offline renderer](../native/overlay/README.md#offline-rendering) compares supplied images and blocks without a provider or headset. For a provider comparison, reuse the prepared JPEG, language and instructions and inspect the resulting composites, not just whether the boxes parsed. The [paired provider experiment](https://github.com/kapitalismho/PuriPuly-heart/issues/562) separates provider timing, validated blocks and native presentation.
-
-Translated text uses the bundled Noto face for the photo's target language; characters it lacks go to the bundled Noto face for their script, then to system fonts. In an offline job, set the optional `target_language` field to the translation's language; without it, Han, kana and Hangul text uses the CJK face for the Windows display language (Korean otherwise) and other text starts from Noto Sans. `metadata.json` records the base `font` family and source of the first drawn block, not the faces that filled missing characters. Run the job from a disposable stage when the claim is about what an installed app finds: the renderer prefers `app/puripuly_heart/data/fonts` beside its executable, falls back to `puripuly_heart/data/fonts` when that set is incomplete, and keeps the faces it could load.
+[Offline rendering](../native/overlay/README.md#offline-rendering) isolates masking and typesetting. Compare the original with `erased.png` for leftover source text, then `erased.png` with `composite.png` for translation placement. Check legibility in the headset.
 
 ## Chatbot
 
-For a settings tool change, ask Puri for a concrete caption change in the Agent tab. Compare the proposed change with the request, approve it, inspect the terminal tool result and effective setting, then send text through the affected caption surface. Declining before approval exercises a different path from cancelling after commit. A plausible assistant reply alone establishes neither result.
+Ask Puri to change a caption setting. Compare the proposal with the request. After approval, check the tool result and effective setting, then send text to the affected surface. Declining a proposal is different from cancelling after the change took effect.
 
-Use the [chatbot benchmark](../benchmarks/chatbot/README.md) to separate controlled application/tool wiring from live-model and calibration questions. For a service change, match an installation's [Broker](../services/broker/README.md) token exchange to its authenticated [Relay](../services/agent-relay/README.md) stream; a public health response shows reachability only. The GUI and the destination of the tool effect remain separate observations.
-
-**Installation-proof cutover:** Use disposable source-app profiles and an isolated Broker/D1 with the candidate migrations and `webcrypto_modern_algorithms`. Use the Broker CI's Node 24 LTS for proof-generating probes. Before starting each host, save `intent.translation.openrouter_broker_base_url` pointing to the isolated Broker. The agent-only Broker override is not enough to authorize rotation or redirect managed issuance; clear it or match the saved URL. Point the agent Relay override to the isolated `/v1/respond`. Use permitted source loopback mode for HTTP. Check routing with a successful token-to-Relay control; a rejected registration must not reach Relay.
-
-Compare a fresh installation, a previously bound Ed25519 client, and a never-bound legacy client. Only the first enrolls with ML-DSA-44; the bound client can refresh, while the never-bound client cannot enroll through token, trial or Discord. Upgrade the bound profile and interrupt rotation after the Broker commits. After restart, verify the same installation ID, entitlements and managed credentials, a fresh successful new-key proof and a rejected old-key proof. An existing bearer does not test the new proof. Check pending trial release or Discord delivery/ACK across the cutover. See the [migration policy](https://github.com/kapitalismho/PuriPuly-heart/blob/817040b5db430fb048cd15e8e7a58782b1203236/audits/issue-567/migration.md) and [connected observations](https://github.com/kapitalismho/PuriPuly-heart/blob/817040b5db430fb048cd15e8e7a58782b1203236/audits/issue-567/connected.md) for rollout order, recovery, and which checks used the app. An Ed25519-only rollback would lock out installations that have already rotated.
+The [chatbot benchmark](../benchmarks/chatbot/README.md) separates simulated tool use from live model quality. Neither establishes an app effect. For [isolated services](../services/agent-relay/README.md#local-development), verify [key cutover](https://github.com/kapitalismho/PuriPuly-heart/blob/817040b5db430fb048cd15e8e7a58782b1203236/audits/issue-567/migration.md) with a fresh proof after restart, not a cached token.
 
 ## Build and packaging checks
 
-A source checkout can succeed using a DLL, font, model or prompt that the installed app cannot find. For a distribution change, use a disposable copy of the stage and follow the loaded resource back to that copy. With an optional or missing dependency, compare a fresh process with and without that resource. The [release evidence checks](../tests/release_evidence/) and [resource layout](../src/puripuly_heart/runtime_layout.py) provide starting points. The [Native Release workflow](../.github/workflows/release-native.yml) builds the verified tag and stages a draft; [publication](../.github/CONTRIBUTING.md#releases) is a separate action.
-
-**Model repair:** In a disposable profile, interrupt a GigaAM v4 download and check that the model is unavailable until a verified retry completes. Also try a complete pinned GGUF beside a missing or malformed receipt. Repair should recover it, but must not replace a receipt identifying another model or delete a file you added. Move the foreign file aside and retry.
-
-**Interrupted Qwen and Gemma downloads:** Stop the app mid-transfer and restart against the same isolated model folder. Inspect before downloading: startup should reclaim an abandoned partial without fetching weights and leave live workers and unrelated files alone. After a live worker exits, retry in the same session with just enough space *after* reclaiming the partial. Inject that boundary rather than filling a disk. Verify the new download; a source-host run does not qualify a signed installation.
-
-For a GUI renderer claim, capture stderr from the GUI process itself (the Flet child on a source run), identify the loaded `flutter_windows.dll`, and observe that same process displaying the Dashboard. Isolate Flet storage as well as product settings; Windows default data lookup needs `AppData\Roaming` under a disposable `USERPROFILE`.
-
-For packaged SoXR, the [load probe](../src/puripuly_heart/app/soxr_runtime_check.py) reports which extension and private DLL the staged process used. Source reconstruction is a different claim: use the shipped bundle and [third-party notice](../src/puripuly_heart/data/THIRD_PARTY_NOTICES.txt), rebuild offline, replace the sibling DLL in an isolated stage and compare the same streaming/flush input. Neither check measures audio acquisition.
-
-**Packaged Broker TLS:** Use the installed Broker client and its ordinary CA/proxy route to fetch `https://puripuly-broker.salee.sarl/cdn-cgi/trace` without credentials. Record the package, Python `ssl` backend and route; retain only `h`, `tls`, and `kex` from the response. `kex` describes the connection into Cloudflare. On a TLS-inspecting proxy it may not describe the app socket; report that group as unknown unless independently observed. A cipher name or the crypto wheel version alone does not establish the negotiated group. Keep the configured proxy and trust store in the path being measured.
-
-## Compose, maintain, report
-
-Compose areas only where the change crosses them. A missing speech caption needs one phrase followed from recognition to the actual destination. A layout-only change can enter later with prepared text. A Puri-driven settings change needs the tool's committed effect before a visible caption can be attributed to it.
-
-In the result, distinguish the observed boundary from the next unobserved one: for example, “the replacement accepted the configured port and answered `osc status`; game display was not exercised.” That tells the next person where to continue without treating a missing headset, account, or device as a product failure.
+A source run can find fonts, models or DLLs missing from Setup. Trace the files loaded by the running app to the staged copy, not the checkout. The [Native Release workflow](../.github/workflows/release-native.yml) runs manually on `dev` for a verified tag and produces a draft, not a published or signed installation.

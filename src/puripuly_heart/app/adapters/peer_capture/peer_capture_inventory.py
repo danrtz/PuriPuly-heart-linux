@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import subprocess
 import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -19,7 +20,10 @@ class WindowsProcessCaptureInventoryAdapter:
         if sys.platform.startswith("linux"):
             from puripuly_heart.core.audio.linux_inventory import LinuxProcessCaptureResolver
 
-            return LinuxProcessCaptureResolver().enumerate_candidates()
+            try:
+                return LinuxProcessCaptureResolver().enumerate_candidates()
+            except OSError, RuntimeError, subprocess.TimeoutExpired:
+                return ()
         return ProcessCaptureResolver(
             snapshots=default_current_user_process_snapshots()
         ).enumerate_candidates()
@@ -30,7 +34,10 @@ class WindowsLoopbackDeviceInventoryAdapter:
         if sys.platform.startswith("linux"):
             from puripuly_heart.core.audio.linux_inventory import audio_devices
 
-            return tuple(device.label for device in audio_devices(outputs=True))
+            try:
+                return tuple(device.label for device in audio_devices(outputs=True))
+            except OSError, RuntimeError, subprocess.TimeoutExpired:
+                return ()
         names: list[str] = []
         manager = None
         try:

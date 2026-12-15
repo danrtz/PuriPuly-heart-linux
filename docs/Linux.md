@@ -1,6 +1,6 @@
 # PuriPuly Heart on Linux
 
-This fork ports [kapitalismho/PuriPuly-heart](https://github.com/kapitalismho/PuriPuly-heart) to native Linux while keeping its interface, translation providers, conversation routing and settings model. The `linux-port` branch tracks upstream `e28ac7f5` (2.13.0).
+This fork ports [kapitalismho/PuriPuly-heart](https://github.com/kapitalismho/PuriPuly-heart) to native Linux while keeping its interface, translation providers, conversation routing and settings model. The `linux-port` branch tracks upstream `c31b9068` (2.14.0).
 
 The original project and this derivative are licensed under **AGPL-3.0-or-later**. Original attribution, licenses and third-party notices remain in the repository. This is an independent fork, not an official upstream Linux release.
 
@@ -29,7 +29,7 @@ Keep the checkout in a permanent location. From its root:
 scripts/linux/install-user.sh
 ```
 
-The installer creates or reuses `.venv`, installs the Python application into it, builds the native ASR worker and VR overlay, downloads the pinned Linux llama.cpp runtimes, and adds user launchers and an application-menu entry. It does not require root after system prerequisites are installed. It does not overwrite application settings, enable autostart or download speech/translation models.
+The installer creates or reuses `.venv`, installs the Python application into it, builds the native ASR worker, Kanaria Japanese worker and VR overlay, downloads the pinned Linux llama.cpp runtimes, and adds user launchers and an application-menu entry. It does not require root after system prerequisites are installed. It does not overwrite application settings, enable autostart or download speech/translation models.
 
 The build uses four jobs by default. Set `CARGO_BUILD_JOBS` to change this. Set `PURIPULY_SYSTEM_PYTHON` when the Python 3.14 executable has a different name.
 
@@ -215,3 +215,10 @@ The final Linux validation passed 13,038 Python tests (150 skipped), 347 native 
 The sync brings in the 27 upstream commits from `a750859f` to `e28ac7f5`. These include a second spoken language for Self recognition, translation prompt and recovery changes, new bundled Noto fonts for captions, and Windows SteamVR diagnostics and troubleshooting. Linux VR captions continue to use OpenXR. Pango uses the bundled Noto fonts alongside system fallback fonts.
 
 On Hyprland, the desktop overlay now uses a transparent Wayland layer above normal windows. The compositor scales its backing buffer while saved overlay sizes and positions stay in logical desktop coordinates. A 5120 × 2160 output at 125% was verified with generated captions. A 1344 × 336 logical overlay used a 2688 × 672 backing buffer for its 1680 × 420 physical area.
+
+
+## Upstream 2.14.0 development update
+
+This sync includes 55 commits after `e28ac7f5` through `c31b9068`. It adds Gemini 4 Live Translate, chatbox corrections, local reading guides and support for OpenAI-compatible vision servers. Linux keeps the existing Japanese furigana option and displays upstream reading annotations in history, desktop captions and OpenXR. The desktop client uses standard Flet controls, so the Windows custom scroll animation is unavailable. OpenXR uses Cairo to composite moving turns into the fixed Vulkan overlay.
+
+Photo file detection uses inotify on Linux. The Windows SteamVR photo interface and downloadable CUDA packages remain Windows-specific. Linux uses CPU or Vulkan inference. The 2.14.0 OpenXR check used a simulated Monado headset. Physical headset confirmation applies to an earlier build.

@@ -5,11 +5,14 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from puripuly_heart.config.provider_values import STTProviderName
+from puripuly_heart.config.provider_values import (
+    GEMINI_TRANSCRIBE_STT_MODEL,
+    LOCAL_GPU_PROVIDERS,
+    STTProviderName,
+)
 from puripuly_heart.config.runtime_resolution import (
     DEEPGRAM_STT_MODEL_NOVA_3,
     ELEVENLABS_SCRIBE_STT_MODEL,
-    GEMINI_TRANSCRIBE_STT_MODEL,
     QWEN_AUDIO_STT_MODEL,
     SONIOX_STT_MODEL_RT_V6,
 )
@@ -20,7 +23,7 @@ from puripuly_heart.core.diagnostic_validation import (
 )
 from puripuly_heart.core.local_asr.local_asr_provider_runtime import ProviderRuntimeDiagnostic
 from puripuly_heart.core.local_asr.local_stt_assets import (
-    LOCAL_QWEN_GPU_MODEL_ID,
+    LOCAL_GPU_MODEL_IDS,
     REQUIRED_CPU_LOCAL_STT_MODEL_IDS,
 )
 
@@ -36,7 +39,7 @@ _PROVIDER_IDENTITIES = frozenset(provider.value for provider in STTProviderName)
 _MODEL_IDENTITIES = frozenset(
     (
         *REQUIRED_CPU_LOCAL_STT_MODEL_IDS,
-        LOCAL_QWEN_GPU_MODEL_ID,
+        *LOCAL_GPU_MODEL_IDS,
         DEEPGRAM_STT_MODEL_NOVA_3,
         ELEVENLABS_SCRIBE_STT_MODEL,
         GEMINI_TRANSCRIBE_STT_MODEL,
@@ -97,16 +100,14 @@ def _channel_label(channel: object) -> str:
 def _model_label(model_id: object) -> str:
     token = _safe_token(model_id, "")
     normalized = token.casefold()
-    if "granite" in normalized:
-        return "Granite Speech 5.0"
+    if "cohere" in normalized:
+        return "Cohere Transcribe 2 Nano" if "nano" in normalized else "Cohere Transcribe 2"
     if "gigaam" in normalized:
         return "GigaAM-v4"
-    if "fun-asr-mlt" in normalized:
-        return "Fun-ASR-MLT-Nano"
     if "fun-asr-nano" in normalized:
         return "Fun-ASR-Nano"
-    if "parakeet" in normalized:
-        return "Parakeet"
+    if "kanaria" in normalized:
+        return "Kanaria"
     if "qwen" in normalized:
         return "Qwen"
     return "selected model"
@@ -127,6 +128,7 @@ class LocalASRDiagnosticsGpuEffect:
     state: str
     origin: str
     publish_notice: bool = False
+    progress_percent: int | None = None
 
 
 LocalASRDiagnosticsGpuEffectSink = Callable[[LocalASRDiagnosticsGpuEffect], None]
@@ -138,7 +140,6 @@ class LocalASRDiagnosticsOwner:
     diagnostic_log_sink: LocalASRDiagnosticLogSink = field(repr=False)
     gpu_effect_sink: LocalASRDiagnosticsGpuEffectSink = field(repr=False)
     gpu_discovery_origin_provider: LocalASRGpuDiscoveryOriginProvider = field(repr=False)
-    gpu_provider_id: str
     _applied_selections: dict[str, tuple[str | None, str | None, str | None]] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -217,11 +218,37 @@ class LocalASRDiagnosticsOwner:
                 f"stage={'selection' if diagnostic.event == 'language_selection' else 'provider'}",
                 logging.WARNING if diagnostic.outcome == "failed" else logging.INFO,
             )
-        if diagnostic.event == "activation_failed":
+        if diagnostic.event == "cuda_preparation":
+            self.gpu_effect_sink(
+                LocalASRDiagnosticsGpuEffect(
+                    state="cuda_preparation",
+                    origin="cuda_preparation",
+                    publish_notice=True,
+                    progress_percent=diagnostic.progress_percent,
+                )
+            )
+        elif diagnostic.event == "worker_stopped":
+            self.gpu_effect_sink(LocalASRDiagnosticsGpuEffect(state="inactive", origin="worker"))
+        elif diagnostic.event == "cuda_fallback":
+            reason = {
+                "ambiguous_device": "ambiguous GPU identity",
+                "unsupported_device_or_driver": "unsupported GPU or driver",
+                "preparation_failed": "runtime preparation failed",
+                "launch_failed": "worker launch failed",
+                "activation_failed": "worker activation failed",
+                "decode_failed": "decode failed",
+            }.get(diagnostic.failure_code, "CUDA unavailable")
+            self.basic_log_sink(
+                f"Local ASR using Vulkan instead of CUDA ({reason})", logging.WARNING
+            )
+            self.gpu_effect_sink(
+                LocalASRDiagnosticsGpuEffect(state="loading", origin="cuda_fallback")
+            )
+        elif diagnostic.event == "activation_failed":
             self.log_load_result(
                 channel=diagnostic.channel or "unknown",
                 model_id=diagnostic.model_id or "unknown",
-                backend="Vulkan",
+                backend=diagnostic.backend or "Vulkan",
                 outcome="failed",
                 load_seconds=diagnostic.model_load_seconds,
                 failure_code=diagnostic.failure_code or "activation_failed",
@@ -285,6 +312,11 @@ class LocalASRDiagnosticsOwner:
                 )
             )
         elif diagnostic.event == "activation_ready":
+            if diagnostic.backend:
+                self.diagnostic_log_sink(
+                    f"[GPU ASR] backend={_safe_token(diagnostic.backend, 'unknown')} "
+                    f"device={_safe_token(diagnostic.device_id, 'unknown')}"
+                )
             self.gpu_effect_sink(
                 LocalASRDiagnosticsGpuEffect(
                     state="ready",
@@ -298,7 +330,10 @@ class LocalASRDiagnosticsOwner:
                     origin=self.gpu_discovery_origin_provider(),
                 )
             )
-        elif diagnostic.event in {"activation_failed", "worker_failed"}:
+        elif (
+            diagnostic.event in {"activation_failed", "worker_failed"}
+            and diagnostic.failure_code != "model_change_requires_quiesce"
+        ):
             self.gpu_effect_sink(
                 LocalASRDiagnosticsGpuEffect(
                     state="activation_failed",
@@ -309,7 +344,7 @@ class LocalASRDiagnosticsOwner:
 
     def transition_diagnostic(self, fields: dict[str, object]) -> None:
         actual_provider = str(fields.get("actual_provider") or "")
-        if actual_provider == self.gpu_provider_id:
+        if actual_provider in LOCAL_GPU_PROVIDERS:
             return
         outcome = _safe_token(fields.get("outcome"), "")
         if outcome != "failed":

@@ -28,7 +28,11 @@ from puripuly_heart.app.ports.chatgpt_account import (
     ChatGptSignOutResult,
 )
 from puripuly_heart.app.ports.provider_verifier import ProviderCredentialVerificationOutcome
-from puripuly_heart.app.ports.settings_secrets import SettingsSecretsPort
+from puripuly_heart.app.ports.settings_secrets import (
+    SettingsSecretKey,
+    SettingsSecretMutation,
+    SettingsSecretsPort,
+)
 from puripuly_heart.app.ports.settings_view import (
     AlibabaConnectionApplyResult,
     AlibabaConnectionDraftSnapshot,
@@ -78,7 +82,9 @@ from puripuly_heart.app.services.settings.settings_transaction_result import (
 from puripuly_heart.config.alibaba_connection import AlibabaEndpointMode, AlibabaRegion
 from puripuly_heart.config.settings_vnext.schema import AppSettingsVNext
 from puripuly_heart.config.translation_values import provider_llm_for_translation
+from puripuly_heart.config.voice_routing import uses_direct_voice
 from puripuly_heart.core.diagnostics import emit_failure, safe_exception_fields
+from puripuly_heart.core.http_extensions import LoadedHttpExtension
 from puripuly_heart.core.lifecycle import (
     SHUTDOWN_PHASE_FREEZE_INGRESS,
     SHUTDOWN_PHASE_STOP_EXTERNAL_PRODUCERS,
@@ -306,6 +312,8 @@ class UiApplicationBoundary:
         osc_state_publisher: Callable[[], object] | None = None,
         output_status_provider: Callable[[], dict[str, dict[str, object]]] | None = None,
         photo_status_provider: Callable[..., Awaitable[PhotoStatusSnapshot]] | None = None,
+        photo_coordinate_tester: Callable[[], Awaitable[str]] | None = None,
+        photo_policy_changed: Callable[[], Awaitable[None]] | None = None,
         http_extension_registry: object | None = None,
         scene_observation_provider: Callable[[], dict[str, object] | None] | None = None,
         runtime_control_authority: Callable[[str, asyncio.Task | None], bool | None] | None = None,
@@ -333,6 +341,8 @@ class UiApplicationBoundary:
         self._osc_state_publisher = osc_state_publisher
         self._output_status_provider = output_status_provider
         self._photo_status_provider = photo_status_provider
+        self._photo_coordinate_tester = photo_coordinate_tester
+        self._photo_policy_changed = photo_policy_changed
         self._scene_observation_provider = scene_observation_provider
         self._runtime_control_authority = runtime_control_authority
         self._runtime_control_activity = runtime_control_activity
@@ -448,6 +458,11 @@ class UiApplicationBoundary:
         if self._photo_status_provider is None:
             return PhotoStatusSnapshot(None)
         return await self._photo_status_provider(refresh=refresh)
+
+    async def test_photo_coordinates(self) -> str:
+        if self._photo_coordinate_tester is None:
+            raise ValueError("photo calibration unavailable")
+        return await self._photo_coordinate_tester()
 
     def output_status(self) -> dict[str, dict[str, object]]:
         if self._output_status_provider is None:
@@ -857,6 +872,8 @@ class UiApplicationBoundary:
         return self._peer_capture.overlay_peer_presentation_state()
 
     def dashboard_managed_auth_action(self) -> str:
+        if uses_direct_voice(self.compatibility_settings(), "self"):
+            return "continue"
         if self._managed_auth_runtime.external_task_names:
             return "in_progress"
         return str(self._managed.dashboard_managed_auth_action())
@@ -940,6 +957,23 @@ class UiApplicationBoundary:
                 saved=True if raw is True or intent is None else None,
                 applied=raw is True,
             )
+        return SettingsApplyOutcome(
+            saved=result.status.startswith("settings_commit_success_"),
+            applied=result.status == "settings_commit_success_runtime_applied",
+            transaction=result,
+        )
+
+    def preset_runtime_converged(self, candidate: AppSettingsVNext) -> bool:
+        return self._settings.preset_runtime_converged(candidate)
+
+    async def apply_preset_candidate(
+        self, candidate: AppSettingsVNext, *, http_extension: LoadedHttpExtension | None = None
+    ) -> SettingsApplyOutcome:
+        result = await self._settings.apply_preset_candidate(
+            candidate,
+            http_extension=http_extension,
+            publish_runtime_state=self._publish_osc_state,
+        )
         return SettingsApplyOutcome(
             saved=result.status.startswith("settings_commit_success_"),
             applied=result.status == "settings_commit_success_runtime_applied",
@@ -1031,7 +1065,9 @@ class UiApplicationBoundary:
         self._provider.cancel_chatgpt_sign_in()
 
     def chatgpt_sign_in_required(self, *, snapshot: ChatGptAccountSnapshot | None = None) -> bool:
-        return bool(self._provider.chatgpt_sign_in_required(snapshot=snapshot))
+        return not uses_direct_voice(self.compatibility_settings(), "self") and bool(
+            self._provider.chatgpt_sign_in_required(snapshot=snapshot)
+        )
 
     async def select_chatgpt_translation(self) -> object:
         from dataclasses import replace
@@ -1073,7 +1109,11 @@ class UiApplicationBoundary:
 
     async def sign_out_chatgpt(self) -> ChatGptSignOutResult:
         settings = self.compatibility_settings()
-        if settings is not None and self.state().translation_enabled:
+        if (
+            settings is not None
+            and not uses_direct_voice(settings, "self")
+            and self.state().translation_enabled
+        ):
             translation = settings.intent.translation
             if provider_llm_for_translation(translation.model, translation.connection) == "chatgpt":
                 await self.set_translation_enabled(False)
@@ -1138,6 +1178,13 @@ class UiApplicationBoundary:
         self._provider.persist_api_key_verification(provider, key, success)
 
     async def persist_provider_secret_change(self, key: str, value: str) -> bool:
+        if key == SettingsSecretKey.PHOTO_API_KEY:
+            result = self._settings_secrets.mutate(
+                SettingsSecretMutation(SettingsSecretKey.PHOTO_API_KEY, value.strip())
+            )
+            if result.succeeded and self._photo_policy_changed is not None:
+                await self._photo_policy_changed()
+            return result.succeeded
         return bool(await self._provider.persist_provider_secret_change(key, value))
 
     def clear_provider_verification(self, provider: str) -> None:

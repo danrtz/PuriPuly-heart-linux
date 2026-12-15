@@ -22,23 +22,32 @@ from puripuly_heart.config.provider_values import (
     CUSTOM_STT_REALTIME_LEGACY,
     CUSTOM_STT_REALTIME_PROFILES,
     ELEVENLABS_SCRIBE_STT_MODEL,
+    GEMINI_TRANSCRIBE_STT_MODEL,
     normalize_cloud_free_tier_providers,
     normalize_stt_provider,
 )
 from puripuly_heart.config.resolved import normalize_legacy_vad_onset_threshold
 from puripuly_heart.config.service_endpoints import DEFAULT_OPENROUTER_BROKER_BASE_URL
+from puripuly_heart.config.settings_vnext.preset_schema import PresetSettings
+from puripuly_heart.config.translation_values import ASR_LLM_VOICE_ROUTE, VOICE_TRANSLATION_ROUTES
+from puripuly_heart.config.vad_defaults import DEFAULT_LOW_LATENCY_VAD_HANGOVER_MS
+from puripuly_heart.core.chatbox_format import (
+    DEFAULT_CHATBOX_CUSTOM_FORMAT,
+    DEFAULT_CHATBOX_SOURCE_FORMAT,
+    normalize_chatbox_source_format,
+)
 from puripuly_heart.core.language import SUPPORTED_LANGUAGES
 from puripuly_heart.core.translation_policy import (
     FIXED_TRANSLATION_POLICY,
     TranslationRuntimePolicy,
 )
 
-VNEXT_SETTINGS_SCHEMA_VERSION: Final = 60
+VNEXT_SETTINGS_SCHEMA_VERSION: Final = 62
 OSC_DEFAULT_HOST: Final = "127.0.0.1"
 OSC_DEFAULT_SEND_PORT: Final = 9000
 OSC_DEFAULT_RECEIVE_PORT: Final = 9001
 OSC_CONNECTION_MODES: Final = ("automatic", "manual", "off")
-PHOTO_ROUTES: Final = ("managed", "chatgpt", "openai", "gemini")
+PHOTO_ROUTES: Final = ("managed", "chatgpt", "openai", "gemini", "custom")
 
 DEFAULT_CUSTOM_VOCAB_TERMS: Final[Mapping[str, tuple[str, ...]]] = {}
 MANAGED_AUTH_CLAIM_SOURCE_DISCORD: Final = "discord"
@@ -337,16 +346,25 @@ class TranslationIntent:
     deepseek: DeepSeekTranslationIntent = field(default_factory=DeepSeekTranslationIntent)
     qwen: QwenTranslationIntent = field(default_factory=QwenTranslationIntent)
     gpu_device_id: str = "auto"
+    self_voice_route: str = ASR_LLM_VOICE_ROUTE
+    peer_voice_route: str = ASR_LLM_VOICE_ROUTE
 
     def __post_init__(self) -> None:
+        if self.self_voice_route not in VOICE_TRANSLATION_ROUTES:
+            raise ValueError("Unsupported Self voice translation route")
+        if self.peer_voice_route not in VOICE_TRANSLATION_ROUTES:
+            raise ValueError("Unsupported Peer voice translation route")
         if self.model == "managed_gemma_26b":
             object.__setattr__(self, "connection", "gpu")
         history = dict(self.connection_history)
         if "managed_gemma_26b" in history:
             history["managed_gemma_26b"] = "gpu"
         object.__setattr__(self, "connection_history", history)
-        device_id = self.gpu_device_id if isinstance(self.gpu_device_id, str) else "auto"
-        object.__setattr__(self, "gpu_device_id", device_id.strip() or "auto")
+        device_id = self.gpu_device_id.strip() if isinstance(self.gpu_device_id, str) else ""
+        backend, _, adapter = device_id.partition(":")
+        if adapter.startswith("Vulkan") and backend != "vulkan":
+            device_id = adapter
+        object.__setattr__(self, "gpu_device_id", device_id or "auto")
 
 
 @dataclass(frozen=True, slots=True)
@@ -367,7 +385,7 @@ class DeepgramSTTIntent:
 
 @dataclass(frozen=True, slots=True)
 class GeminiTranscribeSTTIntent:
-    model: str = "gemini-3.5-transcribe-live"
+    model: str = GEMINI_TRANSCRIBE_STT_MODEL
 
 
 @dataclass(frozen=True, slots=True)
@@ -413,7 +431,7 @@ class STTIntent:
     drain_timeout_s: float = 2.0
     vad_speech_threshold: float = 0.3
     low_latency_mode: bool = True
-    low_latency_vad_hangover_ms: int = 500
+    low_latency_vad_hangover_ms: int = DEFAULT_LOW_LATENCY_VAD_HANGOVER_MS
     low_latency_merge_gap_ms: int = 600
     low_latency_spec_retry_max: int = 10
     custom_vocabulary_enabled: bool = True
@@ -746,6 +764,8 @@ class OscIntent:
     chatbox_max_chars: int = 144
     vrc_mic_intercept: bool = False
     chatbox_include_source: bool = False
+    chatbox_source_format: str = DEFAULT_CHATBOX_SOURCE_FORMAT
+    chatbox_custom_format: str = DEFAULT_CHATBOX_CUSTOM_FORMAT
     activation_notice_enabled: bool = True
 
     def __post_init__(self) -> None:
@@ -776,6 +796,18 @@ class OscIntent:
         if self.chatbox_max_chars <= 0:
             raise ValueError("OSC chatbox_max_chars must be > 0")
         object.__setattr__(self, "connection_mode", mode)
+        object.__setattr__(
+            self,
+            "chatbox_source_format",
+            normalize_chatbox_source_format(self.chatbox_source_format),
+        )
+        object.__setattr__(
+            self,
+            "chatbox_custom_format",
+            normalize_chatbox_source_format(
+                self.chatbox_custom_format, DEFAULT_CHATBOX_CUSTOM_FORMAT
+            ),
+        )
         object.__setattr__(self, "port", send_port)
         object.__setattr__(self, "send_port", send_port)
         object.__setattr__(self, "receive_port", receive_port)
@@ -841,14 +873,25 @@ class PhotoIntent:
     enabled: bool = True
     route: str = "managed"
     delete_translated: bool = False
+    base_url: str = field(default="http://127.0.0.1:11434/v1", repr=False)
+    model: str = field(default="", repr=False)
+    extra_body: dict[str, object] = field(default_factory=dict, repr=False)
+    coordinates: str = "auto"
 
     def __post_init__(self) -> None:
         if not isinstance(self.enabled, bool):
             raise ValueError("photo enabled must be a boolean")
         if self.route not in PHOTO_ROUTES:
-            raise ValueError("photo route must be managed, chatgpt, openai or gemini")
+            raise ValueError("unsupported photo route")
         if not isinstance(self.delete_translated, bool):
             raise ValueError("photo delete_translated must be a boolean")
+
+
+@dataclass(frozen=True, slots=True)
+class ReadingsIntent:
+    japanese_furigana: bool = False
+    korean_romanization: bool = False
+    mandarin_pinyin: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -862,6 +905,7 @@ class UserIntentSettings:
     audio: AudioIntent = field(default_factory=AudioIntent)
     desktop_audio: DesktopAudioIntent = field(default_factory=DesktopAudioIntent)
     overlay: OverlayIntent = field(default_factory=OverlayIntent)
+    readings: ReadingsIntent = field(default_factory=ReadingsIntent)
     osc: OscIntent = field(default_factory=OscIntent)
     secrets: SecretsIntent = field(default_factory=SecretsIntent)
     ui: UiIntent = field(default_factory=UiIntent)
@@ -870,6 +914,7 @@ class UserIntentSettings:
     telemetry: TelemetryIntent = field(default_factory=TelemetryIntent)
     prompts: PromptIntent = field(default_factory=PromptIntent)
     photo: PhotoIntent = field(default_factory=PhotoIntent)
+    presets: PresetSettings = field(default_factory=PresetSettings)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1211,6 +1256,7 @@ __all__ = [
     "ProviderVerificationEntry",
     "ProviderVerificationState",
     "QwenTranslationIntent",
+    "ReadingsIntent",
     "RUNTIME_ONLY_LEGACY_SETTINGS_PATHS",
     "STTIntent",
     "SecretsIntent",

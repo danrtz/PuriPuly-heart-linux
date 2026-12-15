@@ -73,7 +73,10 @@ from puripuly_heart.core.stt.backend import (
     scoped_event_for_delivery,
 )
 from puripuly_heart.core.stt.diagnostics import recognition_cause, recognition_failure_diagnostics
-from puripuly_heart.core.stt.recognition_units import recognition_transcript
+from puripuly_heart.core.stt.recognition_units import (
+    gemini_publication_text,
+    recognition_transcript,
+)
 from puripuly_heart.core.vad.gating import SpeechChunk, SpeechEnd, SpeechStart, VadEvent
 from puripuly_heart.domain.events import (
     SelfTurnPresentation,
@@ -86,7 +89,8 @@ from puripuly_heart.domain.events import (
     UIEventType,
 )
 from puripuly_heart.domain.models import Transcript, Translation
-from puripuly_heart.domain.recognition import RecognitionTextOrigin
+from puripuly_heart.domain.readings import ReadingContext, merge_reading_contexts
+from puripuly_heart.domain.recognition import RecognitionStreamIdentity, RecognitionTextOrigin
 
 _PROMO_INTERVAL_SEC = 300.0
 _UNSPACED_SCRIPT_NAME_PREFIXES = (
@@ -143,6 +147,15 @@ class _AcousticContinuation:
     ended_at: float | None = None
     timeout_task: asyncio.Task[None] | None = None
 
+    def matches_stream(
+        self, key: AudioSegmentIdentity | UUID, stream: RecognitionStreamIdentity
+    ) -> bool:
+        return not isinstance(key, AudioSegmentIdentity) or (
+            key.activation_generation == stream.activation_generation
+            and key.capture_epoch == stream.capture_epoch
+            and self.recognition_scope == stream.settings_scope
+        )
+
 
 @dataclass(slots=True)
 class SelfTranslationChannelOwner:
@@ -154,6 +167,7 @@ class SelfTranslationChannelOwner:
     output_projection: TranslationOutputProjectionOwner = field(repr=False)
     diagnostics: TranslationLatencyDiagnosticsOwner = field(repr=False)
     clock: Clock
+    mic_final_sink: Callable[[Transcript], None] | None = field(default=None, repr=False)
     _last_promo_time: float | None = field(init=False, default=None)
     _promo_eligible: bool = field(init=False, default=False)
     _accepting_events: bool = field(init=False, default=True)
@@ -163,6 +177,9 @@ class SelfTranslationChannelOwner:
     )
     _scoped_publication_ids: dict[STTProviderTurnIdentity, UUID] = field(default_factory=dict)
     _scoped_publication_text: dict[STTProviderTurnIdentity, str] = field(default_factory=dict)
+    _scoped_reading_contexts: dict[STTProviderTurnIdentity, ReadingContext] = field(
+        default_factory=dict
+    )
     _scoped_publication_origins: dict[
         STTProviderTurnIdentity, tuple[RecognitionTextOrigin, ...]
     ] = field(default_factory=dict)
@@ -375,7 +392,7 @@ class SelfTranslationChannelOwner:
         if buffer is not None:
             await self._evaluate_speculative_next_action(buffer)
 
-    def release_input_segment(self, event: STTProviderInputTerminal) -> None:
+    async def release_input_segment(self, event: STTProviderInputTerminal) -> None:
         segment_id = event.identity.segment.segment_id
         if event.independent_recognition:
             observation = self._acoustic_continuations.get(event.identity.segment)
@@ -384,6 +401,8 @@ class SelfTranslationChannelOwner:
                 and observation.recognition_scope == event.identity.settings_scope
             ):
                 self._settle_acoustic_continuation(event.identity.segment)
+                if self.merge_buffer is not None:
+                    await self._evaluate_speculative_next_action(self.merge_buffer)
         self._clear_runtime_latency_bookkeeping(segment_id)
         self._scoped_endpoint_publication_ids.pop(segment_id, None)
         self._retired_local_vad_ids[segment_id] = None
@@ -396,13 +415,18 @@ class SelfTranslationChannelOwner:
         text = text.strip()
         if not text:
             raise ValueError("text must be non-empty")
+        configuration = self.config_snapshot().value
         operation_identity = current_diagnostic_operation()
         utterance_id = uuid4()
         self.runtime.remember_source(utterance_id, source)
+        config = self.config_snapshot().value
         transcript = Transcript(
             utterance_id=utterance_id,
             text=text,
             is_final=True,
+            reading_context=ReadingContext(
+                source_mode="explicit", source_language=config.source_language
+            ),
             created_at=self.clock.now(),
         )
         await self._handle_transcript(
@@ -413,7 +437,7 @@ class SelfTranslationChannelOwner:
             turn_kind="manual",
             wait_for_parent=(
                 not self.translation_requests.provider_available
-                or not self.config_snapshot().value.translation_enabled
+                or not (configuration.translation_enabled or configuration.self_direct_voice)
             ),
             **operation_identity,
         )
@@ -423,12 +447,59 @@ class SelfTranslationChannelOwner:
             child_turn_ids=child_ids,
         )
 
+    def _publish_mic_final(self, transcript: Transcript) -> None:
+        if self.mic_final_sink is None:
+            return
+        try:
+            self.mic_final_sink(transcript)
+        except Exception as exc:
+            self._emit_diagnostic(
+                "[Translation] Mic final observer failed: %s",
+                type(exc).__name__,
+                level=logging.ERROR,
+            )
+
     async def handle_recognition_unit(self, unit: STTRecognitionUnit) -> None:
         self._require_ingress()
-        if unit.identity.stream.channel != "self":
+        stream = unit.identity.stream
+        if stream.channel != "self":
             raise ValueError("Self translation owner received non-Self recognition unit")
-        transcript = recognition_transcript(unit, created_at=self.clock.now())
+        if not unit.is_final:
+            return
+        recognizer = stream.recognizer_id
+        if recognizer is None and stream.settings_scope:
+            recognizer = stream.settings_scope[0]
+        gemini_text = (
+            recognizer == "gemini_transcribe"
+            and not unit.final_language_runs
+            and not unit.final_speaker_runs
+        )
+        merge = gemini_text and self.config_snapshot().value.low_latency_mode
+        buffer = self.merge_buffer
+        if buffer is not None and (not merge or buffer.recognition_stream != stream):
+            await self._commit_recognition_configuration_barrier(buffer, next_stream=stream)
+            buffer = None
+        if gemini_text:
+            text = gemini_publication_text(unit.text, continuing=buffer is not None)
+            if buffer is None:
+                text = text.lstrip() if merge else text.strip()
+            if not text or text.isspace():
+                if buffer is None:
+                    self.output_projection.set_self_chatbox_typing_reason(
+                        SELF_SPEECH_TYPING_REASON, False
+                    )
+                return
+            if text != unit.text:
+                unit = replace(unit, text=text)
+        created_at = unit.observed_at if unit.observed_at is not None else self.clock.now()
+        transcript = recognition_transcript(unit, created_at=created_at)
         self.diagnostics.record_recognition_latency(unit)
+        if merge:
+            await self._handle_low_latency_final(
+                transcript, recognition_scope=stream.settings_scope, recognition_stream=stream
+            )
+            return
+        self._publish_mic_final(transcript)
         await self._handle_transcript(transcript, is_final=True, source="Mic")
         await self._ensure_translation(
             transcript,
@@ -514,6 +585,7 @@ class SelfTranslationChannelOwner:
                 utterance_id=event.transcript.utterance_id,
                 stage="stt_final",
             )
+            self._publish_mic_final(event.transcript)
             await self._handle_transcript(event.transcript, is_final=True, source="Mic")
             await self._ensure_translation(
                 event.transcript,
@@ -533,19 +605,19 @@ class SelfTranslationChannelOwner:
         if isinstance(event, STTProviderTurnUpdate):
             if event.stability != "stable":
                 return
-            text, origins = self._stt_consumption.consume_with_origins(event)
+            text, origins, context = self._stt_consumption.consume_with_evidence(event)
             if not text:
                 return
             if low_latency_mode:
-                await self._apply_scoped_contribution(event.identity, text, origins)
+                await self._apply_scoped_contribution(event.identity, text, origins, context)
             return
 
-        text, origins = self._stt_consumption.consume_with_origins(event)
+        text, origins, context = self._stt_consumption.consume_with_evidence(event)
         try:
             if low_latency_mode:
                 if text:
-                    await self._apply_scoped_contribution(event.identity, text, origins)
-                await self._settle_scoped_terminal(event.identity)
+                    await self._apply_scoped_contribution(event.identity, text, origins, context)
+                await self._settle_scoped_terminal(event)
             elif event.text and event.text_authority != "none":
                 utterance_id = event.identity.segment.segment_id
                 transcript = Transcript(
@@ -555,9 +627,15 @@ class SelfTranslationChannelOwner:
                     created_at=self.clock.now(),
                     channel="self",
                     final_language_runs=event.final_language_runs,
+                    reading_context=replace(
+                        event.identity.reading_context,
+                        detected_language=event.reading_detected_language,
+                    ),
                     final_speaker_runs=event.final_speaker_runs,
                     recognition_origins=event.recognition_origins,
                 )
+                if event.text_authority == "authoritative":
+                    self._publish_mic_final(transcript)
                 self._record_latency_stage(utterance_id=utterance_id, stage="stt_final")
                 await self._handle_transcript(transcript, is_final=True, source="Mic")
                 await self._ensure_translation(
@@ -620,12 +698,14 @@ class SelfTranslationChannelOwner:
             self._scoped_publication_ids.pop(event.identity, None)
             self._scoped_publication_text.pop(event.identity, None)
             self._scoped_publication_origins.pop(event.identity, None)
+            self._scoped_reading_contexts.pop(event.identity, None)
 
     async def _apply_scoped_contribution(
         self,
         identity: STTProviderTurnIdentity,
         text: str,
-        origins: tuple[RecognitionTextOrigin, ...] = (),
+        origins: tuple[RecognitionTextOrigin, ...],
+        context: ReadingContext,
     ) -> None:
         recognition_scope = self._recognition_scope(identity)
         self._settle_acoustic_continuation(identity.segment)
@@ -633,9 +713,12 @@ class SelfTranslationChannelOwner:
         if (
             buffer is not None
             and buffer.recognition_scope is not None
-            and buffer.recognition_scope != recognition_scope
+            and (
+                buffer.recognition_stream is not None
+                or buffer.recognition_scope != recognition_scope
+            )
         ):
-            await self._commit_recognition_configuration_barrier(buffer)
+            await self._commit_recognition_configuration_barrier(buffer, next_turn=identity)
         elif buffer is not None and buffer.recognition_scope is None and not buffer.parts:
             buffer.recognition_scope = recognition_scope
         publication_id = self._scoped_publication_ids.get(identity)
@@ -647,10 +730,22 @@ class SelfTranslationChannelOwner:
             self._scoped_publication_ids[identity] = publication_id
             self._scoped_publication_text[identity] = ""
             self._scoped_publication_origins[identity] = ()
+            self._scoped_reading_contexts.pop(identity, None)
         acoustic_id = identity.segment.segment_id
         self._scoped_endpoint_publication_ids[acoustic_id] = publication_id
         cumulative = self._scoped_publication_text.get(identity, "") + text
         offset = len(self._scoped_publication_text.get(identity, ""))
+        if offset:
+            context = merge_reading_contexts(
+                (
+                    (
+                        self._scoped_publication_text[identity],
+                        self._scoped_reading_contexts[identity],
+                    ),
+                    (text, context),
+                )
+            )
+        self._scoped_reading_contexts[identity] = context
         self._scoped_publication_origins[identity] = self._scoped_publication_origins.get(
             identity, ()
         ) + tuple(
@@ -676,13 +771,15 @@ class SelfTranslationChannelOwner:
                 is_final=True,
                 created_at=self.clock.now(),
                 channel="self",
+                reading_context=context,
                 recognition_origins=self._scoped_publication_origins[identity],
             ),
             recognition_scope=recognition_scope,
             source_identity=identity.segment,
         )
 
-    async def _settle_scoped_terminal(self, identity: STTProviderTurnIdentity) -> None:
+    async def _settle_scoped_terminal(self, terminal: STTProviderTurnTerminal) -> None:
+        identity = terminal.identity
         acoustic_id = identity.segment.segment_id
         self._settle_acoustic_continuation(identity.segment)
         buffer = self.merge_buffer
@@ -694,6 +791,27 @@ class SelfTranslationChannelOwner:
         if publication_id is None:
             await self._evaluate_speculative_next_action(buffer)
             return
+        if (
+            (terminal.reading_detected_language or terminal.final_language_runs)
+            and self._scoped_publication_text.get(identity) == terminal.text
+            and publication_id in buffer.reading_contexts
+        ):
+            # Stable text may already have been consumed. Bind the final evidence without
+            # re-admitting that text, launching a translation, or reopening a closed turn.
+            context = buffer.reading_contexts[publication_id]
+            if terminal.reading_detected_language:
+                context = replace(context, detected_language=terminal.reading_detected_language)
+            if (
+                any(run.language for run in terminal.final_language_runs)
+                and "".join(run.text for run in terminal.final_language_runs) == terminal.text
+            ):
+                context = replace(context, language_runs=terminal.final_language_runs)
+                if not buffer.recognition_origins.get(publication_id):
+                    start = len(terminal.text) - len(terminal.text.lstrip())
+                    context = context.sliced(
+                        terminal.text, start, start + len(terminal.text.strip())
+                    )
+            buffer.reading_contexts[publication_id] = context
         if acoustic_id in self.runtime.speech_ended_ids:
             self.runtime.speech_ended_ids.add(publication_id)
             end_time = self.runtime.utterance_start_times.get(acoustic_id)
@@ -709,8 +827,22 @@ class SelfTranslationChannelOwner:
     async def _commit_recognition_configuration_barrier(
         self,
         buffer: _MergeBuffer,
+        *,
+        next_stream: RecognitionStreamIdentity | None = None,
+        next_turn: STTProviderTurnIdentity | None = None,
     ) -> None:
         for key, observation in tuple(self._acoustic_continuations.items()):
+            if (
+                next_turn is not None
+                and observation.recognition_scope == next_turn.settings_scope
+                and isinstance(key, AudioSegmentIdentity)
+                and key.activation_generation == next_turn.segment.activation_generation
+                and key.capture_epoch == next_turn.segment.capture_epoch
+                and key.segment_order > next_turn.segment.segment_order
+            ):
+                continue
+            if next_stream is not None and observation.matches_stream(key, next_stream):
+                continue
             if observation.recognition_scope == buffer.recognition_scope:
                 self._settle_acoustic_continuation(key)
         self._cancel_awaiting_vad_timeout(buffer)
@@ -759,6 +891,7 @@ class SelfTranslationChannelOwner:
         self._scoped_publication_ids.clear()
         self._scoped_publication_text.clear()
         self._scoped_publication_origins.clear()
+        self._scoped_reading_contexts.clear()
         self._scoped_endpoint_publication_ids.clear()
 
     async def handle_retired_stt_event(self, event: object) -> None:
@@ -1123,7 +1256,9 @@ class SelfTranslationChannelOwner:
                     "self",
                     configuration,
                 ),
-                translation_will_follow=self._overlay_translation_will_follow(configuration),
+                translation_will_follow=self._overlay_translation_will_follow(
+                    configuration, manual=turn_kind == "manual"
+                ),
             )
         if is_final and finalized:
             self._clear_runtime_latency_bookkeeping(transcript.utterance_id)
@@ -1209,12 +1344,17 @@ class SelfTranslationChannelOwner:
 
     def _overlay_translation_will_follow(
         self,
-        configuration: TranslationRuntimeConfig | None = None,
+        configuration: TranslationRuntimeConfig,
+        *,
+        manual: bool,
     ) -> bool:
         return (
             self.output_projection.has_overlay_destination
             and self.translation_requests.provider_available
-            and self.translation_requests.translation_enabled_for("self", configuration)
+            and (
+                (manual and configuration.self_direct_voice)
+                or self.translation_requests.translation_enabled_for("self", configuration)
+            )
         )
 
     def _require_ingress(self) -> None:
@@ -1321,28 +1461,56 @@ class SelfTranslationChannelOwner:
                 merged = f"{merged}{addition}"
         return merged
 
-    def _merged_origins(self, buffer: _MergeBuffer) -> tuple[RecognitionTextOrigin, ...]:
+    def _merged_draft(self, buffer: _MergeBuffer) -> tuple[str, tuple[RecognitionTextOrigin, ...]]:
+        if not buffer.recognition_origins:
+            return self._merge_text(buffer.parts), ()
+        stream_text = buffer.recognition_stream is not None
         text = ""
-        origins: tuple[RecognitionTextOrigin, ...] = ()
-        for utterance_id, part in zip(buffer.utterance_ids, buffer.parts, strict=True):
-            if text and self._needs_space(text, part):
+        origins = []
+        for index, utterance_id in enumerate(buffer.utterance_ids):
+            part = buffer.parts[index]
+            if stream_text and part[-1].isspace():
+                following = buffer.parts[index + 1] if index + 1 < len(buffer.parts) else ""
+                if (
+                    not following
+                    or following[0].isspace()
+                    or gemini_publication_text(following) != following
+                ):
+                    part = part.rstrip()
+            if self._needs_space(text, part, stream_text=stream_text):
                 text += " "
             offset = len(text)
-            origins += tuple(
-                replace(
-                    origin, text_start=origin.text_start + offset, text_end=origin.text_end + offset
+            for origin in buffer.recognition_origins.get(utterance_id, ()):
+                origins.append(
+                    replace(
+                        origin,
+                        text_start=origin.text_start + offset,
+                        text_end=min(origin.text_end, len(part)) + offset,
+                    )
                 )
-                for origin in buffer.recognition_origins.get(utterance_id, ())
-            )
             text += part
-        return origins
+        return text, tuple(origins)
+
+    def _merged_reading_context(self, buffer: _MergeBuffer) -> ReadingContext:
+        parts = []
+        previous = ""
+        for uid, part in zip(buffer.utterance_ids, buffer.parts, strict=True):
+            context = buffer.reading_contexts.get(uid, ReadingContext())
+            if previous and self._needs_space(previous, part):
+                parts.append((" ", replace(context, language_runs=(), detected_language="")))
+                previous += " "
+            parts.append((part, context))
+            previous += part
+        return merge_reading_contexts(tuple(parts))
 
     @staticmethod
-    def _needs_space(left: str, right: str) -> bool:
+    def _needs_space(left: str, right: str, *, stream_text: bool = False) -> bool:
         if not left or not right:
             return False
         left_ch = left[-1]
         right_ch = right[0]
+        if stream_text and right_ch == "." and right[1:2].isupper():
+            return left_ch.isalnum() or left_ch in ".,!?;:"
         if left_ch in ".,!?;:":
             if right_ch.isalpha():
                 return not _is_unspaced_script_char(right_ch)
@@ -1358,6 +1526,8 @@ class SelfTranslationChannelOwner:
                     for char in (previous, following)
                 )
             return True
+        if stream_text and left_ch.isalnum() and right_ch.isalnum():
+            return not (_is_unspaced_script_char(left_ch) or _is_unspaced_script_char(right_ch))
         if ord(left_ch) < 128 and ord(right_ch) < 128:
             return left_ch.isalnum() and right_ch.isalnum()
         return (" " in left or " " in right) and left_ch.isalnum() and right_ch.isalnum()
@@ -1395,8 +1565,13 @@ class SelfTranslationChannelOwner:
         if buffer is None:
             return
         self._clear_resume_state(buffer)
-        observation = next(reversed(self._acoustic_continuations.values()), None)
-        if observation is None:
+        stream = buffer.recognition_stream
+        for key, observation in reversed(self._acoustic_continuations.items()):
+            if stream is None or (
+                observation.ended_at is None and observation.matches_stream(key, stream)
+            ):
+                break
+        else:
             return
         buffer.resume_pending = True
         buffer.resume_confirmed = observation.chunk_count >= 3
@@ -1465,6 +1640,9 @@ class SelfTranslationChannelOwner:
         buffer = self.merge_buffer
         if buffer is None or buffer.merge_id != merge_id:
             return
+        if buffer.recognition_stream is not None:
+            await self._commit_merge(buffer)
+            return
         if not buffer.awaiting_vad_end:
             return
         buffer.awaiting_vad_end = False
@@ -1513,7 +1691,7 @@ class SelfTranslationChannelOwner:
         if observation is None or observation.timeout_task is not asyncio.current_task():
             return
         self._settle_acoustic_continuation(key)
-        if buffer is not None:
+        if buffer is not None and buffer.recognition_stream is None:
             self._cancel_finalize_wait(buffer)
             await self._evaluate_speculative_next_action(buffer)
 
@@ -1594,6 +1772,14 @@ class SelfTranslationChannelOwner:
         buffer = self.merge_buffer
         if observation is None:
             return
+        if (
+            buffer is not None
+            and buffer.recognition_stream is not None
+            and observation.matches_stream(key, buffer.recognition_stream)
+        ):
+            self._settle_acoustic_continuation(key)
+            self._restart_post_end_grace(buffer)
+            return
         if observation.ended_at is None:
             observation.ended_at = self.clock.now()
         if observation.chunk_count >= 3:
@@ -1609,6 +1795,7 @@ class SelfTranslationChannelOwner:
         *,
         recognition_scope: tuple[object, ...] | None = None,
         source_identity: AudioSegmentIdentity | None = None,
+        recognition_stream: RecognitionStreamIdentity | None = None,
     ) -> None:
         text = transcript.text if transcript.recognition_origins else transcript.text.strip()
         if not text:
@@ -1616,19 +1803,29 @@ class SelfTranslationChannelOwner:
         if transcript.utterance_id in self.runtime.low_latency_committed_utterance_ids:
             return
 
-        self._record_latency_stage(
-            utterance_id=transcript.utterance_id,
-            stage="stt_final",
-            publish_now=False,
-        )
-
-        now = self.clock.now()
-        self._settle_acoustic_continuation(source_identity or transcript.utterance_id)
         buffer = self.merge_buffer
+        if recognition_stream is None:
+            if buffer is not None and buffer.recognition_stream is not None:
+                await self._commit_recognition_configuration_barrier(buffer)
+                buffer = None
+            self._record_latency_stage(
+                utterance_id=transcript.utterance_id,
+                stage="stt_final",
+                publish_now=False,
+            )
+            self._settle_acoustic_continuation(source_identity or transcript.utterance_id)
         if buffer is None:
-            buffer = _MergeBuffer(merge_id=uuid4(), start_time=now)
+            buffer = _MergeBuffer(
+                merge_id=uuid4(),
+                start_time=(
+                    transcript.created_at if recognition_stream is not None else self.clock.now()
+                ),
+                recognition_stream=recognition_stream,
+            )
             self.merge_buffer = buffer
             self._refresh_resume_state()
+            if recognition_stream is not None:
+                self._start_awaiting_vad_timeout(buffer)
         if recognition_scope is not None:
             if buffer.recognition_scope is None:
                 buffer.recognition_scope = recognition_scope
@@ -1640,13 +1837,20 @@ class SelfTranslationChannelOwner:
         if buffer.resume_utterance_id == acoustic_id:
             self._clear_resume_state(buffer)
         self._upsert_merge_part(buffer, transcript.utterance_id, text)
+        context = transcript.reading_context
+        if text != transcript.text:
+            start = len(transcript.text) - len(transcript.text.lstrip())
+            context = context.sliced(transcript.text, start, start + len(text))
+        buffer.reading_contexts[transcript.utterance_id] = context
         if transcript.recognition_origins:
             buffer.recognition_origins[transcript.utterance_id] = transcript.recognition_origins
 
         end_time = self.runtime.utterance_start_times.get(transcript.utterance_id)
         speech_already_ended = transcript.utterance_id in self.runtime.speech_ended_ids
 
-        if end_time is None and not speech_already_ended:
+        if recognition_stream is not None:
+            self._restart_post_end_grace(buffer)
+        elif end_time is None and not speech_already_ended:
             buffer.awaiting_vad_end = True
             buffer.awaiting_vad_utterance_id = transcript.utterance_id
             self._cancel_finalize_wait(buffer)
@@ -1667,10 +1871,9 @@ class SelfTranslationChannelOwner:
     async def _commit_merge(self, buffer: _MergeBuffer) -> None:
         if self.merge_buffer is not buffer:
             return
-        blocker = self._continuation_blocker(buffer)
-        if blocker is not None:
-            return
-        await self._maybe_restart_spec(buffer)
+        self.merge_buffer = None
+        self._cancel_finalize_wait(buffer)
+        self._cancel_awaiting_vad_timeout(buffer)
         if buffer.last_end_time is not None:
             self.runtime.utterance_start_times[buffer.merge_id] = buffer.last_end_time
         elif buffer.start_time is not None:
@@ -1679,8 +1882,6 @@ class SelfTranslationChannelOwner:
             output_utterance_id=buffer.merge_id,
             source_utterance_ids=tuple(buffer.utterance_ids),
         )
-        self._cancel_finalize_wait(buffer)
-        self._cancel_awaiting_vad_timeout(buffer)
         buffer.awaiting_vad_end = False
         buffer.awaiting_vad_utterance_id = None
         for utterance_id in buffer.utterance_ids:
@@ -1688,11 +1889,15 @@ class SelfTranslationChannelOwner:
             self.runtime.speech_ended_ids.discard(utterance_id)
             self.runtime.remember_low_latency_committed_utterance(utterance_id)
             self._clear_latency_timeline(utterance_id)
-        self.merge_buffer = None
+        await self._maybe_restart_spec(buffer)
         await self.translation_turns.seal_draft(buffer.merge_id)
 
     def _continuation_blocker(self, buffer: _MergeBuffer) -> str | None:
-        if self._acoustic_continuations or buffer.resume_pending or buffer.resume_confirmed:
+        if (
+            buffer.resume_pending
+            or buffer.resume_confirmed
+            or (buffer.recognition_stream is None and self._acoustic_continuations)
+        ):
             return "resume"
         if buffer.awaiting_vad_end:
             return "await_vad_end"
@@ -1701,7 +1906,7 @@ class SelfTranslationChannelOwner:
         return None
 
     async def _maybe_restart_spec(self, buffer: _MergeBuffer) -> None:
-        text = self._merge_text(buffer.parts, preserve_text=bool(buffer.recognition_origins))
+        text, origins = self._merged_draft(buffer)
         if not text:
             return
         self._inherit_latency_for_output(
@@ -1709,18 +1914,20 @@ class SelfTranslationChannelOwner:
             source_utterance_ids=tuple(buffer.utterance_ids),
         )
         config_snapshot = self.config_snapshot()
+        transcript = Transcript(
+            utterance_id=buffer.merge_id,
+            text=text,
+            is_final=True,
+            created_at=buffer.start_time if buffer.start_time is not None else self.clock.now(),
+            channel="self",
+            reading_context=self._merged_reading_context(buffer),
+            recognition_origins=origins,
+        )
+        if buffer.recognition_stream is not None:
+            self._publish_mic_final(transcript)
         await self.translation_turns.revise_draft(
             TranslationTurnRequest(
-                transcript=Transcript(
-                    utterance_id=buffer.merge_id,
-                    text=text,
-                    is_final=True,
-                    created_at=(
-                        buffer.start_time if buffer.start_time is not None else self.clock.now()
-                    ),
-                    channel="self",
-                    recognition_origins=self._merged_origins(buffer),
-                ),
+                transcript=transcript,
                 source="Mic",
                 turn_kind="self",
                 target_languages=config_snapshot.value.self_target_languages,

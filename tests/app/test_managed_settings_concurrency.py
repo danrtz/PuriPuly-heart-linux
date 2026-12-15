@@ -384,7 +384,7 @@ class RuntimeEffects:
     def capture_runtime_signatures(self):
         pass
 
-    async def prepare(self, current, settings):
+    async def prepare(self, current, settings, *, desktop_baseline=None):
         return SettingsRuntimeTransition(
             settings,
             current,

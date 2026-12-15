@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+import wave
 from pathlib import Path
 from uuid import uuid4
 
 import numpy as np
 import pytest
 
+import puripuly_heart.core.runtime.gpu_asr as gpu_asr_module
 from puripuly_heart.app.ports.asr_worker import (
     ASRWorkerActivation,
     ASRWorkerDevice,
@@ -16,8 +19,13 @@ from puripuly_heart.core.audio.ownership import (
     AudioSegmentIdentity,
     AudioSegmentSettingsSnapshot,
 )
+from puripuly_heart.core.local_asr.local_stt_assets import (
+    COHERE_GPU_MODEL_ID,
+    LOCAL_QWEN_GPU_MODEL_ID,
+)
 from puripuly_heart.core.runtime.gpu_asr import (
     GpuASRDecodeDropped,
+    GpuASRPendingTurn,
     GpuASRRuntimeState,
     GpuASRWorkDiscarded,
     GpuASRWorkExpired,
@@ -51,6 +59,8 @@ class FakeSharedGpuRuntime:
         self.deactivations: list[str] = []
         self.deactivation_failures = 0
         self.detected_language: str | None = "en"
+        self.model_arch: str | None = None
+        self.text = "hello"
         self.submit_failures: list[BaseException] = []
 
     async def activate_channel(
@@ -78,6 +88,7 @@ class FakeSharedGpuRuntime:
                 memory_free_bytes=1,
             ),
             model_load_seconds=0.1,
+            model_arch=self.model_arch,
             warmup_seconds=0.2,
         )
 
@@ -93,7 +104,7 @@ class FakeSharedGpuRuntime:
         if self.submit_failures:
             raise self.submit_failures.pop(0)
         return ASRWorkerTranscription(
-            text="hello",
+            text=self.text,
             detected_language=self.detected_language,
             audio_seconds=0.01,
             decode_seconds=0.02,
@@ -107,15 +118,21 @@ class FakeSharedGpuRuntime:
         *,
         speech_end_at: float,
         language_hint: str | None = None,
+        turn: GpuASRPendingTurn,
     ) -> ASRWorkerTranscription:
         from puripuly_heart.core.audio.format import pcm16le_bytes_to_float32
 
+        if turn.withdrawn:
+            raise asyncio.CancelledError
         return await self.submit(
             channel,
             pcm16le_bytes_to_float32(pcm16le),
             speech_end_at=speech_end_at,
             language_hint=language_hint,
         )
+
+    async def withdraw_pending_turn(self, turn: GpuASRPendingTurn) -> None:
+        turn.withdrawn = True
 
     async def deactivate_channel(self, channel: str, *, owner: object) -> None:
         owners = self.owners.get(channel)
@@ -164,6 +181,91 @@ def _scoped_request(
         ),
         channel=channel,
     )
+
+
+@pytest.mark.parametrize("detected, retained", [(None, ""), ("ja", ""), ("zh", "zh")])
+async def test_scoped_manual_gpu_distinguishes_empty_metadata_and_hint_echo_from_actual_detection(
+    tmp_path, detected, retained
+):
+    runtime = FakeSharedGpuRuntime()
+    runtime.detected_language = detected
+    backend = LocalGpuSTTBackend(
+        runtime=runtime,
+        channel="peer",
+        model_path=tmp_path / "model.gguf",
+        model_id="gpu-model",
+        device_id="vk:0",
+        source_mode="manual",
+        language_hint="ja",
+    )
+    session = await backend.open_session(projection=SCOPED_PROJECTION)
+    try:
+        turn = _scoped_request(1)
+        await session.begin_turn(turn)
+        await session.send_turn_audio(
+            turn.identity,
+            b"\x00\x40" * 160,
+            payload_sequence=1,
+            source_ranges=(),
+            context_only=False,
+        )
+        await session.seal_turn(
+            turn.identity,
+            sealed_content_ranges=(),
+            seal_reason="silence",
+            observed_trailing_silence_ms=800,
+        )
+        terminal = await asyncio.wait_for(anext(session.turn_events()), 1)
+        assert terminal.text == "hello" and terminal.outcome == "final"
+        assert terminal.reading_detected_language == retained
+        assert terminal.final_language_runs == () and runtime.submissions[0][3] == "ja"
+    finally:
+        await session.close()
+        await backend.close()
+
+
+@pytest.mark.parametrize(
+    ("arch", "model_id", "outcome"),
+    [
+        ("qwen3_asr", "experiment", "suppressed"),
+        ("cohere_v2", LOCAL_QWEN_GPU_MODEL_ID, "final"),
+        (None, LOCAL_QWEN_GPU_MODEL_ID, "suppressed"),
+        (None, COHERE_GPU_MODEL_ID, "final"),
+        ("cohere_v2", COHERE_GPU_MODEL_ID, "final"),
+        (None, "experiment", "final"),
+    ],
+)
+async def test_scoped_qwen_suppression_follows_loaded_architecture(
+    arch: str | None, model_id: str, outcome: str, tmp_path: Path
+) -> None:
+    runtime = FakeSharedGpuRuntime()
+    runtime.model_arch = arch
+    runtime.text = "acia"
+    backend = LocalGpuSTTBackend(runtime, "peer", tmp_path / "model.gguf", model_id, "auto")
+    session = await backend.open_session(projection=SCOPED_PROJECTION)
+    try:
+        request = _scoped_request(1)
+        await session.begin_turn(request)
+        await session.send_turn_audio(
+            request.identity,
+            b"\x00\x40" * 160,
+            payload_sequence=1,
+            source_ranges=(),
+            context_only=False,
+        )
+        await session.seal_turn(
+            request.identity,
+            sealed_content_ranges=(),
+            seal_reason="silence",
+            observed_trailing_silence_ms=800,
+        )
+        terminal = await asyncio.wait_for(anext(session.turn_events()), timeout=1)
+        assert terminal.outcome == outcome
+        if outcome == "final":
+            assert terminal.text == "acia"
+    finally:
+        await session.close()
+        await backend.close()
 
 
 async def test_gpu_scoped_terminal_preserves_identity_and_expiry_is_not_empty(
@@ -929,3 +1031,166 @@ async def test_failed_same_channel_preparation_cannot_release_live_owner(
         await candidate.close()
         await current.close()
         await runtime.close()
+
+
+@pytest.mark.parametrize("abort_at", ["seal", "submit", "queue"])
+async def test_aborting_one_sealed_peer_turn_preserves_eligible_finals(
+    tmp_path: Path, abort_at: str
+) -> None:
+    gate = asyncio.Event()
+    decoded = []
+
+    class InspectingWorker(FakeASRWorkerClient):
+        async def transcribe(self, *, channel, audio_path, **kwargs):
+            with wave.open(str(audio_path), "rb") as wav:
+                decoded.append((channel, int.from_bytes(wav.readframes(1), "little")))
+            return await super().transcribe(channel=channel, audio_path=audio_path, **kwargs)
+
+    client = InspectingWorker(transcribe_gate=gate)
+    runtime = SharedGpuASRRuntime(
+        process_factory=FakeASRWorkerFactory([client]), pending_limit_per_channel=1
+    )
+    model = tmp_path / "model.gguf"
+    self_backend = LocalGpuSTTBackend(runtime, "self", model, "gpu-model", "vk:0")
+    peer_backend = LocalGpuSTTBackend(runtime, "peer", model, "gpu-model", "vk:0")
+    self_session = await self_backend.open_session(projection=SCOPED_PROJECTION)
+    peer_session = await peer_backend.open_session(projection=SCOPED_PROJECTION)
+
+    async def begin(session, request, sample):
+        await session.begin_turn(request)
+        await session.send_turn_audio(
+            request.identity,
+            sample.to_bytes(2, "little"),
+            payload_sequence=1,
+            source_ranges=(),
+            context_only=False,
+        )
+
+    async def seal(session, request):
+        await session.seal_turn(
+            request.identity,
+            sealed_content_ranges=(),
+            seal_reason="silence",
+            observed_trailing_silence_ms=0,
+        )
+
+    async def wait_for_pending(count):
+        async with asyncio.timeout(2):
+            while runtime.pending_count != count:
+                await asyncio.sleep(0)
+
+    active = _scoped_request(1, channel="self")
+    next_self = _scoped_request(2, channel="self")
+    old = _scoped_request(1)
+    good = _scoped_request(2)
+    try:
+        await begin(self_session, active, 101)
+        await seal(self_session, active)
+        await asyncio.wait_for(client.started.wait(), timeout=2)
+        await begin(self_session, next_self, 404)
+        await seal(self_session, next_self)
+        await wait_for_pending(1)
+        await begin(peer_session, old, 202)
+        await seal(peer_session, old)
+        if abort_at == "submit":
+            await asyncio.sleep(0)
+            assert runtime.pending_count == 1
+        elif abort_at == "queue":
+            await wait_for_pending(2)
+        await begin(peer_session, good, 303)
+        async with asyncio.timeout(2):
+            await peer_session.abort_turn(old.identity, reason="toggle_off")
+        assert runtime.pending_count == 1
+        cancel = await asyncio.wait_for(anext(peer_session.turn_events()), timeout=2)
+        assert (cancel.identity, cancel.outcome, cancel.failure_reason) == (
+            old.identity,
+            "cancelled",
+            "toggle_off",
+        )
+
+        await seal(peer_session, good)
+        await wait_for_pending(2)
+        gate.set()
+        await asyncio.wait_for(peer_session.stop(), timeout=2)
+        final = await asyncio.wait_for(anext(peer_session.turn_events()), timeout=2)
+        assert (final.identity, final.outcome, final.text) == (good.identity, "final", "peer-3")
+        final = await asyncio.wait_for(anext(self_session.turn_events()), timeout=2)
+        assert (final.identity, final.outcome, final.text) == (active.identity, "final", "self-1")
+        final = await asyncio.wait_for(anext(self_session.turn_events()), timeout=2)
+        assert (final.identity, final.outcome, final.text) == (
+            next_self.identity,
+            "final",
+            "self-2",
+        )
+        assert decoded == [("self", 101), ("self", 404), ("peer", 303)]
+        assert client.cancel_calls == []
+        assert client.close_calls == 0
+    finally:
+        gate.set()
+        await peer_session.close()
+        await self_session.close()
+        await peer_backend.close()
+        await self_backend.close()
+        await runtime.close()
+
+
+@pytest.mark.parametrize("worker_started", [False, True])
+async def test_scoped_abort_drains_staging_or_already_started_inference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker_started: bool
+) -> None:
+    staged = threading.Event()
+    release = threading.Event()
+    worker_gate = asyncio.Event()
+    write = gpu_asr_module._write_pcm16_wav
+    paths = []
+
+    def stage(path, samples):
+        write(path, samples)
+        paths.append(path)
+        staged.set()
+        if not worker_started:
+            assert release.wait(3)
+
+    monkeypatch.setattr(gpu_asr_module, "_write_pcm16_wav", stage)
+    client = FakeASRWorkerClient(transcribe_gate=worker_gate)
+    runtime = SharedGpuASRRuntime(process_factory=FakeASRWorkerFactory([client]))
+    backend = LocalGpuSTTBackend(runtime, "peer", tmp_path / "model.gguf", "gpu-model", "vk:0")
+    session = await backend.open_session(projection=SCOPED_PROJECTION)
+    request = _scoped_request(1)
+    try:
+        await session.begin_turn(request)
+        await session.send_turn_audio(
+            request.identity, b"\x01\x00", payload_sequence=1, source_ranges=(), context_only=False
+        )
+        await session.seal_turn(
+            request.identity,
+            sealed_content_ranges=(),
+            seal_reason="silence",
+            observed_trailing_silence_ms=0,
+        )
+        if worker_started:
+            await asyncio.wait_for(client.started.wait(), timeout=2)
+        else:
+            assert await asyncio.to_thread(staged.wait, 2)
+        async with asyncio.timeout(2):
+            await session.abort_turn(request.identity, reason="toggle_off")
+        terminal = await asyncio.wait_for(anext(session.turn_events()), timeout=2)
+        assert (terminal.identity, terminal.outcome) == (request.identity, "cancelled")
+        stopping = asyncio.create_task(session.stop())
+        done, _ = await asyncio.wait({stopping}, timeout=0.05)
+        assert not done
+        release.set()
+        worker_gate.set()
+        await asyncio.wait_for(stopping, timeout=2)
+        assert [channel for _, channel, _ in client.transcribe_calls] == (
+            ["peer"] if worker_started else []
+        )
+        assert client.cancel_calls == []
+        assert [event async for event in session.turn_events()] == []
+    finally:
+        release.set()
+        worker_gate.set()
+        await session.close()
+        await backend.close()
+        await runtime.close()
+    assert not paths[0].exists()

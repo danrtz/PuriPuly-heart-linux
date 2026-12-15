@@ -28,9 +28,11 @@ from puripuly_heart.app.ports.settings_secrets import (
     SettingsSecretsPort,
 )
 from puripuly_heart.app.ports.settings_view import (
+    READING_SETTINGS,
     ActivationNoticeSettingsIntent,
     AudioInputSettingsIntent,
     AudioSettingsIntent,
+    ChatboxSourceFormatSettingsIntent,
     ChatboxSourceSettingsIntent,
     ClipboardSettingsIntent,
     CloudFreeTierProvidersEdit,
@@ -64,9 +66,11 @@ from puripuly_heart.app.ports.settings_view import (
     PeerExpectedLanguagesIntent,
     PeerSttProviderEdit,
     PeerVadSpeechThresholdIntent,
+    PeerVoiceRouteEdit,
     PhotoDeleteTranslatedSettingsIntent,
     PhotoEnabledSettingsIntent,
     PhotoRouteSettingsIntent,
+    PhotoServerSettingsIntent,
     PhotoStatusSnapshot,
     PromptApplyIntent,
     PromptSettingsSnapshot,
@@ -76,9 +80,11 @@ from puripuly_heart.app.ports.settings_view import (
     QwenBeijingApiHostEdit,
     QwenRegionEdit,
     QwenSingaporeApiHostEdit,
+    ReadingSettingsIntent,
     ScribeSpeakerDiarizationEdit,
     SelfSttProviderEdit,
     SelfVadSettingsIntent,
+    SelfVoiceRouteEdit,
     SonioxSpeakerDiarizationEdit,
     SttGpuDeviceEdit,
     SystemPromptEdit,
@@ -92,7 +98,10 @@ from puripuly_heart.app.ports.ui_presentation import SettingsRenderResult
 from puripuly_heart.app.services.http_extension_registry import (
     HttpExtensionRegistryService,
 )
-from puripuly_heart.app.services.local_asr.local_asr_selection import resolve_local_asr_selection
+from puripuly_heart.app.services.local_asr.local_asr_selection import (
+    local_asr_uses_kanaria_hotwords,
+    resolve_local_asr_selection,
+)
 from puripuly_heart.config.alibaba_connection import workspace_api_host_region
 from puripuly_heart.config.desktop_overlay_values import (
     DESKTOP_FLET_DEFAULT_BACKGROUND_ALPHA,
@@ -106,10 +115,16 @@ from puripuly_heart.config.overlay_calibration import (
     OVERLAY_CALIBRATION_ANCHORS,
     OverlayCalibration,
 )
+from puripuly_heart.config.photo_server import (
+    PHOTO_COORDINATES,
+    parse_photo_extra_body,
+    photo_endpoint,
+)
 from puripuly_heart.config.prompts import load_prompt_for_provider
 from puripuly_heart.config.provider_values import (
     CLOUD_FREE_TIER_STT_PROVIDERS,
     CUSTOM_STT_REALTIME_PROFILES,
+    LOCAL_GPU_PROVIDERS,
     LOCAL_LLM_RESERVED_EXTRA_BODY_KEYS,
     LOCAL_LLM_SENSITIVE_EXTRA_BODY_KEYS,
     MAX_CUSTOM_VOCAB_TERMS,
@@ -134,15 +149,23 @@ from puripuly_heart.config.resolved import (
 )
 from puripuly_heart.config.settings_vnext.schema import PHOTO_ROUTES
 from puripuly_heart.config.translation_values import (
+    ASR_LLM_VOICE_ROUTE,
+    GEMINI_LIVE_TRANSLATE_VOICE_ROUTE,
     MANAGED_GEMMA_MODELS,
     TranslationConnection,
     TranslationModel,
     default_translation_connection,
+    provider_llm_for_translation,
     supported_translation_connections,
+)
+from puripuly_heart.core.chatbox_format import (
+    DEFAULT_CHATBOX_SOURCE_FORMAT,
+    chatbox_output_mode,
 )
 from puripuly_heart.core.diagnostics import exception_diagnostics
 from puripuly_heart.core.http_extensions import http_extension_secret_key
 from puripuly_heart.core.language import get_stt_compatibility_warning
+from puripuly_heart.core.photo.coordinates import inferred_coordinates
 from puripuly_heart.core.stt.custom import (
     CustomSTTConfigurationError,
     normalize_custom_stt_extra,
@@ -152,6 +175,7 @@ from puripuly_heart.ui.components.managed_trial_usage_bar import ManagedTrialUsa
 from puripuly_heart.ui.components.settings import (
     ApiKeyField,
     AudioSettings,
+    ChatboxFormatModal,
     CustomVocabularyTagEditor,
     LanguageHintEditor,
     OptionItem,
@@ -213,6 +237,7 @@ from puripuly_heart.ui.theme import (
     COLOR_PRIMARY,
     COLOR_SECONDARY,
     COLOR_WARNING,
+    secondary_text_button_style,
     text_field_outline_border,
     text_style,
 )
@@ -221,6 +246,8 @@ logger = logging.getLogger(__name__)
 _DRAFT_PROVIDER_FIELDS: dict[type, str] = {
     SelfSttProviderEdit: "stt_provider",
     PeerSttProviderEdit: "peer_stt_provider",
+    SelfVoiceRouteEdit: "self_voice_route",
+    PeerVoiceRouteEdit: "peer_voice_route",
     CloudFreeTierProvidersEdit: "cloud_free_tier_providers",
     SonioxSpeakerDiarizationEdit: "soniox_speaker_diarization_enabled",
     ScribeSpeakerDiarizationEdit: "scribe_speaker_diarization_enabled",
@@ -250,13 +277,21 @@ _SPEAKER_DIARIZATION_EDITS: dict[STTProviderName, type] = {
 _CENTER_ALIGNMENT = ft.Alignment(0, 0)
 _SETTINGS_SUBTAB_ORDER = ("api", "photo", "general", "overlay")
 _PHOTO_MODEL_ROUTES = {
-    "luna": tuple(route for route in PHOTO_ROUTES if route != "gemini"),
+    "luna": ("managed", "chatgpt", "openai"),
     "gemini": ("gemini",),
+    "custom": ("custom",),
 }
 
 
+def _chatbox_source_label(include_source: bool, settings: GeneralSettingsSnapshot | None) -> str:
+    source_format = (
+        settings.chatbox_source_format if settings is not None else DEFAULT_CHATBOX_SOURCE_FORMAT
+    )
+    return t(f"settings.chatbox_source.{chatbox_output_mode(include_source, source_format)}")
+
+
 def _photo_model_for_route(route: str) -> str:
-    return "gemini" if route == "gemini" else "luna"
+    return route if route in {"gemini", "custom"} else "luna"
 
 
 _OVERLAY_MODE_STEAMVR_COMPATIBILITY = "steamvr_compatibility"
@@ -267,9 +302,9 @@ _DESKTOP_OVERLAY_BACKGROUND_ALPHA_STEP = 0.1
 _OVERLAY_RESET_STAGGER_S = 0.067
 _OVERLAY_RESET_CASCADE = "overlay_reset"
 _OVERLAY_TEXT_SCALE_PRESETS = (
-    ("large", 1.2),
+    ("large", 1.05),
     ("normal", 1.0),
-    ("small", 0.8),
+    ("small", 0.95),
 )
 _DESKTOP_OVERLAY_REOPEN_FAILURE_REASONS = frozenset(
     {
@@ -278,15 +313,14 @@ _DESKTOP_OVERLAY_REOPEN_FAILURE_REASONS = frozenset(
         "window_visibility_unstable",
     }
 )
-_CUSTOM_VOCAB_DELIMITER_RE = re.compile(r"\s+")
 _STT_UI_PROVIDERS = (
     STTProviderName.DEEPGRAM,
     STTProviderName.LOCAL_CPU_AUTO,
-    STTProviderName.LOCAL_GRANITE,
+    STTProviderName.LOCAL_COHERE_NANO,
     STTProviderName.LOCAL_GIGAAM,
     STTProviderName.LOCAL_FUN_ASR_NANO,
-    STTProviderName.LOCAL_FUN_ASR_MLT_NANO,
-    STTProviderName.LOCAL_PARAKEET_JAPANESE,
+    STTProviderName.LOCAL_KANARIA_JAPANESE,
+    STTProviderName.LOCAL_COHERE_GPU,
     STTProviderName.LOCAL_QWEN_GPU,
     STTProviderName.ROLLING_FREE,
     STTProviderName.ELEVENLABS_SCRIBE,
@@ -301,6 +335,7 @@ _STT_SECTION_ORDER = (
     "settings.stt.section.recommended_local",
     "settings.stt.section.cloud",
     "settings.stt.section.gpu_inference",
+    "settings.stt.section.all_in_one",
     "settings.stt.section.cpu_inference",
     "settings.stt.section.custom",
 )
@@ -341,11 +376,11 @@ _STT_SECTION_BY_PROVIDER: dict[STTProviderName, str] = {
     STTProviderName.CUSTOM_OFFLINE: "settings.stt.section.custom",
     STTProviderName.CUSTOM_REALTIME: "settings.stt.section.custom",
     STTProviderName.LOCAL_QWEN_GPU: "settings.stt.section.gpu_inference",
-    STTProviderName.LOCAL_GRANITE: "settings.stt.section.cpu_inference",
+    STTProviderName.LOCAL_COHERE_GPU: "settings.stt.section.gpu_inference",
+    STTProviderName.LOCAL_COHERE_NANO: "settings.stt.section.cpu_inference",
     STTProviderName.LOCAL_GIGAAM: "settings.stt.section.cpu_inference",
     STTProviderName.LOCAL_FUN_ASR_NANO: "settings.stt.section.cpu_inference",
-    STTProviderName.LOCAL_FUN_ASR_MLT_NANO: "settings.stt.section.cpu_inference",
-    STTProviderName.LOCAL_PARAKEET_JAPANESE: "settings.stt.section.cpu_inference",
+    STTProviderName.LOCAL_KANARIA_JAPANESE: "settings.stt.section.cpu_inference",
 }
 _TRANSLATION_MODEL_LABEL_KEYS = {
     TranslationModel.INDEX_TRANSLATE_35B: "provider.index_translate_35b",
@@ -361,12 +396,12 @@ _TRANSLATION_MODEL_LABEL_KEYS = {
 _LOCAL_STT_PROVIDERS = frozenset(
     {
         STTProviderName.LOCAL_CPU_AUTO,
-        STTProviderName.LOCAL_GRANITE,
+        STTProviderName.LOCAL_COHERE_NANO,
         STTProviderName.LOCAL_GIGAAM,
         STTProviderName.LOCAL_FUN_ASR_NANO,
-        STTProviderName.LOCAL_FUN_ASR_MLT_NANO,
-        STTProviderName.LOCAL_PARAKEET_JAPANESE,
+        STTProviderName.LOCAL_KANARIA_JAPANESE,
         STTProviderName.LOCAL_QWEN_GPU,
+        STTProviderName.LOCAL_COHERE_GPU,
     }
 )
 _TRANSLATION_CONNECTION_LABEL_KEYS = {
@@ -402,6 +437,7 @@ _TRANSLATION_MODELS = (
 _TRANSLATION_MODEL_SECTION_ORDER = (
     "settings.translation_model.section.recommended_cloud",
     "settings.translation_model.section.local",
+    "settings.translation_model.section.all_in_one",
     "settings.translation_model.section.user_settings",
     "settings.translation_model.section.others",
 )
@@ -420,22 +456,6 @@ _TRANSLATION_MODEL_SECTION_BY_MODEL: dict[TranslationModel, str] = {
 
 def _make_text_button(label: str, **kwargs) -> ft.TextButton:
     return ft.TextButton(content=label, **kwargs)
-
-
-def _settings_secondary_text_button_style() -> ft.ButtonStyle:
-    return ft.ButtonStyle(
-        color={
-            ft.ControlState.HOVERED: COLOR_PRIMARY,
-            ft.ControlState.DEFAULT: COLOR_SECONDARY,
-        },
-        icon_color={
-            ft.ControlState.HOVERED: COLOR_PRIMARY,
-            ft.ControlState.DEFAULT: COLOR_SECONDARY,
-        },
-        text_style=text_style(size=20),
-        overlay_color=ft.Colors.TRANSPARENT,
-        animation_duration=0,
-    )
 
 
 def _set_text_button_label(button: ft.TextButton, label: str) -> None:
@@ -531,7 +551,7 @@ class SettingsView(ft.Column):
         self.on_open_agent: Callable[[], None] | None = None
         self.on_start_audio_test: Callable[[], None] | None = None
         self.on_gpu_discovery_requested: Callable[[], object] | None = None
-        self.on_open_model_assets: Callable[[], None] | None = None
+        self.on_open_model_assets: Callable[[str | None], None] | None = None
         self.on_telemetry_enabled_change: Callable[[bool], None] | None = None
         self.on_list_loopback_capture_options: Callable[[], object] | None = None
         self.on_list_loopback_process_options: Callable[[], object] | None = None
@@ -586,6 +606,8 @@ class SettingsView(ft.Column):
         self._overlay_peer_contract: OverlayPeerConsumerContract | None = None
         self._gpu_devices: tuple[GpuDeviceOption, ...] = ()
         self._llm_gpu_devices: tuple[GpuDeviceOption, ...] = ()
+        self._asr_gpu_modal: SettingsModal | None = None
+        self._llm_gpu_modal: SettingsModal | None = None
 
         # Build UI components
         self._build_ui()
@@ -755,6 +777,8 @@ class SettingsView(ft.Column):
         self.on_loopback_capture_summary = general.loopback_capture_summary
         self.on_osc_effective_ports = general.osc_effective_ports
         self.photo_status = general.photo_status
+        self.test_photo_coordinates = general.test_photo_coordinates
+        self.save_photo_key = general.save_photo_key
         self.on_prompt_apply_settings = prompt.prompt_apply_settings
         self.on_pending_prompt_changed = prompt.pending_prompt_changed
         self.on_desktop_overlay_lock_change = overlay.desktop_overlay_lock_change
@@ -948,6 +972,8 @@ class SettingsView(ft.Column):
             self._chatbox_source_text,
             self._osc_connection_text,
             self._clipboard_auto_translate_text,
+            *(button for _, button in self._readings_views),
+            *(button for _, button in self._model_assets_labels),
             self._activation_notice_button,
             self._audio_test_text,
             self._vrc_mic_text,
@@ -1290,10 +1316,13 @@ class SettingsView(ft.Column):
         # === API provider surfaces: Self STT + Peer STT + Shared Translation ===
         self._stt_text = self._build_clickable_text(
             provider_label(STTProviderName.LOCAL_CPU_AUTO.value),
-            self._on_stt_click,
+            lambda _: self._open_voice_picker(peer=False),
         )
         self._stt_title = ft.Text(
-            t("settings.section.stt"), size=24, weight=ft.FontWeight.BOLD, color=COLOR_SECONDARY
+            t("settings.section.stt"),
+            size=24,
+            weight=ft.FontWeight.BOLD,
+            color=COLOR_SECONDARY,
         )
         self._self_stt_card = self._wrap_unit_card(
             title=self._stt_title,
@@ -1626,6 +1655,9 @@ class SettingsView(ft.Column):
             value=self._clipboard_auto_translate_text,
         )
 
+        self._model_assets_labels: list[tuple[ft.Text, ft.Container]] = []
+        self._readings_views: list[tuple[ft.Text, ft.Container]] = []
+
         self._telemetry_enabled_text = self._build_clickable_text(
             t("settings.telemetry.state.off"),
             self._on_telemetry_enabled_click,
@@ -1800,7 +1832,7 @@ class SettingsView(ft.Column):
         self._reset_prompt_btn = _make_text_button(
             t("settings.reset_prompt"),
             icon=ft.Icons.REFRESH_ROUNDED,
-            style=_settings_secondary_text_button_style(),
+            style=secondary_text_button_style(),
             on_click=self._on_reset_prompt,
         )
 
@@ -1861,7 +1893,7 @@ class SettingsView(ft.Column):
         )
         self._peer_stt_text = self._build_clickable_text(
             provider_label(STTProviderName.LOCAL_CPU_AUTO.value),
-            self._on_peer_stt_click,
+            lambda _: self._open_voice_picker(peer=True),
         )
         self._peer_stt_card = self._wrap_unit_card(
             title=self._peer_provider_title,
@@ -1902,20 +1934,7 @@ class SettingsView(ft.Column):
             title=self._gpu_llm_title,
             value=self._gpu_llm_text,
         )
-        self._model_assets_title = ft.Text(
-            t("settings.model_assets"),
-            size=24,
-            weight=ft.FontWeight.BOLD,
-            color=COLOR_SECONDARY,
-        )
-        self._model_assets_text = self._build_clickable_text(
-            t("settings.model_assets.action"),
-            self._on_model_assets_click,
-        )
-        self._model_assets_card = self._wrap_unit_card(
-            title=self._model_assets_title,
-            value=self._model_assets_text,
-        )
+        self._model_assets_card = self._build_model_assets_card()
 
         self._overlay_translation_title = ft.Text(
             t("settings.overlay.show_translation"),
@@ -2264,7 +2283,10 @@ class SettingsView(ft.Column):
             actions=(self._desktop_overlay_primary_action, self._desktop_overlay_open_agent_action),
         )
         self._overlay_empty_card = self._wrap_empty_unit_card()
-        self._overlay_desktop_reset_spacer = self._wrap_empty_unit_card()
+        self._overlay_vr_readings_card, self._overlay_vr_readings_text = self._build_readings_card()
+        self._overlay_desktop_readings_card, self._overlay_desktop_readings_text = (
+            self._build_readings_card()
+        )
 
         self._overlay_surface = compose_settings_overlay_surface(
             SettingsOverlaySurfaceSlots(
@@ -2278,12 +2300,13 @@ class SettingsView(ft.Column):
                 offset_y=self._overlay_offset_y_card,
                 text_scale=self._overlay_text_scale_card,
                 vr_reset=self._overlay_vr_reset_card,
+                vr_readings=self._overlay_vr_readings_card,
                 desktop_size=self._desktop_overlay_size_card,
                 desktop_lock=self._desktop_overlay_lock_card,
                 desktop_background_alpha=self._desktop_overlay_background_alpha_card,
                 desktop_swap_caption_languages=self._desktop_overlay_swap_caption_languages_card,
+                desktop_readings=self._overlay_desktop_readings_card,
                 desktop_reset=self._overlay_desktop_reset_card,
-                desktop_reset_spacer=self._overlay_desktop_reset_spacer,
                 desktop_status=self._desktop_overlay_status_card,
                 desktop_status_trailing=self._overlay_empty_card,
             ),
@@ -2664,7 +2687,7 @@ class SettingsView(ft.Column):
                 self._custom_stt_api_key,
                 self._local_llm_api_key,
             ),
-            "photo": (self._photo_gemini_key, self._photo_openai_key),
+            "photo": (self._photo_gemini_key, self._photo_openai_key, self._photo_server_key),
         }
 
         self._settings_subtab_shell = self._build_settings_subtab_shell(
@@ -2714,9 +2737,144 @@ class SettingsView(ft.Column):
                 _update_control_if_mounted(field)
         return self._on_secret_change(key, value)
 
+    def _build_photo_server(self) -> ft.Control:
+        self._photo_testing = False
+        self._photo_fields = {
+            name: ft.TextField(
+                label=t(f"settings.local_llm.{name}"),
+                border_radius=12,
+                border_color=COLOR_DIVIDER,
+                focused_border_color=COLOR_PRIMARY,
+                text_size=20,
+                color=COLOR_NEUTRAL_DARK,
+                multiline=name == "extra_body",
+                min_lines=2 if name == "extra_body" else 1,
+                max_lines=5 if name == "extra_body" else 1,
+                on_blur=self._save_photo_server,
+                on_submit=self._save_photo_server,
+            )
+            for name in ("base_url", "model", "extra_body")
+        }
+        self._photo_server_key = ApiKeyField(
+            "settings.local_llm.api_key",
+            "photo_api_key",
+            "photo",
+            on_verify=None,
+            on_save=self._save_photo_key,
+            show_status=False,
+            show_snackbar=lambda msg, bg: (
+                self.show_snackbar(msg, bg) if self.show_snackbar else None
+            ),
+        )
+        self._photo_coordinates = self._build_action_button("", self._choose_photo_coordinates)
+        self._photo_test = self._build_action_button(
+            "", self._test_photo_server, default_color=COLOR_PRIMARY
+        )
+        self._photo_hint = ft.Text(size=16, color=COLOR_SECONDARY)
+        return self._wrap_card(
+            ft.Column(
+                [
+                    self._photo_fields["base_url"],
+                    self._photo_fields["model"],
+                    self._photo_server_key,
+                    ft.Row([self._photo_coordinates, self._photo_test], wrap=True),
+                    self._photo_hint,
+                    self._photo_fields["extra_body"],
+                ],
+                spacing=10,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+            ),
+            height=None,
+            expand=False,
+        )
+
+    def _save_photo_key(self, key: str, value: str) -> None:
+        self._photo_status = None
+        self._sync_photo_status_cards()
+        if self.save_photo_key is not None:
+            self.save_photo_key(key, value.strip())
+
+    def _save_photo_server(self, _event=None, *, coordinates: str | None = None) -> bool:
+        general = self._general_snapshot
+        if general is None or general.photo_route != "custom":
+            return False
+        url, model, body = self._photo_fields.values()
+        url.error = model.error = body.error = None
+        try:
+            photo_endpoint(url.value or "")
+        except ValueError:
+            url.error = t("settings.local_llm.base_url.invalid")
+        try:
+            parsed = parse_photo_extra_body(body.value or "")
+        except ValueError:
+            body.error = t("settings.photo.invalid_body")
+        if body.error and not url.error:
+            _update_control_if_mounted(self._photo_server)
+            return False
+        valid = not url.error
+        updated = replace(
+            general,
+            photo_base_url=url.value.strip() if valid else "",
+            photo_model=(model.value or "").strip(),
+            photo_extra_body_json=(
+                json.dumps(parsed, ensure_ascii=False, indent=2)
+                if valid
+                else general.photo_extra_body_json
+            ),
+            photo_coordinates=coordinates or general.photo_coordinates,
+        )
+        if updated != general:
+            self._general_snapshot = updated
+            self._photo_status = None
+            self._emit_settings_changed(
+                PhotoServerSettingsIntent(
+                    updated.photo_base_url,
+                    updated.photo_model,
+                    updated.photo_extra_body_json,
+                    updated.photo_coordinates,
+                )
+            )
+        if not updated.photo_model:
+            model.error = t("settings.local_llm.model.required")
+        self._sync_photo_status_cards()
+        return valid and bool(updated.photo_model)
+
+    def _choose_photo_coordinates(self, _event) -> None:
+        SettingsModal(
+            self.page,
+            t("settings.photo.coordinates.title"),
+            [
+                OptionItem(value=mode, label=t(f"settings.photo.coordinates.{mode}"))
+                for mode in PHOTO_COORDINATES
+            ],
+            lambda value: self._save_photo_server(coordinates=value),
+        ).open(self._general_snapshot.photo_coordinates)
+
+    async def _test_photo_server(self, _event) -> None:
+        if (
+            self._photo_testing
+            or not self._save_photo_server()
+            or self.test_photo_coordinates is None
+        ):
+            return
+        general = self._general_snapshot
+        self._photo_testing = True
+        self._sync_photo_status_cards()
+        try:
+            mode = await self.test_photo_coordinates()
+            if general == self._general_snapshot:
+                self._photo_status = PhotoStatusSnapshot("custom", coordinates=mode)
+        except ValueError:
+            if self.show_snackbar:
+                self.show_snackbar(t("settings.photo.test_failed"), COLOR_ERROR)
+        finally:
+            self._photo_testing = False
+            self._sync_photo_status_cards()
+
     def _build_photo_surface_slots(self) -> SettingsPhotoSurfaceSlots:
         self._photo_status: PhotoStatusSnapshot | None = None
         self._photo_status_pending = False
+        self._photo_server = self._build_photo_server()
         self._photo_enabled_title = self._unit_card_title(t("settings.photo.enabled.title"))
         self._photo_enabled_text = self._build_clickable_text(
             t("settings.photo.state.on"),
@@ -2781,6 +2939,7 @@ class SettingsView(ft.Column):
             chatgpt_account=self._photo_chatgpt_view.card,
             openai_key=self._photo_openai_card,
             gemini_key=self._photo_gemini_card,
+            custom_server=self._photo_server,
             enabled=self._wrap_unit_card(
                 title=self._photo_enabled_title,
                 value=self._photo_enabled_text,
@@ -2820,6 +2979,26 @@ class SettingsView(ft.Column):
             control.disabled = general is None
         route = self._photo_route()
         self._photo_chatgpt_view.card.visible = general is not None and route == "chatgpt"
+        self._photo_server_key.set_visible(route == "custom", surface=self._photo_server)
+        if general is not None and route == "custom":
+            for name, value in zip(
+                self._photo_fields,
+                (general.photo_base_url, general.photo_model, general.photo_extra_body_json),
+                strict=True,
+            ):
+                control = self._photo_fields[name]
+                control.label = t(f"settings.local_llm.{name}")
+                if not general.photo_base_url and (
+                    self._photo_fields["base_url"].error or self._photo_fields["extra_body"].error
+                ):
+                    continue
+                control.value = value
+                control.error = (
+                    t("settings.local_llm.model.required")
+                    if name == "model" and not value
+                    else None
+                )
+        _update_control_if_mounted(self._photo_server)
         self._photo_openai_key.set_visible(
             general is not None and route == "openai", surface=self._photo_openai_card
         )
@@ -2850,6 +3029,31 @@ class SettingsView(ft.Column):
     def _sync_photo_status_cards(self) -> None:
         status = self._photo_status
         managed = self._photo_route() == "managed"
+        if self._photo_route() == "custom":
+            general = self._general_snapshot
+            mode = general.photo_coordinates
+            inferred = inferred_coordinates(general.photo_model)
+            auto = mode == "auto"
+            effective = inferred or (
+                status.coordinates if status and status.route == "custom" else None
+            )
+            label = t(f"settings.photo.coordinates.{mode}")
+            if auto and effective:
+                label += f" · {t(f'settings.photo.coordinates.{effective}')}"
+            _set_text_button_label(
+                self._photo_coordinates, f"{t('settings.photo.coordinates.title')}: {label}"
+            )
+            self._photo_test.visible = auto and inferred is None
+            self._photo_test.disabled = self._photo_testing
+            _set_text_button_label(
+                self._photo_test,
+                t("settings.photo.testing" if self._photo_testing else "settings.photo.test"),
+            )
+            self._photo_hint.visible = self._photo_test.visible
+            self._photo_hint.value = t(
+                "settings.photo.tested" if effective else "settings.photo.test_hint"
+            )
+            _update_control_if_mounted(self._photo_server)
         self._photo_remaining_card.visible = managed
         if status is None:
             self._photo_remaining_bar.set_percent(None)
@@ -2867,7 +3071,8 @@ class SettingsView(ft.Column):
         if (
             getattr(self, "photo_status", None) is None
             or self._photo_status_pending
-            or self._photo_route() != "managed"
+            or self._photo_testing
+            or self._photo_route() not in {"managed", "custom"}
         ):
             return
         self._photo_status_pending = True
@@ -2876,13 +3081,15 @@ class SettingsView(ft.Column):
             self._photo_status_pending = False
 
     async def _refresh_photo_status(self) -> None:
+        general = self._general_snapshot
         try:
             status = await self.photo_status()
         except Exception:
             status = PhotoStatusSnapshot(None)
         finally:
             self._photo_status_pending = False
-        self.set_photo_status(status)
+        if general == self._general_snapshot:
+            self.set_photo_status(status)
 
     def _on_photo_enabled_click(self, e) -> None:
         if self._general_snapshot is None:
@@ -2953,7 +3160,8 @@ class SettingsView(ft.Column):
         self._photo_status = None
         self._sync_photo_setting_cards()
         self._emit_settings_changed(PhotoRouteSettingsIntent(value))
-        self.refresh_photo_status()
+        if value == "managed":
+            self.refresh_photo_status()
 
     def _on_photo_delete_translated_click(self, e) -> None:
         if self._general_snapshot is None:
@@ -2979,11 +3187,21 @@ class SettingsView(ft.Column):
         return bool(
             current is not None
             and (
-                current.stt_provider in _LOCAL_STT_PROVIDERS
-                or current.peer_stt_provider in _LOCAL_STT_PROVIDERS
+                self._active_stt_provider(current) in _LOCAL_STT_PROVIDERS
+                or self._active_stt_provider(current, peer=True) in _LOCAL_STT_PROVIDERS
                 or current.translation.model in MANAGED_GEMMA_MODELS
             )
         )
+
+    @staticmethod
+    def _physical_gpu_id(selected: str, devices: tuple[GpuDeviceOption, ...]) -> str:
+        if any(device.device_id == selected for device in devices):
+            return selected
+        physical = selected.removeprefix("vulkan:")
+        for device in devices:
+            if device.device_id.startswith("gpu:") and device.backend_name == physical:
+                return device.device_id
+        return physical
 
     def _gpu_column_label(
         self,
@@ -2992,12 +3210,15 @@ class SettingsView(ft.Column):
     ) -> str:
         if selected == "auto":
             return t("settings.gpu_device.auto")
+        physical_id = self._physical_gpu_id(selected, devices)
         selected_device = next(
-            (device for device in devices if device.device_id == selected),
-            None,
+            (device for device in devices if device.device_id == physical_id), None
         )
         if selected_device is not None:
-            return selected_device.display_name
+            prefix = (
+                "Vulkan · " if selected.startswith("vulkan:") and selected != physical_id else ""
+            )
+            return prefix + selected_device.display_name
         return t("settings.gpu_device.unavailable", device=selected)
 
     def _sync_gpu_device_card(self) -> None:
@@ -3022,8 +3243,20 @@ class SettingsView(ft.Column):
     ) -> None:
         if devices is not None:
             self._gpu_devices = devices
+            modal = self._asr_gpu_modal
+            if modal is not None and devices:
+                self._asr_gpu_modal = None
+                settings = self._build_settings_with_provider_draft()
+                selected = settings.stt_gpu_device_id if settings else "auto"
+                modal.replace_options(self._gpu_column_options(selected, devices))
         if llm_devices is not None:
             self._llm_gpu_devices = llm_devices
+            modal = self._llm_gpu_modal
+            self._llm_gpu_modal = None
+            if modal is not None:
+                settings = self._build_settings_with_provider_draft()
+                selected = settings.translation.gpu_device_id if settings else "auto"
+                modal.replace_options(self._gpu_column_options(selected, llm_devices))
         self._sync_gpu_device_card()
 
     @staticmethod
@@ -3048,10 +3281,15 @@ class SettingsView(ft.Column):
             OptionItem(
                 value=device.device_id,
                 label=device.display_name,
-                description=self._gpu_backend_label(device.backend_name),
+                description=(
+                    self._gpu_backend_label(device.backend_name)
+                    if sum(d.display_name == device.display_name for d in devices) > 1
+                    else None
+                ),
             )
             for device in devices
         )
+        selected = self._physical_gpu_id(selected, devices)
         if selected != "auto" and all(device.device_id != selected for device in devices):
             options.append(
                 OptionItem(
@@ -3068,23 +3306,25 @@ class SettingsView(ft.Column):
         selected: str,
         devices: tuple[GpuDeviceOption, ...],
         on_select,
-    ) -> None:
-        if self.on_gpu_discovery_requested is not None:
-            self.on_gpu_discovery_requested()
-        SettingsModal(
+    ) -> SettingsModal:
+        modal = SettingsModal(
             self.page,
             title,
             self._gpu_column_options(selected, devices),
             on_select,
             show_description=True,
-        ).open(selected)
+        )
+        modal.open(self._physical_gpu_id(selected, devices))
+        if self.on_gpu_discovery_requested is not None:
+            self.on_gpu_discovery_requested()
+        return modal
 
     def _on_gpu_device_click(self, _event) -> None:
         if not is_control_mounted(self):
             return
         settings = self._build_settings_with_provider_draft()
         selected = settings.stt_gpu_device_id if settings is not None else "auto"
-        self._open_gpu_column_modal(
+        self._asr_gpu_modal = self._open_gpu_column_modal(
             title=t("settings.gpu_device.asr"),
             selected=selected,
             devices=self._gpu_devices,
@@ -3096,16 +3336,26 @@ class SettingsView(ft.Column):
             return
         settings = self._build_settings_with_provider_draft()
         selected = settings.translation.gpu_device_id if settings is not None else "auto"
-        self._open_gpu_column_modal(
+        self._llm_gpu_modal = self._open_gpu_column_modal(
             title=t("settings.gpu_device.llm"),
             selected=selected,
             devices=self._llm_gpu_devices,
             on_select=self._on_llm_gpu_device_selected,
         )
 
-    def _on_model_assets_click(self, _event) -> None:
+    def _build_model_assets_card(self, model_id: str | None = None) -> SettingsUnitCard:
+        title = ft.Text(
+            t("settings.model_assets"), size=24, weight=ft.FontWeight.BOLD, color=COLOR_SECONDARY
+        )
+        button = self._build_clickable_text(
+            t("settings.model_assets.action"), lambda e: self._on_model_assets_click(e, model_id)
+        )
+        self._model_assets_labels.append((title, button))
+        return self._wrap_unit_card(title=title, value=button)
+
+    def _on_model_assets_click(self, _event, model_id: str | None = None) -> None:
         if self.on_open_model_assets is not None:
-            self.on_open_model_assets()
+            self.on_open_model_assets(model_id)
 
     def _on_gpu_device_selected(self, value: str) -> None:
         if self._provider_snapshot is None:
@@ -3336,6 +3586,8 @@ class SettingsView(ft.Column):
         return pending
 
     def _get_llm_modal_value(self, settings: ProviderSettingsSnapshot) -> str:
+        if settings.self_voice_route == GEMINI_LIVE_TRANSLATE_VOICE_ROUTE:
+            return GEMINI_LIVE_TRANSLATE_VOICE_ROUTE
         model = settings.translation.model
         if model == TranslationModel.MANAGED_GEMMA:
             connection = settings.translation.connection
@@ -3363,7 +3615,11 @@ class SettingsView(ft.Column):
         title = getattr(self, "_translation_connection_title", None)
         if title is None:
             return
-        title.value = t("settings.translation_connection")
+        title.value = t(
+            "settings.voice_translation.keyboard_connection"
+            if settings.self_voice_route == GEMINI_LIVE_TRANSLATE_VOICE_ROUTE
+            else "settings.translation_connection"
+        )
 
     def _stored_openrouter_selection_alias(
         self, settings: ProviderSettingsSnapshot
@@ -3409,6 +3665,8 @@ class SettingsView(ft.Column):
             return None
 
     def _get_llm_display_label(self, settings: ProviderSettingsSnapshot) -> str:
+        if settings.self_voice_route == GEMINI_LIVE_TRANSLATE_VOICE_ROUTE:
+            return t("settings.voice_translation.gemini-4-live-translate")
         model = settings.translation.model
         if model == TranslationModel.MANAGED_GEMMA:
             if settings.translation.connection == TranslationConnection.GPU:
@@ -3577,15 +3835,6 @@ class SettingsView(ft.Column):
             ]
         )
 
-    def _normalize_custom_vocabulary_submitted_terms(self, raw_terms: list[str]) -> list[str]:
-        terms: list[str] = []
-        for raw_term in raw_terms:
-            for part in _CUSTOM_VOCAB_DELIMITER_RE.split(str(raw_term)):
-                normalized = part.strip()
-                if normalized:
-                    terms.append(normalized)
-        return terms
-
     @property
     def managed_trial_usage_state(self) -> dict[str, object]:
         return {
@@ -3706,55 +3955,15 @@ class SettingsView(ft.Column):
             ),
         )
 
-    def _stt_provider_display_label(
-        self,
-        provider: STTProviderName,
-        *,
-        custom_mode: str = "offline",
-    ) -> str:
-        return provider_label(
-            display_stt_provider(
-                provider,
-                custom_mode=custom_mode,
-            ).value
-        )
-
-    def _display_stt_choice(
-        self,
-        settings: ProviderSettingsSnapshot,
-        *,
-        peer: bool = False,
-    ) -> STTProviderName:
-        provider = self._effective_peer_stt_provider(settings) if peer else settings.stt_provider
+    def _active_stt_provider(
+        self, settings: ProviderSettingsSnapshot, *, peer: bool = False
+    ) -> STTProviderName | None:
+        route = settings.peer_voice_route if peer else settings.self_voice_route
+        if route == GEMINI_LIVE_TRANSLATE_VOICE_ROUTE:
+            return None
         return display_stt_provider(
-            provider,
+            settings.peer_stt_provider if peer else settings.stt_provider,
             custom_mode=settings.custom_stt_mode,
-        )
-
-    def _normalized_peer_stt_provider(self, provider: STTProviderName) -> STTProviderName:
-        return provider
-
-    def _effective_peer_stt_provider(
-        self,
-        settings: ProviderSettingsSnapshot | None,
-    ) -> STTProviderName:
-        if settings is None:
-            return STTProviderName.LOCAL_CPU_AUTO
-        return self._normalized_peer_stt_provider(settings.peer_stt_provider)
-
-    def _peer_stt_option_item(self, provider: STTProviderName) -> OptionItem:
-        return self._stt_option_item(provider)
-
-    def _classified_peer_stt_option_item(self, provider: STTProviderName) -> OptionItem:
-        item = self._peer_stt_option_item(provider)
-        section_key = _STT_SECTION_BY_PROVIDER.get(provider, "")
-        section = t(section_key) if section_key else ""
-        return OptionItem(
-            value=item.value,
-            label=item.label,
-            description=item.description,
-            disabled=item.disabled,
-            section=section,
         )
 
     def _stt_option_item(self, provider: STTProviderName) -> OptionItem:
@@ -3762,18 +3971,7 @@ class SettingsView(ft.Column):
             value=provider.value,
             label=provider_label(provider.value).replace("\n", " "),
             description=t(f"provider.{provider.value}.description", default=""),
-        )
-
-    def _classified_stt_option_item(self, provider: STTProviderName) -> OptionItem:
-        item = self._stt_option_item(provider)
-        section_key = _STT_SECTION_BY_PROVIDER.get(provider, "")
-        section = t(section_key) if section_key else ""
-        return OptionItem(
-            value=item.value,
-            label=item.label,
-            description=item.description,
-            disabled=item.disabled,
-            section=section,
+            section=t(_STT_SECTION_BY_PROVIDER[provider]),
         )
 
     def _local_llm_extra_body_error_message(
@@ -4104,23 +4302,7 @@ class SettingsView(ft.Column):
             t("settings.option.on" if general.high_priority else "settings.option.off"),
         )
 
-        # STT Provider
-        self._set_unit_card_value_text(
-            self._stt_text,
-            self._stt_provider_display_label(
-                display_provider.stt_provider,
-                custom_mode=display_provider.custom_stt_mode,
-            ),
-        )
-        self._set_unit_card_value_text(
-            self._peer_stt_text,
-            self._stt_provider_display_label(
-                self._effective_peer_stt_provider(display_provider),
-                custom_mode=display_provider.custom_stt_mode,
-            ),
-        )
-        self._sync_cloud_free_tier_card(display_provider)
-        self._sync_speaker_diarization_card(display_provider)
+        self._sync_stt_provider_labels(display_provider)
         self._update_api_visibility()
         self._sync_gpu_device_card()
 
@@ -4162,16 +4344,15 @@ class SettingsView(ft.Column):
             "settings.vrc_mic.on" if general.vrc_mic_intercept else "settings.vrc_mic.off"
         )
         self._sync_osc_connection_card(general)
-        self._chatbox_source_text.content.value = t(
-            "settings.chatbox_source.on"
-            if general.chatbox_include_source
-            else "settings.chatbox_source.off"
+        self._chatbox_source_text.content.value = _chatbox_source_label(
+            general.chatbox_include_source, general
         )
         self._clipboard_auto_translate_text.content.value = t(
             "settings.clipboard_auto_translate.on"
             if general.clipboard_auto_translate_enabled
             else "settings.clipboard_auto_translate.off"
         )
+        self._sync_readings_card()
         self._sync_telemetry_enabled_card(general)
         self._sync_activation_notice_card()
         self._sync_photo_setting_cards()
@@ -4233,13 +4414,8 @@ class SettingsView(ft.Column):
         self._desktop_overlay_pending_locked = None
         self._desktop_overlay_captions_locked = False
 
-        self._set_unit_card_value_text(
-            self._llm_text,
-            self._get_llm_display_label(provider),
-        )
-        self._set_translation_connection_text(
-            self._get_translation_connection_display_label(provider),
-        )
+        self._sync_stt_provider_labels(provider)
+        self._sync_translation_selection_controls(provider)
         self._update_api_visibility()
 
         provider_name = self._active_prompt_key()
@@ -4299,6 +4475,7 @@ class SettingsView(ft.Column):
                 ),
             )
             self._custom_vocab_tag_editor.set_terms(list(state.custom_vocabulary_terms))
+            self._update_api_visibility()
         if control in {
             "PuriPuly_SelfASR",
             "PuriPuly_PeerASR",
@@ -4378,10 +4555,8 @@ class SettingsView(ft.Column):
             )
             _update_control_if_mounted(self._vrc_mic_text)
         elif control == "PuriPuly_ChatboxSource":
-            self._chatbox_source_text.content.value = t(
-                "settings.chatbox_source.on"
-                if state.chatbox_source
-                else "settings.chatbox_source.off"
+            self._chatbox_source_text.content.value = _chatbox_source_label(
+                state.chatbox_source, self._general_snapshot
             )
             _update_control_if_mounted(self._chatbox_source_text)
         elif control in {"PuriPuly_Listen", "PuriPuly_Captions"}:
@@ -4483,6 +4658,8 @@ class SettingsView(ft.Column):
                 elevenlabs_scribe_key.value = snapshot.elevenlabs_scribe_api_key
         if snapshot.soniox_api_key is not None:
             self._soniox_key.value = snapshot.soniox_api_key
+        if snapshot.photo_api_key is not None:
+            self._photo_server_key.value = snapshot.photo_api_key
         if snapshot.local_llm_api_key is not None:
             self._local_llm_api_key.value = snapshot.local_llm_api_key
         if snapshot.custom_stt_api_key is not None:
@@ -4666,10 +4843,13 @@ class SettingsView(ft.Column):
 
     def _sync_speech_hint_cards(
         self,
-        stt: STTProviderName,
-        peer_stt: STTProviderName,
+        stt: STTProviderName | None,
+        peer_stt: STTProviderName | None,
     ) -> None:
-        self._custom_vocab_card.visible = stt in _CUSTOM_VOCABULARY_STT_PROVIDERS
+        self._custom_vocab_card.visible = stt in _CUSTOM_VOCABULARY_STT_PROVIDERS or (
+            stt is not None
+            and local_asr_uses_kanaria_hotwords(stt.value, self._current_source_language())
+        )
         self._peer_auto_languages_card.visible = peer_stt in _PEER_LANGUAGE_HINT_STT_PROVIDERS
         _update_control_if_mounted(self._custom_vocab_card)
         _update_control_if_mounted(self._peer_auto_languages_card)
@@ -4683,10 +4863,10 @@ class SettingsView(ft.Column):
         def show_key(field: ApiKeyField, visible: bool) -> None:
             field.set_visible(visible or field._provider == self._agent_settings_provider)
 
-        stt = settings.stt_provider
+        stt = self._active_stt_provider(settings)
         llm = settings.llm_provider
         is_custom_http = settings.translation.model == TranslationModel.CUSTOM_HTTP
-        peer_stt = self._effective_peer_stt_provider(settings)
+        peer_stt = self._active_stt_provider(settings, peer=True)
         active_stt_providers = {stt, peer_stt}
         visible_cloud_free_tier: set[STTProviderName] = set()
         if self._uses_cloud_free_tier_auto_select(settings):
@@ -4699,7 +4879,14 @@ class SettingsView(ft.Column):
         show_key(self._deepgram_key, STTProviderName.DEEPGRAM in visible_cloud_free_tier)
         gemini_key = getattr(self, "_gemini_key", None)
         if gemini_key is not None:
-            show_key(gemini_key, STTProviderName.GEMINI_TRANSCRIBE in visible_cloud_free_tier)
+            direct_voice = None in active_stt_providers
+            gemini_key.set_label_key(
+                "settings.voice_translation.api_key" if direct_voice else "settings.gemini_api_key"
+            )
+            show_key(
+                gemini_key,
+                direct_voice or STTProviderName.GEMINI_TRANSCRIBE in visible_cloud_free_tier,
+            )
         elevenlabs_scribe_key = getattr(self, "_elevenlabs_scribe_key", None)
         if elevenlabs_scribe_key is not None:
             show_key(
@@ -4784,43 +4971,69 @@ class SettingsView(ft.Column):
         self._sync_cloud_free_tier_card(settings)
         self._sync_speaker_diarization_card(settings)
 
-    # --- Event Handlers ---
-    def _on_stt_click(self, e) -> None:
-        """Open STT provider selection modal."""
-        if not is_control_mounted(self):
-            return
-        ordered_providers = [
-            provider
-            for section_key in _STT_SECTION_ORDER
-            for provider in _STT_UI_PROVIDERS
-            if _STT_SECTION_BY_PROVIDER.get(provider) == section_key
-        ]
-        options = [self._classified_stt_option_item(provider) for provider in ordered_providers]
-        display_settings = self._build_settings_with_provider_draft()
-        current = (
-            self._display_stt_choice(display_settings).value
-            if display_settings is not None
-            else STTProviderName.LOCAL_CPU_AUTO.value
+    def _live_translate_option(self, section: str) -> OptionItem:
+        return OptionItem(
+            value=GEMINI_LIVE_TRANSLATE_VOICE_ROUTE,
+            label=t("settings.voice_translation.gemini-4-live-translate"),
+            section=t(section),
         )
-        modal = SettingsModal(
+
+    def _open_voice_picker(self, *, peer: bool) -> None:
+        settings = self._build_settings_with_provider_draft()
+        if settings is None or not is_control_mounted(self):
+            return
+        options = []
+        for section in _STT_SECTION_ORDER:
+            if section == "settings.stt.section.all_in_one":
+                options.append(self._live_translate_option(section))
+                continue
+            options.extend(
+                self._stt_option_item(provider)
+                for provider in _STT_UI_PROVIDERS
+                if _STT_SECTION_BY_PROVIDER[provider] == section
+            )
+        provider = self._active_stt_provider(settings, peer=peer)
+        SettingsModal(
             self.page,
-            t("settings.section.stt"),
+            t("settings.section.peer_stt" if peer else "settings.section.stt"),
             options,
-            self._on_stt_selected,
+            self._on_peer_stt_selected if peer else self._on_stt_selected,
             show_description=True,
             two_column=True,
             left_column_sections=2,
-        )
-        modal.open(current)
+        ).open(provider.value if provider is not None else GEMINI_LIVE_TRANSLATE_VOICE_ROUTE)
+
+    def _set_voice_route(self, route: str) -> None:
+        settings = self._build_settings_with_provider_draft()
+        if settings is None or settings.self_voice_route == settings.peer_voice_route == route:
+            return
+        if settings.self_voice_route != route:
+            self._record_provider_edit(SelfVoiceRouteEdit(route))
+        if settings.peer_voice_route != route:
+            self._record_provider_edit(PeerVoiceRouteEdit(route))
+        self._provider_draft = replace(settings, self_voice_route=route, peer_voice_route=route)
+        self.has_provider_changes = True
+        self._sync_stt_provider_labels(self._provider_draft)
+        self._sync_translation_selection_controls(self._provider_draft)
+        self._update_api_visibility()
+        self._sync_gpu_device_card()
+        _update_control_if_mounted(self._stt_text)
+        _update_control_if_mounted(self._peer_stt_text)
+        _update_control_if_mounted(self._llm_text)
+        _update_control_if_mounted(self._translation_connection_row)
 
     def _on_stt_selected(self, value: str) -> None:
         """Handle STT provider selection from modal."""
         if self._provider_snapshot is None:
             return
+        if value == GEMINI_LIVE_TRANSLATE_VOICE_ROUTE:
+            self._set_voice_route(value)
+            return
+        selected = STTProviderName(value)
+        self._set_voice_route(ASR_LLM_VOICE_ROUTE)
         current_settings = self._build_settings_with_provider_draft()
         assert current_settings is not None
-        selected = STTProviderName(value)
-        if self._display_stt_choice(current_settings) == selected:
+        if self._active_stt_provider(current_settings) == selected:
             return
         old_provider = current_settings.stt_provider.value
         self._emit_runtime_basic(
@@ -4833,10 +5046,7 @@ class SettingsView(ft.Column):
         )
         if selected != current_settings.stt_provider:
             self._record_provider_edit(SelfSttProviderEdit(selected))
-        if (
-            selected == STTProviderName.LOCAL_QWEN_GPU
-            and self.on_gpu_discovery_requested is not None
-        ):
+        if selected in LOCAL_GPU_PROVIDERS and self.on_gpu_discovery_requested is not None:
             self.on_gpu_discovery_requested()
         self._update_api_visibility()
         self._sync_gpu_device_card()
@@ -4866,41 +5076,17 @@ class SettingsView(ft.Column):
             self._stt_text.update()
             self._peer_stt_text.update()
 
-    def _on_peer_stt_click(self, e) -> None:
-        if not is_control_mounted(self):
-            return
-        ordered_providers = [
-            provider
-            for section_key in _STT_SECTION_ORDER
-            for provider in _STT_UI_PROVIDERS
-            if _STT_SECTION_BY_PROVIDER.get(provider) == section_key
-        ]
-        options = [
-            self._classified_peer_stt_option_item(provider) for provider in ordered_providers
-        ]
-        display_settings = self._build_settings_with_provider_draft()
-        current = (
-            self._display_stt_choice(display_settings, peer=True).value
-            if display_settings is not None
-            else STTProviderName.LOCAL_CPU_AUTO.value
-        )
-        SettingsModal(
-            self.page,
-            t("settings.section.peer_stt"),
-            options,
-            self._on_peer_stt_selected,
-            show_description=True,
-            two_column=True,
-            left_column_sections=2,
-        ).open(current)
-
     def _on_peer_stt_selected(self, value: str) -> None:
         if self._provider_snapshot is None:
             return
+        if value == GEMINI_LIVE_TRANSLATE_VOICE_ROUTE:
+            self._set_voice_route(value)
+            return
+        selected = STTProviderName(value)
+        self._set_voice_route(ASR_LLM_VOICE_ROUTE)
         current_settings = self._build_settings_with_provider_draft()
         assert current_settings is not None
-        selected = STTProviderName(value)
-        if self._display_stt_choice(current_settings, peer=True) == selected:
+        if self._active_stt_provider(current_settings, peer=True) == selected:
             return
         draft = self._ensure_provider_settings_draft()
         self._provider_draft = replace(
@@ -4909,10 +5095,7 @@ class SettingsView(ft.Column):
         )
         if selected != current_settings.peer_stt_provider:
             self._record_provider_edit(PeerSttProviderEdit(selected))
-        if (
-            selected == STTProviderName.LOCAL_QWEN_GPU
-            and self.on_gpu_discovery_requested is not None
-        ):
+        if selected in LOCAL_GPU_PROVIDERS and self.on_gpu_discovery_requested is not None:
             self.on_gpu_discovery_requested()
         selection = resolve_local_asr_selection(
             selected.value,
@@ -4941,8 +5124,8 @@ class SettingsView(ft.Column):
         if settings is None:
             return False
         return (
-            settings.stt_provider == STTProviderName.ROLLING_FREE
-            or self._effective_peer_stt_provider(settings) == STTProviderName.ROLLING_FREE
+            self._active_stt_provider(settings) == STTProviderName.ROLLING_FREE
+            or self._active_stt_provider(settings, peer=True) == STTProviderName.ROLLING_FREE
         )
 
     def _cloud_free_tier_display_label(
@@ -4982,7 +5165,7 @@ class SettingsView(ft.Column):
     ) -> STTProviderName | None:
         if settings is None:
             return None
-        provider = self._effective_peer_stt_provider(settings)
+        provider = self._active_stt_provider(settings, peer=True)
         return provider if provider in _SPEAKER_DIARIZATION_EDITS else None
 
     def _sync_speaker_diarization_card(
@@ -5092,20 +5275,14 @@ class SettingsView(ft.Column):
             self.on_providers_changed()
 
     def _sync_stt_provider_labels(self, settings: ProviderSettingsSnapshot) -> None:
-        self._set_unit_card_value_text(
-            self._stt_text,
-            self._stt_provider_display_label(
-                settings.stt_provider,
-                custom_mode=settings.custom_stt_mode,
-            ),
-        )
-        self._set_unit_card_value_text(
-            self._peer_stt_text,
-            self._stt_provider_display_label(
-                self._effective_peer_stt_provider(settings),
-                custom_mode=settings.custom_stt_mode,
-            ),
-        )
+        for peer, control in ((False, self._stt_text), (True, self._peer_stt_text)):
+            provider = self._active_stt_provider(settings, peer=peer)
+            label = (
+                provider_label(provider.value)
+                if provider is not None
+                else t("settings.voice_translation.gemini-4-live-translate")
+            )
+            self._set_unit_card_value_text(control, label)
 
     def _show_stt_selection_notice(self, message: str) -> None:
         if self.show_snackbar:
@@ -5129,6 +5306,9 @@ class SettingsView(ft.Column):
             return
         options: list[OptionItem] = []
         for section_key in _TRANSLATION_MODEL_SECTION_ORDER:
+            if section_key == "settings.translation_model.section.all_in_one":
+                options.append(self._live_translate_option(section_key))
+                continue
             for model in _TRANSLATION_MODELS:
                 if model == TranslationModel.MANAGED_GEMMA:
                     if section_key == "settings.translation_model.section.local":
@@ -5221,19 +5401,14 @@ class SettingsView(ft.Column):
             openrouter_source = OpenRouterCredentialSource.NONE
             openrouter_alias = None
         elif model == TranslationModel.GPT_6_LUNA:
-            if connection == TranslationConnection.OFFICIAL_BYOK:
-                llm_provider = LLMProviderName.OPENAI
-                openrouter_source = OpenRouterCredentialSource.NONE
-                openrouter_alias = None
-            elif connection == TranslationConnection.CHATGPT:
-                llm_provider = LLMProviderName.CHATGPT
-                openrouter_source = OpenRouterCredentialSource.NONE
-                openrouter_alias = None
-            else:
-                llm_provider = LLMProviderName.OPENROUTER
+            llm_provider = LLMProviderName(provider_llm_for_translation(model, connection))
+            if llm_provider == LLMProviderName.OPENROUTER:
                 openrouter_model = OpenRouterLLMModel.GPT_6_LUNA
                 openrouter_source = OpenRouterCredentialSource.BYOK
                 openrouter_alias = OpenRouterSelectionAlias.GPT_6_LUNA_BYOK
+            else:
+                openrouter_source = OpenRouterCredentialSource.NONE
+                openrouter_alias = None
         elif model == TranslationModel.GEMMA4_26B_31B:
             llm_provider = LLMProviderName.OPENROUTER
             openrouter_model = (
@@ -5252,11 +5427,7 @@ class SettingsView(ft.Column):
                 else OpenRouterSelectionAlias.GEMMA4_26B_31B_BYOK
             )
         elif model == TranslationModel.DEEPSEEK_V4_FLASH_41:
-            llm_provider = (
-                LLMProviderName.DEEPSEEK
-                if connection == TranslationConnection.OFFICIAL_BYOK
-                else LLMProviderName.OPENROUTER
-            )
+            llm_provider = LLMProviderName(provider_llm_for_translation(model, connection))
             if llm_provider == LLMProviderName.OPENROUTER:
                 openrouter_model = OpenRouterLLMModel.DEEPSEEK_V4_FLASH_41
                 openrouter_source = (
@@ -5352,9 +5523,14 @@ class SettingsView(ft.Column):
                 model == TranslationModel.INDEX_TRANSLATE_35B
                 or old_model == TranslationModel.INDEX_TRANSLATE_35B
             ):
-                self._immediate_provider_apply_intent = ProviderApplyIntent(
-                    (self._translation_selection_edit(selection),)
+                edits: tuple[ProviderSettingsEdit, ...] = (
+                    self._translation_selection_edit(selection),
                 )
+                if self._provider_snapshot.self_voice_route != current_settings.self_voice_route:
+                    edits += (SelfVoiceRouteEdit(current_settings.self_voice_route),)
+                if self._provider_snapshot.peer_voice_route != current_settings.peer_voice_route:
+                    edits += (PeerVoiceRouteEdit(current_settings.peer_voice_route),)
+                self._immediate_provider_apply_intent = ProviderApplyIntent(edits)
             self.on_providers_changed()
 
         display_settings = self._build_settings_with_provider_draft()
@@ -5383,8 +5559,9 @@ class SettingsView(ft.Column):
         """Handle LLM provider selection from modal."""
         if self._provider_snapshot is None:
             return
-        current_settings = self._build_settings_with_provider_draft()
-        assert current_settings is not None
+        if value == GEMINI_LIVE_TRANSLATE_VOICE_ROUTE:
+            self._set_voice_route(value)
+            return
         if value in ("managed_gemma_cpu", "managed_gemma_gpu"):
             model = TranslationModel.MANAGED_GEMMA
             connection = (
@@ -5402,6 +5579,9 @@ class SettingsView(ft.Column):
                     return
             connection = None
 
+        self._set_voice_route(ASR_LLM_VOICE_ROUTE)
+        current_settings = self._build_settings_with_provider_draft()
+        assert current_settings is not None
         if current_settings.translation.model == model:
             if connection is not None:
                 if current_settings.translation.connection == connection:
@@ -5829,9 +6009,8 @@ class SettingsView(ft.Column):
         if current is None:
             return
         self._custom_stt_profile_btn.visible = any(
-            display_stt_provider(provider, custom_mode=current.custom_stt_mode)
-            is STTProviderName.CUSTOM_REALTIME
-            for provider in (current.stt_provider, self._effective_peer_stt_provider(current))
+            self._active_stt_provider(current, peer=peer) is STTProviderName.CUSTOM_REALTIME
+            for peer in (False, True)
         )
         self._sync_custom_stt_profile_label(current.custom_stt_realtime_profile)
         self._custom_stt_endpoint.value = current.custom_stt_endpoint
@@ -7193,43 +7372,48 @@ class SettingsView(ft.Column):
         self._emit_settings_changed(VrcMicInterceptSettingsIntent(new_value))
 
     def _on_chatbox_source_click(self, e) -> None:
-        """Open chatbox source inclusion selection modal."""
-        if not is_control_mounted(self):
+        """Open chatbox output format modal."""
+        if not is_control_mounted(self) or self._general_snapshot is None:
             return
-        options = [
-            OptionItem(value="on", label=t("settings.chatbox_source.on")),
-            OptionItem(value="off", label=t("settings.chatbox_source.off")),
-        ]
-        if self._general_snapshot is None:
-            return
-        current = "on" if self._general_snapshot.chatbox_include_source else "off"
-        modal = SettingsModal(
-            self.page,
-            t("settings.chatbox_include_source"),
-            options,
-            self._on_chatbox_source_selected,
-            show_description=False,
-        )
-        modal.open(current)
-
-    def _on_chatbox_source_selected(self, value: str) -> None:
-        """Handle chatbox source inclusion selection result."""
-        if self._general_snapshot is None:
-            return
-        new_value = value == "on"
-        if self._general_snapshot.chatbox_include_source == new_value:
-            return
-        self._emit_runtime_basic(f"[Settings] Chatbox include source toggled: {new_value}")
-        self._general_snapshot = replace(
-            self._general_snapshot,
-            chatbox_include_source=new_value,
+        modal = ChatboxFormatModal(self.page, self._on_chatbox_format_committed)
+        modal.open(
+            self._general_snapshot.chatbox_include_source,
+            self._general_snapshot.chatbox_source_format,
+            self._general_snapshot.chatbox_custom_format,
         )
 
-        self._chatbox_source_text.content.value = t(
-            "settings.chatbox_source.on" if new_value else "settings.chatbox_source.off"
-        )
-        self._animate_toggle(self._chatbox_source_text, new_value, bounce=False)
-        self._emit_settings_changed(ChatboxSourceSettingsIntent(new_value))
+    def _on_chatbox_format_committed(
+        self, include_source: bool | None, source_format: str, custom_format: str
+    ) -> None:
+        snapshot = self._general_snapshot
+        if snapshot is None:
+            return
+        previous_label = _chatbox_source_label(snapshot.chatbox_include_source, snapshot)
+        if (snapshot.chatbox_source_format, snapshot.chatbox_custom_format) != (
+            source_format,
+            custom_format,
+        ):
+            self._emit_runtime_basic("[Settings] Chatbox source format changed")
+            snapshot = replace(
+                snapshot,
+                chatbox_source_format=source_format,
+                chatbox_custom_format=custom_format,
+            )
+            self._general_snapshot = snapshot
+            self._emit_settings_changed(
+                ChatboxSourceFormatSettingsIntent(source_format, custom_format)
+            )
+        if include_source is not None and snapshot.chatbox_include_source != include_source:
+            self._emit_runtime_basic(f"[Settings] Chatbox include source toggled: {include_source}")
+            snapshot = replace(snapshot, chatbox_include_source=include_source)
+            self._general_snapshot = snapshot
+            self._emit_settings_changed(ChatboxSourceSettingsIntent(include_source))
+        label = _chatbox_source_label(snapshot.chatbox_include_source, snapshot)
+        if label != previous_label:
+            self._chatbox_source_text.content.value = label
+            self._animate_toggle(
+                self._chatbox_source_text, snapshot.chatbox_include_source, bounce=False
+            )
 
     def _on_osc_connection_click(self, e) -> None:
         _ = e
@@ -7284,6 +7468,96 @@ class SettingsView(ft.Column):
             self._high_priority_text, t("settings.option.on" if enabled else "settings.option.off")
         )
         self._emit_settings_changed(HighPrioritySettingsIntent(enabled))
+
+    def _build_readings_card(self) -> tuple[SettingsUnitCard, ft.Container]:
+        title = ft.Text(
+            t("settings.readings"),
+            size=24,
+            weight=ft.FontWeight.BOLD,
+            color=COLOR_SECONDARY,
+        )
+        button = self._build_clickable_text(
+            t("settings.option.off"),
+            self._on_readings_click,
+            max_lines=2,
+            overflow=ft.TextOverflow.ELLIPSIS,
+        )
+        button.disabled = True
+        self._readings_views.append((title, button))
+        return self._wrap_unit_card(title=title, value=button), button
+
+    def _selected_reading_settings(self) -> tuple[str, ...]:
+        if self._general_snapshot is None:
+            return ()
+        return tuple(
+            setting for setting in READING_SETTINGS if getattr(self._general_snapshot, setting)
+        )
+
+    def _readings_display_label(self) -> str:
+        selected = self._selected_reading_settings()
+        if not selected:
+            return t("settings.option.off")
+        if len(selected) == 1:
+            return t(f"settings.readings.{selected[0]}")
+        return t("settings.readings.count", count=len(selected))
+
+    def _on_readings_click(self, e) -> None:
+        if (
+            not is_control_mounted(self)
+            or self._general_snapshot is None
+            or (e is not None and getattr(getattr(e, "control", None), "disabled", False))
+            or all(button.disabled for _, button in self._readings_views)
+        ):
+            return
+        options = [
+            OptionItem(
+                value=setting,
+                label=t(f"settings.readings.{setting}"),
+            )
+            for setting in READING_SETTINGS
+        ]
+        SettingsModal(
+            self.page,
+            t("settings.readings.modal_title"),
+            options,
+            lambda _value: None,
+            show_description=False,
+            multi_select=True,
+            min_selected=0,
+            on_selection_change=self._on_readings_changed,
+        ).open(self._selected_reading_settings())
+
+    def _on_readings_changed(self, values: tuple[str, ...]) -> None:
+        if self._general_snapshot is None:
+            return
+        selected = set(values)
+        changes = [
+            (setting, setting in selected)
+            for setting in READING_SETTINGS
+            if getattr(self._general_snapshot, setting) != (setting in selected)
+        ]
+        if not changes:
+            return
+        self._invalidate_overlay_cascade()
+        self._general_snapshot = replace(
+            self._general_snapshot,
+            **{setting: enabled for setting, enabled in changes},
+        )
+        self._sync_readings_card()
+        for setting, enabled in changes:
+            self._emit_settings_changed(ReadingSettingsIntent(setting, enabled))
+
+    def _sync_readings_card(self) -> None:
+        title_text = t("settings.readings")
+        value_text = self._readings_display_label()
+        disabled = self._general_snapshot is None
+        for title, button in self._readings_views:
+            title.value = title_text
+            self._set_unit_card_value_text(button, value_text)
+            button.disabled = disabled
+            if disabled:
+                self._disable_card_hover(button)
+            _update_control_if_mounted(button)
 
     def _on_clipboard_auto_translate_click(self, e) -> None:
         """Toggle clipboard auto-translate immediately from the unit card."""
@@ -7403,15 +7677,8 @@ class SettingsView(ft.Column):
             )
         )
 
-    def _on_custom_vocabulary_add_terms(self, raw_terms: list[str]) -> None:
+    def _on_custom_vocabulary_add_terms(self, submitted_terms: list[str]) -> None:
         if self._prompt_snapshot is None:
-            return
-
-        raw_values = [str(term) for term in raw_terms]
-        if any(value != "" for value in raw_values):
-            self._custom_vocab_tag_editor.clear_input()
-        submitted_terms = self._normalize_custom_vocabulary_submitted_terms(raw_values)
-        if not submitted_terms:
             return
 
         current_terms = list(self._prompt_snapshot.custom_vocabulary_terms)
@@ -7539,6 +7806,7 @@ class SettingsView(ft.Column):
         self._osc_connection_title.value = t("settings.osc.connection.title")
         self._chatbox_source_title.value = t("settings.chatbox_include_source")
         self._clipboard_auto_translate_title.value = t("settings.clipboard_auto_translate")
+        self._sync_readings_card()
         self._photo_enabled_title.value = t("settings.photo.enabled.title")
         self._photo_model_title.value = t("settings.photo.model.title")
         self._photo_route_title.value = t("settings.photo.route.title")
@@ -7551,11 +7819,9 @@ class SettingsView(ft.Column):
         self._peer_provider_title.value = t("settings.section.peer_stt")
         self._gpu_device_title.value = t("settings.gpu_device.asr")
         self._gpu_llm_title.value = t("settings.gpu_device.llm")
-        self._model_assets_title.value = t("settings.model_assets")
-        self._set_unit_card_value_text(
-            self._model_assets_text,
-            t("settings.model_assets.action"),
-        )
+        for title, button in self._model_assets_labels:
+            title.value = t("settings.model_assets")
+            self._set_unit_card_value_text(button, t("settings.model_assets.action"))
         self._overlay_target_title.value = t("settings.overlay.caption_location")
         self._overlay_translation_title.value = t("settings.overlay.show_translation")
         self._overlay_peer_original_title.value = t("settings.overlay.show_peer_original")
@@ -7646,11 +7912,10 @@ class SettingsView(ft.Column):
             )
             if self._general_snapshot is not None:
                 self._sync_osc_connection_card(self._general_snapshot)
-            self._chatbox_source_text.content.value = t(
-                "settings.chatbox_source.on"
-                if self._general_snapshot is not None
-                and self._general_snapshot.chatbox_include_source
-                else "settings.chatbox_source.off"
+            self._chatbox_source_text.content.value = _chatbox_source_label(
+                self._general_snapshot is not None
+                and self._general_snapshot.chatbox_include_source,
+                self._general_snapshot,
             )
             self._clipboard_auto_translate_text.content.value = t(
                 "settings.clipboard_auto_translate.on"

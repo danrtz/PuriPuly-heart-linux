@@ -459,9 +459,9 @@ async def test_soniox_terminal_cleanup_keeps_final_runs_equal_to_emitted_text() 
         json.dumps(
             {
                 "tokens": [
-                    {"text": ". ", "language": "ja", "is_final": True, "end_ms": 100},
+                    {"text": "\t. ", "language": "ja", "is_final": True, "end_ms": 100},
                     {"text": "あ", "language": "ja", "is_final": True, "end_ms": 110},
-                    {"text": "你", "language": "zh", "is_final": True, "end_ms": 120},
+                    {"text": "你  ", "language": "zh", "is_final": True, "end_ms": 120},
                     {"text": "<fin>", "is_final": True},
                 ]
             }
@@ -906,9 +906,10 @@ async def test_soniox_send_loop_preserves_finalize_before_stream_end() -> None:
         ("peer", "source_eof", 6000, False),
         ("self", "delivery_pause", 6000, False),
         ("self", "delivery_deadline", 7000, False),
+        ("self", "command_release", 200, True),
     ],
 )
-async def test_soniox_scoped_finalize_applies_s200_only_to_listen_fixed_boundaries(
+async def test_soniox_scoped_finalize_applies_s200_to_selected_boundaries(
     channel: str,
     reason: str,
     duration_ms: int,

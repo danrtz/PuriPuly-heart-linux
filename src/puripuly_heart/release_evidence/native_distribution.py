@@ -22,12 +22,12 @@ from typing import Any
 
 from packaging.requirements import Requirement
 
-from puripuly_heart.release_evidence.native_packaging_pruning import (
-    ONNX_CAPI_RELATIVE_DIR,
-    ONNX_PRELOAD_DLLS,
-    prune_runtime_dependencies,
+from puripuly_heart.release_evidence.native_packaging_pruning import prune_runtime_dependencies
+from puripuly_heart.release_evidence.native_pe import (
+    read_vc_runtime_stage,
+    stage_vc_runtime,
+    vc_runtime_imports,
 )
-from puripuly_heart.release_evidence.native_pe import stage_vc_runtime
 
 _LAYOUT_SCHEMA = "puripuly-heart/native-artifact-layout/v1"
 _MANIFEST_SCHEMA = "puripuly-heart/native-artifact-manifest/v1"
@@ -99,9 +99,11 @@ class NativeArtifactLayout:
             "soxr_runtime_root",
             "soxr_compliance_root",
             "llama_runtime_root",
-            "local_sherpa_runtime_root",
             "overlay_executable",
+            "voice_input_executable",
             "asr_worker_executable",
+            "kanaria_worker_executable",
+            "kanaria_ort_dll",
             "openvr_dll",
             "artifact_manifest",
         }
@@ -126,10 +128,12 @@ class NativeArtifactLayout:
             raise ValueError("native Python executable must be python.exe")
         if values["stdlib_archive"] != "python314.zip":
             raise ValueError("native standard library archive must be python314.zip")
-        if values["local_sherpa_runtime_root"] != str(ONNX_CAPI_RELATIVE_DIR):
-            raise ValueError(
-                "native sherpa preload must use the canonical ONNX Runtime capi directory"
-            )
+        if (
+            values["kanaria_worker_executable"]
+            != "kanaria_asr_worker/PuriPulyHeartKanariaASRWorker.exe"
+            or values["kanaria_ort_dll"] != "kanaria_asr_worker/onnxruntime.dll"
+        ):
+            raise ValueError("Kanaria worker and ONNX Runtime must use the canonical worker paths")
         if values["python_archive"] != str(
             PurePosixPath(values["application_root"]) / "python.zip"
         ):
@@ -401,6 +405,28 @@ def finalize_soxr_wheel(wheel_path: Path, dll_path: Path, destination: Path) -> 
     return {"wheel": str(destination)}
 
 
+def stage_mecab_runtime(site_packages: Path) -> dict[str, str]:
+    destination = Path("MeCab/libmecab.dll")
+    source = Path("lib/site-packages") / destination
+    (record,) = site_packages.glob("mecab_python3-*.dist-info/RECORD")
+    with record.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.reader(stream))
+    (entry,) = (row for row in rows if row[0] == source.as_posix())
+    dll = site_packages / source
+    with dll.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").digest()
+    expected = "sha256=" + base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+    if entry[1:] != [expected, str(dll.stat().st_size)]:
+        raise ValueError("Staged MeCab DLL does not match its wheel RECORD")
+    if (site_packages / destination).exists():
+        raise FileExistsError("Staged MeCab DLL destination is occupied")
+    dll.rename(site_packages / destination)
+    entry[0] = destination.as_posix()
+    with record.open("w", encoding="utf-8", newline="") as stream:
+        csv.writer(stream, lineterminator="\n").writerows(rows)
+    return {"source": source.as_posix(), "destination": entry[0], "record_hash": entry[1]}
+
+
 def stage_sounddevice_portaudio_runtime(site_packages: Path) -> dict[str, list[str]]:
     standard = site_packages.joinpath(*_SOUNDDEVICE_STANDARD_DLL.parts)
     asio = site_packages.joinpath(*_SOUNDDEVICE_ASIO_DLL.parts)
@@ -416,7 +442,9 @@ def stage_sounddevice_portaudio_runtime(site_packages: Path) -> dict[str, list[s
     }
 
 
-def validate_target(target_root: Path, layout_path: Path, soxr_manifest: Path) -> dict[str, Any]:
+def validate_target(
+    target_root: Path, layout_path: Path, soxr_manifest: Path, vc_runtime_path: Path
+) -> dict[str, Any]:
     from puripuly_heart.release_evidence.managed_gemma_distribution import verify_package
     from puripuly_heart.release_evidence.release_identity import (
         verify_packaged_license_payloads,
@@ -433,11 +461,19 @@ def validate_target(target_root: Path, layout_path: Path, soxr_manifest: Path) -
             "python_archive",
             "stdlib_archive",
             "overlay_executable",
+            "voice_input_executable",
             "asr_worker_executable",
+            "kanaria_worker_executable",
+            "kanaria_ort_dll",
             "openvr_dll",
         )
     }
+    voice_actions = (
+        layout.resolve(target_root, "application_root")
+        / "puripuly_heart/data/voice_input/actions.json"
+    )
     required = [
+        voice_actions,
         *required_paths.values(),
         target_root / "app/product_bootstrap.pyc",
         *(
@@ -452,10 +488,8 @@ def validate_target(target_root: Path, layout_path: Path, soxr_manifest: Path) -
         ),
         target_root / "site-packages/soxr/soxr.dll",
         target_root.joinpath("site-packages", *_SOUNDDEVICE_STANDARD_DLL.parts),
-        *(
-            layout.resolve(target_root, "local_sherpa_runtime_root") / name
-            for name in ONNX_PRELOAD_DLLS
-        ),
+        required_paths["kanaria_ort_dll"].with_name("LICENSE"),
+        required_paths["kanaria_ort_dll"].with_name("ThirdPartyNotices.txt"),
         *(
             target_root / name
             for name in (
@@ -472,9 +506,23 @@ def validate_target(target_root: Path, layout_path: Path, soxr_manifest: Path) -
             for name in ("OFL.txt", "README.md")
         ),
     ]
+    if voice_actions.is_file():
+        manifest = json.loads(voice_actions.read_text(encoding="utf-8"))
+        required.extend(
+            voice_actions.parent / _safe_relative(binding["binding_url"])
+            for binding in manifest["default_bindings"]
+        )
+    kanaria_directory = required_paths["kanaria_worker_executable"].parent
+    worker_crt = [
+        kanaria_directory / name for name in sorted(vc_runtime_imports(kanaria_directory))
+    ]
+    required.extend(worker_crt)
     missing = sorted(str(path) for path in required if not path.is_file())
     if missing:
         raise FileNotFoundError(f"native artifact is incomplete: {missing}")
+    _, staged_crt = read_vc_runtime_stage(target_root, vc_runtime_path)
+    if unstaged := [path for path in worker_crt if path not in staged_crt]:
+        raise ValueError(f"Kanaria CRT is absent from the official staging evidence: {unstaged}")
     extensions = list((target_root / "site-packages/soxr").glob("soxr_ext*.pyd"))
     if len(extensions) != 1:
         raise ValueError("native artifact must contain one soxr extension")
@@ -601,50 +649,42 @@ def compile_runtime(target_root: Path, layout_path: Path) -> dict[str, Any]:
 
 
 def _dependency_modules(root: Path) -> dict[str, str]:
-    files = [path for path in _runtime_files(root) if path.relative_to(root).parts[0] != "flet"]
-    paths = {path.relative_to(root).as_posix() for path in files}
-
-    def native_module(parent: PurePosixPath, stem: str) -> bool:
-        return any(
-            (parent / (stem + suffix)).as_posix() in paths
-            for suffix in importlib.machinery.EXTENSION_SUFFIXES
-        )
-
-    def package(parent: PurePosixPath, stem: str) -> bool:
-        directory = parent / stem
-        return (directory / "__init__.py").as_posix() in paths or native_module(
-            directory, "__init__"
-        )
+    sources_by_stem: dict[tuple[str, ...], str | None] = {}
+    native_suffixes = {suffix[1:] for suffix in importlib.machinery.EXTENSION_SUFFIXES}
+    for path in _runtime_files(root):
+        stem, _, suffix = path.name.partition(".")
+        if not stem or (suffix != "py" and suffix not in native_suffixes):
+            continue
+        relative = path.relative_to(root)
+        parents = relative.parts[:-1]
+        if relative.parts[0] == "flet" or any("." in part for part in parents):
+            continue
+        key = (*parents, stem)
+        if suffix == "py" and "__pycache__" not in path.parts:
+            sources_by_stem.setdefault(key, relative.as_posix())
+        else:
+            sources_by_stem[key] = None
 
     modules = {}
     folded_names = set()
-    for path in files:
-        if path.suffix != ".py" or "__pycache__" in path.parts:
+    for parts, source in sources_by_stem.items():
+        if source is None:
             continue
-        relative = PurePosixPath(path.relative_to(root).as_posix())
-        parts = relative.with_suffix("").parts
         is_package = parts[-1] == "__init__" and len(parts) > 1
         module_parts = parts[:-1] if is_package else parts
-        if any(not part or "." in part for part in module_parts):
+        if not is_package and (*parts, "__init__") in sources_by_stem:
             continue
-        parent = PurePosixPath(".")
-        hidden = False
-        for part in module_parts[:-1]:
-            if not package(parent, part) and (
-                (parent / (part + ".py")).as_posix() in paths or native_module(parent, part)
-            ):
-                hidden = True
-                break
-            parent /= part
-        if hidden or native_module(relative.parent, relative.stem):
-            continue
-        if not is_package and package(relative.parent, relative.stem):
+        if any(
+            module_parts[:depth] in sources_by_stem
+            and (*module_parts[:depth], "__init__") not in sources_by_stem
+            for depth in range(1, len(module_parts))
+        ):
             continue
         fullname = ".".join(module_parts)
         if fullname.casefold() in folded_names:
             raise ValueError(f"ambiguous dependency module: {fullname}")
         folded_names.add(fullname.casefold())
-        modules[fullname] = relative.as_posix()
+        modules[fullname] = source
     return dict(sorted(modules.items()))
 
 
@@ -778,11 +818,12 @@ def _write_archive(
         for parent in PurePosixPath(name).parents
         if parent != PurePosixPath(".")
     }
+    ordered_names = sorted(directories.union(members))
     destination.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(
         destination, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
     ) as archive:
-        for name in sorted(set(members) | directories):
+        for name in ordered_names:
             info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             info.compress_level = 9
@@ -798,8 +839,7 @@ def _write_archive(
     return {
         "path": destination.relative_to(target_root).as_posix(),
         "members": [
-            {"path": name} if name in directories else records[name]
-            for name in sorted(set(members) | directories)
+            {"path": name} if name in directories else records[name] for name in ordered_names
         ],
     }
 
@@ -1316,12 +1356,16 @@ def _parser() -> argparse.ArgumentParser:
     sounddevice = commands.add_parser("stage-sounddevice-runtime")
     sounddevice.add_argument("--site-packages", type=Path, required=True)
     sounddevice.add_argument("--output", type=Path)
+    mecab = commands.add_parser("stage-mecab-runtime")
+    mecab.add_argument("--site-packages", type=Path, required=True)
+    mecab.add_argument("--output", type=Path)
     pruning = commands.add_parser("prune-runtime")
     pruning.add_argument("--target-root", type=Path, required=True)
     pruning.add_argument("--output", type=Path, required=True)
     vc_runtime = commands.add_parser("stage-vc-runtime")
     vc_runtime.add_argument("--target-root", type=Path, required=True)
     vc_runtime.add_argument("--cmake-build-dir", type=Path, required=True)
+    vc_runtime.add_argument("--layout", type=Path, required=True)
     vc_runtime.add_argument("--output", type=Path, required=True)
     wheel = commands.add_parser("finalize-soxr-wheel")
     wheel.add_argument("--wheel", type=Path, required=True)
@@ -1346,6 +1390,7 @@ def _parser() -> argparse.ArgumentParser:
     validate.add_argument("--target-root", type=Path, required=True)
     validate.add_argument("--layout", type=Path, required=True)
     validate.add_argument("--soxr-manifest", type=Path, required=True)
+    validate.add_argument("--vc-runtime", type=Path, required=True)
     validate.add_argument("--output", type=Path)
     manifest = commands.add_parser("manifest")
     manifest.add_argument("--target-root", type=Path, required=True)
@@ -1378,10 +1423,17 @@ def main(argv: list[str] | None = None) -> int:
             args.output,
             stage_sounddevice_portaudio_runtime(args.site_packages),
         )
+    elif args.command == "stage-mecab-runtime":
+        _write_json(args.output, stage_mecab_runtime(args.site_packages))
     elif args.command == "prune-runtime":
         _write_json(args.output, prune_runtime_dependencies(args.target_root))
     elif args.command == "stage-vc-runtime":
-        _write_json(args.output, stage_vc_runtime(args.target_root, args.cmake_build_dir))
+        layout = NativeArtifactLayout.load(args.layout)
+        worker_directory = PurePosixPath(layout.values["kanaria_worker_executable"]).parent
+        _write_json(
+            args.output,
+            stage_vc_runtime(args.target_root, args.cmake_build_dir, (str(worker_directory),)),
+        )
     elif args.command == "finalize-soxr-wheel":
         _write_json(None, finalize_soxr_wheel(args.wheel, args.dll, args.output))
     elif args.command == "render-template":
@@ -1398,7 +1450,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "validate-target":
         _write_json(
             args.output,
-            validate_target(args.target_root, args.layout, args.soxr_manifest),
+            validate_target(args.target_root, args.layout, args.soxr_manifest, args.vc_runtime),
         )
     elif args.command == "manifest":
         create_manifest(args.target_root, args.layout, args.output)

@@ -13,7 +13,7 @@ import flet as ft
 
 from puripuly_heart.app.ports.agent_chat import AgentChatPort, AgentChatSnapshot
 from puripuly_heart.core.conversation_history import ConversationHistory
-from puripuly_heart.core.overlay.furigana import japanese_readings
+from puripuly_heart.core.overlay.furigana import japanese_readings, reading_segments
 from puripuly_heart.ui import motion
 from puripuly_heart.ui.agent_chat_model import (
     RESET_SEPARATORS,
@@ -1544,28 +1544,34 @@ class AgentChatView(ft.Row):
                 row.source_language,
                 HISTORY_TEXT_SIZE,
                 COLOR_DISPLAY_SOURCE,
+                row.source_readings,
             )
             texts.append(entry.source)
         else:
             entry.source = None
         old_translations = entry.translations
-        retained = {
-            control.data[0]: (key, control)
-            for key, control in old_translations.items()
-            if control.data[0] in row.translations
-        }
-        for key, _ in retained.values():
-            del old_translations[key]
+        retained: dict[int, tuple[TranslationTarget, ft.Container]] = {}
+        for index, candidates in enumerate(row.translation_targets):
+            for candidate in candidates:
+                control = old_translations.get(candidate.key)
+                if control is not None and control.data[0] == row.translations[index]:
+                    retained[index] = (candidate.key, old_translations.pop(candidate.key))
+                    break
+        by_body: dict[str, list[TranslationTarget]] = {}
+        for key, control in old_translations.items():
+            by_body.setdefault(control.data[0], []).append(key)
+        for index, body in enumerate(row.translations):
+            if index not in retained and (keys := by_body.get(body)):
+                key = keys.pop()
+                retained[index] = (key, old_translations.pop(key))
         translations = {}
-        for candidates, body in zip(row.translation_targets, row.translations, strict=True):
+        for index, candidates in enumerate(row.translation_targets):
+            body = row.translations[index]
             target = candidates[0]
-            match = retained.get(body)
+            match = retained.get(index)
             if match is not None:
                 old_key, control = match
-                for candidate in candidates:
-                    if candidate.key == old_key:
-                        target = candidate
-                        break
+                target = next((item for item in candidates if item.key == old_key), target)
             else:
                 control = None
                 for candidate in candidates:
@@ -1582,7 +1588,7 @@ class AgentChatView(ft.Row):
                     ),
                     animated=True,
                 )
-                if entrances is not None:
+                if entrances is not None and body not in entry.model.translations:
                     entrances.append((control, HISTORY_TRANSLATION_RISE))
             self._set_history_text(
                 control,
@@ -1590,6 +1596,7 @@ class AgentChatView(ft.Row):
                 target.language,
                 HISTORY_TEXT_SIZE,
                 COLOR_TRANS_ON if row.mine else COLOR_ON_BACKGROUND,
+                ((0, target.readings),) if target.readings else (),
             )
             translations[target.key] = control
         for control in old_translations.values():
@@ -1608,17 +1615,25 @@ class AgentChatView(ft.Row):
         entry.model = row
 
     def _set_history_text(
-        self, control: ft.Container, text: str, language: str | None, size: float, color: str
+        self,
+        control: ft.Container,
+        text: str,
+        language: str | None,
+        size: float,
+        color: str,
+        parts=(),
     ) -> None:
-        key = (text, language, self._history_furigana, size, color)
+        key = (text, language, self._history_furigana, size, color, parts)
         if control.data != key:
-            control.content = self._history_caption(text, language, size, color)
+            control.content = self._history_caption(text, language, size, color, parts)
             control.data = key
 
     def _history_caption(
-        self, text: str, language: str | None, size: float, color: str
+        self, text: str, language: str | None, size: float, color: str, parts=()
     ) -> ft.Control:
-        ruby = japanese_readings(text, language) if self._history_furigana else ()
+        ruby = reading_segments(text, parts)
+        if not ruby and self._history_furigana:
+            ruby = japanese_readings(text, language)
         family = font_for_language(language)
         if not ruby:
             return ft.Text(text, size=size, color=color, font_family=family)

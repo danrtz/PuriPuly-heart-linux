@@ -220,6 +220,20 @@ impl LinuxCaptionRenderer {
         height: u32,
         debug_overlay: Option<CaptionDebugOverlay>,
     ) -> Result<RenderedFrame, CaptionRenderError> {
+        let mut blocks = blocks;
+        for block in &mut blocks {
+            for (spans, ruby) in [
+                (&block.readings.primary_readings, &mut block.primary_ruby),
+                (&block.readings.secondary_readings, &mut block.secondary_ruby),
+            ] {
+                if let Some(spans) = spans.as_deref().filter(|s| s.iter().any(|span| span.reading.is_some())) {
+                    *ruby = spans.iter().map(|span| crate::state::RubySegment {
+                        text: span.text.clone(),
+                        reading: span.reading.clone().unwrap_or_default(),
+                    }).collect();
+                }
+            }
+        }
         let input = (blocks.clone(), presentation.clone(), debug_overlay.clone());
         if self.last_blocks.as_ref() == Some(&input) {
             return Ok(self.frame(self.previous.as_ref().unwrap().clone(), debug_overlay));
@@ -396,15 +410,56 @@ impl LinuxCaptionRenderer {
             style_bucket_source_counts: style_bucket_source_counts(&layout),
             ..Default::default()
         };
+        let scale = crate::basic_scroll::SCALE;
+        let turn_ink = std::array::from_fn(|i| {
+            let bounds = &layout.visible_blocks.get(i)?.bounds;
+            Some(((bounds.top_px * scale).floor() as i32, (bounds.bottom_px * scale).ceil() as i32))
+        });
         RenderedFrame {
-            width: layout.surface_width_px,
-            height: layout.surface_height_px,
-            fully_transparent,
-            layout: layout.into(),
-            diagnostics,
             texture: TextureHandle::Pixels(self.pixels.clone()),
-            debug_overlay,
+            output: None,
+            shift: 0.,
+            data: super::FrameData::Direct(super::FrameInfo {
+                width: self.surface.width() as u32,
+                height: self.surface.height() as u32,
+                fully_transparent,
+                layout: layout.into(),
+                diagnostics,
+                ink: (0, 0),
+                column_source_top: None,
+                required_ink_rows: 0,
+                canonical_exception: false,
+                turn_ink,
+                debug_overlay,
+            }),
         }
+    }
+
+    pub(super) fn compose(&self, source: &super::ScrollSource, shifts: [f64; 2], opacity: [f32; 2]) -> Result<TextureHandle, CaptionRenderError> {
+        if shifts == [0.; 2] && opacity == [1.; 2] {
+            return Ok(TextureHandle::Pixels(self.pixels.clone()));
+        }
+        let (width, height) = (self.surface.width(), self.surface.height());
+        let mut output = ImageSurface::create(Format::ARgb32, width, height).map_err(draw_error)?;
+        let context = Context::new(&output).map_err(draw_error)?;
+        let scale = crate::basic_scroll::SCALE as f64;
+        let boundary = match (source.turn_ink(0), source.turn_ink(1)) {
+            (Some(first), Some(second)) => ((first.1 + second.0) as f64 / (2. * scale)).round(),
+            _ => height as f64,
+        };
+        for (i, (top, bottom)) in [(0., boundary), (boundary, height as f64)].into_iter().enumerate() {
+            if top >= bottom || opacity[i] <= 0. { continue; }
+            context.save().map_err(draw_error)?;
+            context.translate(0., shifts[i] / scale);
+            context.rectangle(0., top, width as f64, bottom - top);
+            context.clip();
+            context.set_source_surface(&self.surface, 0., 0.).map_err(draw_error)?;
+            context.paint_with_alpha(opacity[i] as f64).map_err(draw_error)?;
+            context.restore().map_err(draw_error)?;
+        }
+        drop(context);
+        let pixels = output.data().map_err(draw_error)?.to_vec();
+        Ok(TextureHandle::Pixels(Arc::new(pixels)))
     }
 }
 
@@ -478,6 +533,8 @@ fn resolved_lines(
             result.push(ResolvedLineLayout {
                 text: text.get(start..end).unwrap_or("").into(),
                 role,
+                retained: None,
+                local_origin: (0., 0.),
                 style_key: key,
                 style: TextStyleDescriptor::from_parts(
                     family,

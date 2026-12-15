@@ -39,7 +39,7 @@ from puripuly_heart.core.stt.backend import (
     STTTextContribution,
 )
 from puripuly_heart.core.stt.scoped_engine import ScopedRecognitionEngine
-from puripuly_heart.core.vad.gating import SpeechEnd, SpeechStart
+from puripuly_heart.core.vad.gating import SpeechChunk, SpeechEnd, SpeechStart
 from puripuly_heart.domain.events import (
     STTFinalEvent,
     STTSessionState,
@@ -54,11 +54,11 @@ from tests.core.test_self_translation_low_latency import (
     FakeLLMProvider,
     RecordingOverlaySink,
 )
-from tests.core.test_translation_owner_branch_coverage import (
-    _make_runtime_logging_capture,
-    _runtime_log_messages,
-)
 from tests.helpers.fakes import FakeSender, RecordingOscQueue
+from tests.helpers.runtime_log_capture import (
+    make_runtime_logging_capture,
+    runtime_log_messages,
+)
 from tests.helpers.translation_owners import (
     compose_translation_test_harness,
 )
@@ -315,28 +315,221 @@ async def test_self_provider_reset_cancels_speech_without_erasing_manual_or_peer
 
 
 @pytest.mark.asyncio
-async def test_independent_self_final_in_low_latency_mode_keeps_origin_without_local_turn() -> None:
+@pytest.mark.parametrize("rolling", [False, True])
+async def test_gemini_self_merges_native_finals_without_assigning_a_local_turn(rolling) -> None:
+    osc = RecordingOscQueue()
+    harness = compose_translation_test_harness(
+        stt=None, llm=None, osc=osc, low_latency_mode=True, low_latency_finalize_wait_ms=30
+    )
+    stream = RecognitionStreamIdentity(
+        "self",
+        1,
+        2,
+        "epoch",
+        ("rolling_free" if rolling else "gemini_transcribe",),
+        recognizer_id="gemini_transcribe" if rolling else None,
+    )
+    units = [
+        STTRecognitionUnit(RecognitionUnitIdentity(stream, uuid4(), index), part)
+        for index, part in enumerate(("날 사랑해", " ? 그렇지", " 그렇지", "."), 1)
+    ]
+    closed = {}
+    project = harness.translation_turns.on_draft_updated
+
+    async def observe(snapshot, request):
+        await project(snapshot, request)
+        if snapshot.source_closed:
+            closed[snapshot.utterance_id] = request.transcript
+
+    harness.translation_turns.on_draft_updated = observe
+    owner = harness.self_owner
+    chunk = np.ones(512, dtype=np.float32)
+    first, second = uuid4(), uuid4()
+    try:
+        await harness.start()
+        await owner.handle_vad_event(SpeechStart(first, chunk, chunk))
+        await owner.handle_recognition_unit(units[0])
+        await owner.merge_buffer.finalize_wait_task
+        assert not closed
+        await owner.handle_vad_event(SpeechEnd(first))
+        await owner.handle_vad_event(SpeechStart(second, chunk, chunk))
+        for _ in range(3):
+            await owner.handle_vad_event(SpeechChunk(second, chunk))
+        await owner.merge_buffer.finalize_wait_task
+        assert not closed
+        await owner.handle_recognition_unit(units[1])
+        await owner.handle_vad_event(SpeechEnd(second))
+        for unit in units[2:]:
+            await owner.handle_recognition_unit(unit)
+        await asyncio.wait_for(harness.translation_turns.wait_for_idle(), 1.0)
+        (merged,) = closed.values()
+        assert merged.text == "날 사랑해? 그렇지 그렇지."
+        assert merged.utterance_id not in (first, second)
+        assert [
+            (origin.identity, merged.text[origin.text_start : origin.text_end])
+            for origin in merged.recognition_origins
+        ] == [
+            (units[0].identity, "날 사랑해"),
+            (units[1].identity, "? 그렇지"),
+            (units[2].identity, " 그렇지"),
+            (units[3].identity, "."),
+        ]
+        assert [message.text for message in osc.messages] == [merged.text]
+    finally:
+        await harness.stop()
+
+
+@pytest.mark.asyncio
+async def test_overlapping_gemini_deadlines_do_not_clear_the_successor() -> None:
+    osc = RecordingOscQueue()
+    harness = compose_translation_test_harness(
+        stt=None, llm=None, osc=osc, low_latency_mode=True, low_latency_finalize_wait_ms=400
+    )
+    owner = harness.self_owner
+    stream = RecognitionStreamIdentity("self", 1, 2, "epoch", ("gemini_transcribe",))
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    project = harness.translation_turns.on_draft_updated
+
+    async def hold(snapshot, request):
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+        await project(snapshot, request)
+
+    try:
+        await harness.start()
+        await owner.handle_recognition_unit(
+            STTRecognitionUnit(RecognitionUnitIdentity(stream, uuid4(), 1), "first")
+        )
+        first = owner.merge_buffer
+        harness.translation_turns.on_draft_updated = hold
+        closing = asyncio.create_task(owner._commit_merge(first))
+        await asyncio.wait_for(entered.wait(), 1)
+        await owner._commit_merge(first)
+        for i, text in enumerate(("café", "noir ", "(", "gain ", ".5)"), 2):
+            await owner.handle_recognition_unit(
+                STTRecognitionUnit(RecognitionUnitIdentity(stream, uuid4(), i), text)
+            )
+        release.set()
+        await closing
+        await asyncio.wait_for(harness.translation_turns.wait_for_idle(), 2)
+        assert [message.text for message in osc.messages] == ["first", "café noir (gain .5)"]
+    finally:
+        release.set()
+        await harness.stop()
+
+
+@pytest.mark.asyncio
+async def test_gemini_without_local_onset_keeps_word_boundary_and_bounds_the_draft() -> None:
+    osc = RecordingOscQueue()
     harness = compose_translation_test_harness(
         stt=None,
         llm=None,
-        osc=RecordingOscQueue(),
+        osc=osc,
         low_latency_mode=True,
+        low_latency_awaiting_vad_timeout_s=0.05,
+        low_latency_finalize_wait_ms=400,
     )
     stream = RecognitionStreamIdentity("self", 1, 2, "epoch", ("gemini_transcribe",))
-    unit = STTRecognitionUnit(RecognitionUnitIdentity(stream, uuid4(), 1), "early final")
     try:
         await harness.start()
-        await harness.self_owner.handle_recognition_unit(unit)
-        await harness.translation_turns.wait_for_idle()
+        for i, text in enumerate(("네", "맞아요", ". 지금 ", "출발하세요 ", "?"), 1):
+            await harness.self_owner.handle_recognition_unit(
+                STTRecognitionUnit(RecognitionUnitIdentity(stream, uuid4(), i), text)
+            )
+        await asyncio.wait_for(harness.translation_turns.wait_for_idle(), 0.3)
+        assert [message.text for message in osc.messages] == ["네 맞아요. 지금 출발하세요?"]
+    finally:
+        await harness.stop()
 
-        finals = []
-        while not harness.ui_events.empty():
-            event = harness.ui_events.get_nowait()
-            if event.channel == "self" and event.type is UIEventType.TRANSCRIPT_FINAL:
-                finals.append(event.payload)
-        assert [transcript.text for transcript in finals] == ["early final"]
-        assert finals[0].recognition_origins[0].identity == unit.identity
-        assert harness.self_owner.merge_buffer is None
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["Use", "Use "])
+async def test_gemini_continuous_speech_bounds_wait_without_losing_later_finals(first) -> None:
+    osc = RecordingOscQueue()
+    harness = compose_translation_test_harness(
+        stt=None,
+        llm=None,
+        osc=osc,
+        low_latency_mode=True,
+        low_latency_awaiting_vad_timeout_s=0.05,
+        low_latency_finalize_wait_ms=10,
+    )
+    owner = harness.self_owner
+    stream = RecognitionStreamIdentity("self", 1, 2, "epoch", ("gemini_transcribe",))
+    segment_id = uuid4()
+    frame = np.ones(512, dtype=np.float32)
+    try:
+        await harness.start()
+        await owner.handle_vad_event(SpeechStart(segment_id, frame[:0], frame))
+        for i, text in enumerate((first, ".NET", " 3.14"), 1):
+            await owner.handle_recognition_unit(
+                STTRecognitionUnit(RecognitionUnitIdentity(stream, uuid4(), i), text)
+            )
+        await asyncio.wait_for(harness.translation_turns.wait_for_idle(), 1.0)
+        assert [message.text for message in osc.messages] == ["Use .NET 3.14"]
+        await owner.handle_recognition_unit(
+            STTRecognitionUnit(RecognitionUnitIdentity(stream, uuid4(), 4), "?그렇지")
+        )
+        await owner.handle_vad_event(SpeechEnd(segment_id))
+        await asyncio.wait_for(harness.translation_turns.wait_for_idle(), 1.0)
+        assert [message.text for message in osc.messages] == ["Use .NET 3.14", "그렇지"]
+    finally:
+        await harness.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("low_latency", [True, False])
+async def test_gemini_self_cleans_only_orphan_marks_after_publication(low_latency) -> None:
+    osc = RecordingOscQueue()
+    harness = compose_translation_test_harness(
+        stt=None, llm=None, osc=osc, low_latency_mode=low_latency, low_latency_finalize_wait_ms=0
+    )
+    stream = RecognitionStreamIdentity("self", 1, 2, "epoch", ("gemini_transcribe",))
+    try:
+        await harness.start()
+        parts = ("날 사랑해", "? !", "? ! 그렇지", ". 아니요.", ".NET", "3.14")
+        for i, part in enumerate(parts, 1):
+            await harness.self_owner.handle_recognition_unit(
+                STTRecognitionUnit(RecognitionUnitIdentity(stream, uuid4(), i), part)
+            )
+            await harness.translation_turns.wait_for_idle()
+        assert [message.text for message in osc.messages] == [
+            "날 사랑해",
+            "그렇지",
+            "아니요.",
+            ".NET",
+            "3.14",
+        ]
+    finally:
+        await harness.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"provider_epoch_id": "next"},
+        {"activation_generation": 2},
+        {"capture_epoch": 3},
+        {"settings_scope": ("gemini_transcribe", "changed")},
+    ],
+)
+async def test_gemini_self_does_not_join_across_stream_boundaries(change) -> None:
+    osc = RecordingOscQueue()
+    harness = compose_translation_test_harness(
+        stt=None, llm=None, osc=osc, low_latency_mode=True, low_latency_finalize_wait_ms=30
+    )
+    stream = RecognitionStreamIdentity("self", 1, 2, "epoch", ("gemini_transcribe",))
+    try:
+        await harness.start()
+        for source, text in ((stream, "first"), (replace(stream, **change), ". second")):
+            await harness.self_owner.handle_recognition_unit(
+                STTRecognitionUnit(RecognitionUnitIdentity(source, uuid4(), 1), text)
+            )
+        await asyncio.wait_for(harness.translation_turns.wait_for_idle(), 1.0)
+        assert [message.text for message in osc.messages] == ["first", "second"]
     finally:
         await harness.stop()
 
@@ -753,13 +946,20 @@ async def test_scoped_request_keeps_suffix_after_early_publication() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("channel", ["self", "peer"])
+@pytest.mark.parametrize(
+    ("channel", "wait_ms", "endpoint"),
+    [
+        ("self", 0, "chatbox_send"),
+        ("self", 400, "chatbox_final_accepted"),
+        ("peer", 400, "overlay_applied"),
+    ],
+)
 @pytest.mark.parametrize("speech_at", [8.0, None])
 async def test_native_latency_uses_frozen_anchor_without_waiting_for_local_end(
-    channel: Literal["self", "peer"], speech_at: float | None
+    channel: Literal["self", "peer"], wait_ms: int, endpoint: str, speech_at: float | None
 ) -> None:
     clock = FakeClock(_now=10.0)
-    logging, log_stream = _make_runtime_logging_capture()
+    logging, log_stream = make_runtime_logging_capture()
     sender = FakeSender()
     paginator = ChatboxPaginator(sender=sender, clock=clock)
     overlay = OverlayPresenter(calibration=OverlayCalibration(), clock=clock)
@@ -773,6 +973,7 @@ async def test_native_latency_uses_frozen_anchor_without_waiting_for_local_end(
         runtime_logging=logging,
         peer_translation_enabled=True,
         low_latency_mode=True,
+        low_latency_finalize_wait_ms=wait_ms,
     )
     paginator.stage_recorder = harness.translation_diagnostics.record_chatbox_stage
     stream = RecognitionStreamIdentity(channel, 1, 0, "epoch", ("gemini_transcribe",))
@@ -788,7 +989,7 @@ async def test_native_latency_uses_frozen_anchor_without_waiting_for_local_end(
         await owner.handle_recognition_unit(unit)
         await asyncio.wait_for(llm.started.wait(), timeout=1.0)
         assert not any(
-            "[Basic][Latency]" in message for message in _runtime_log_messages(log_stream)
+            "[Basic][Latency]" in message for message in runtime_log_messages(log_stream)
         )
         clock.advance(1.0)
         llm.release.set()
@@ -798,16 +999,14 @@ async def test_native_latency_uses_frozen_anchor_without_waiting_for_local_end(
         await asyncio.wait_for(harness.output_runtime.wait_for_peer_output_idle(), timeout=1.0)
         if channel == "self":
             assert sender.sent == ["source (translated)"]
-            endpoint = "chatbox_send"
         else:
             assert sender.sent == []
             assert [
                 (block.primary_text, block.secondary_text) for block in overlay.snapshot().blocks
             ] == [("translated", "source")]
-            endpoint = "overlay_applied"
         summaries = [
             dict(field.split("=", 1) for field in message.split()[1:])
-            for message in _runtime_log_messages(log_stream)
+            for message in runtime_log_messages(log_stream)
             if message.startswith("[Basic][Latency]")
         ]
         expected = (
@@ -835,7 +1034,7 @@ async def test_native_latency_uses_frozen_anchor_without_waiting_for_local_end(
 @pytest.mark.parametrize("scoped", [False, True])
 async def test_late_speech_end_measures_already_committed_translation(scoped: bool) -> None:
     clock = FakeClock(_now=10.0)
-    logging, stream = _make_runtime_logging_capture()
+    logging, stream = make_runtime_logging_capture()
     sender = FakeSender()
     paginator = ChatboxPaginator(sender=sender, clock=clock, max_chars=24)
     harness = compose_translation_test_harness(
@@ -906,12 +1105,12 @@ async def test_late_speech_end_measures_already_committed_translation(scoped: bo
             assert sender.sent[-2:] == ["hello (translated)", "world (translated)"]
         summaries = [
             message
-            for message in _runtime_log_messages(stream)
+            for message in runtime_log_messages(stream)
             if message.startswith("[Basic][Latency]")
         ]
         assert len(summaries) == (2 if scoped else 1)
         assert all("last_speech_to_chatbox_send_ms=3500" in summary for summary in summaries)
-        assert not any("[Metric]" in message for message in _runtime_log_messages(stream))
+        assert not any("[Metric]" in message for message in runtime_log_messages(stream))
         assert not harness.translation_diagnostics.snapshot().timeline_keys
     finally:
         await harness.stop()
@@ -1298,11 +1497,11 @@ async def test_local_scoped_final_preserves_capture_timing_through_preview_accep
     monkeypatch, tmp_path
 ) -> None:
     clock = FakeClock(_now=12.0)
-    logging, log_stream = _make_runtime_logging_capture()
+    logging, log_stream = make_runtime_logging_capture()
     sender = FakeSender()
     paginator = ChatboxPaginator(sender=sender, clock=clock)
     settings = AudioSegmentSettingsSnapshot(
-        provider_id="local_granite",
+        provider_id="local_cohere_nano",
         provider_signature=("synthetic-local",),
         runtime_signature=("synthetic-local",),
         source_mode="manual",
@@ -1406,7 +1605,7 @@ async def test_local_scoped_final_preserves_capture_timing_through_preview_accep
         await asyncio.wait_for(preview_ready.wait(), timeout=1.0)
         assert sender.sent == ["captured source (translated)"]
         assert not any(
-            message.startswith("[Basic][Latency]") for message in _runtime_log_messages(log_stream)
+            message.startswith("[Basic][Latency]") for message in runtime_log_messages(log_stream)
         )
         clock.advance(2.0)
         harness.self_owner._cancel_finalize_wait(buffer)
@@ -1414,7 +1613,7 @@ async def test_local_scoped_final_preserves_capture_timing_through_preview_accep
         await asyncio.wait_for(harness.translation_turns.wait_for_idle(), timeout=1.0)
         summaries = [
             message
-            for message in _runtime_log_messages(log_stream)
+            for message in runtime_log_messages(log_stream)
             if message.startswith("[Basic][Latency]")
         ]
         assert len(summaries) == 1

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from puripuly_heart.app.ports.desktop_overlay import DesktopOverlayRuntimeEffectsPort
 from puripuly_heart.app.ports.overlay_calibration import (
@@ -47,6 +47,7 @@ from puripuly_heart.app.wiring.wiring_stt_factory import (
     build_self_stt_runtime_signature_from_vnext,
 )
 from puripuly_heart.app.wiring.wiring_translation_runtime_configuration import (
+    build_translation_runtime_config,
     replace_translation_runtime_settings,
 )
 from puripuly_heart.config.prompts import resolve_system_prompt
@@ -54,15 +55,18 @@ from puripuly_heart.config.provider_values import LLMProviderName
 from puripuly_heart.config.resolved import OVERLAY_TARGET_DESKTOP
 from puripuly_heart.config.settings_vnext.schema import AppSettingsVNext
 from puripuly_heart.config.translation_values import (
+    GEMINI_LIVE_TRANSLATE_VOICE_ROUTE,
     MANAGED_GEMMA_MODELS,
     TranslationModel,
     provider_llm_for_translation,
 )
+from puripuly_heart.config.voice_routing import uses_direct_voice
 from puripuly_heart.core.local_asr.local_asr_provisioning import LocalASRProvisioningPort
 from puripuly_heart.core.orchestrator.configuration import (
     TranslationRuntimeConfigChange,
 )
 from puripuly_heart.core.runtime.self_capture import SelfCaptureSessionOwner
+from puripuly_heart.core.stt.scoped_engine import ScopedRecognitionEngine
 
 from .settings_projection import SettingsProjectionOwner
 
@@ -71,6 +75,7 @@ from .settings_projection import SettingsProjectionOwner
 class SettingsRuntimeEffectsState:
     audio_test_signature: object | None = None
     priority: ProcessPriorityPort | None = None
+    preset_language_cleanup: set[str] = field(default_factory=set)
 
 
 def managed_gemma_prefix_refresh_required(
@@ -130,6 +135,7 @@ class SettingsRuntimeEffectsAdapter:
         replace_self_stt: Callable[[bool], Awaitable[None]],
         rebuild_managed_gemma: Callable[[], Awaitable[bool]],
         sync_photo: Callable[[], Awaitable[None]],
+        sync_voice_authority: Callable[[], None] | None = None,
     ) -> None:
         self._state = state
         self._settings = settings
@@ -154,6 +160,7 @@ class SettingsRuntimeEffectsAdapter:
         self._clear_local_pending = clear_local_pending
         self._replace_self_stt = replace_self_stt
         self._rebuild_managed_gemma = rebuild_managed_gemma
+        self._sync_voice_authority = sync_voice_authority
         self._sync_photo = sync_photo
 
     async def preserve_before_replace(self, settings: AppSettingsVNext) -> AppSettingsVNext:
@@ -410,28 +417,73 @@ class SettingsRuntimeEffectsAdapter:
     def sync_stt_signatures(self, settings: AppSettingsVNext) -> None:
         self._sync_stt_signatures(settings)
 
+    def preset_configuration_converged(self, settings: AppSettingsVNext) -> bool:
+        owner = self._pipeline.translation_runtime_configuration
+        if owner is None or self._state.preset_language_cleanup:
+            return False
+        current = owner.snapshot().value
+        return current == build_translation_runtime_config(
+            project_translation_runtime_settings_from_vnext(self._canonical_settings(settings)),
+            current=current,
+        )
+
+    async def apply_preset_configuration(self, settings: AppSettingsVNext) -> None:
+        owner = self._pipeline.translation_runtime_configuration
+        if owner is None:
+            return
+        current = owner.snapshot().value
+        next_config = build_translation_runtime_config(
+            project_translation_runtime_settings_from_vnext(self._canonical_settings(settings)),
+            current=current,
+        )
+        pending = self._state.preset_language_cleanup
+        if next_config != current:
+            change = owner.replace(next_config)
+            if change.self_language_changed:
+                pending.add("self")
+            if change.peer_language_changed:
+                pending.add("peer")
+        for channel in ("self", "peer"):
+            if channel in pending:
+                await self._clear_language_runtime_state(channel, strict_runtime_errors=True)
+                pending.remove(channel)
+
     def _self_runtime_converged(self, settings: AppSettingsVNext) -> bool | None:
         capture_provider = getattr(self, "_self_capture", None)
         capture = capture_provider() if callable(capture_provider) else None
         if capture is None:
             return None
         expected = build_self_capture_session_config_from_vnext(self._canonical_settings(settings))
-        if not capture.snapshot.desired_active:
-            runtime = getattr(self._pipeline, "local_asr_runtime", None)
-            channel = runtime.snapshot.channel_for("self") if runtime is not None else None
+        snapshot = capture.snapshot
+        if expected.provider_id == GEMINI_LIVE_TRANSLATE_VOICE_ROUTE:
+            if not snapshot.desired_active:
+                return None
+            return bool(
+                snapshot.effective_active
+                and snapshot.provider_id == expected.provider_id
+                and snapshot.runtime_signature == expected.runtime_signature
+                and snapshot.failure_reason is None
+            )
+        runtime = getattr(self._pipeline, "local_asr_runtime", None)
+        channel = runtime.snapshot.channel_for("self") if runtime is not None else None
+        if not snapshot.desired_active:
+            attached = runtime.current_provider("self") if runtime is not None else None
+            if (
+                isinstance(attached, ScopedRecognitionEngine)
+                and attached.is_live
+                and attached.scoped_settings_scope != expected.provider_configuration_scope
+            ):
+                return False
             return (
                 False
                 if (
-                    capture.snapshot.failure_reason is not None
+                    snapshot.failure_reason is not None
                     and (channel is None or channel.provider_id != expected.provider_id)
                 )
                 else None
             )
-        local_asr_runtime = getattr(self._pipeline, "local_asr_runtime", None)
-        if local_asr_runtime is None:
+        if channel is None:
             return False
-        snapshot = capture.snapshot
-        channel = local_asr_runtime.snapshot.channel_for("self")
         provider_status = getattr(snapshot.provider_status, "value", snapshot.provider_status)
         return bool(
             channel.provider_id == expected.provider_id
@@ -453,6 +505,8 @@ class SettingsRuntimeEffectsAdapter:
         capture_convergence = owner.capture_runtime_convergence(config, state)
         if capture_convergence is not True:
             return capture_convergence
+        if config.provider_id == GEMINI_LIVE_TRANSLATE_VOICE_ROUTE:
+            return True
         local_asr_runtime = self._pipeline.local_asr_runtime
         if local_asr_runtime is None:
             return False
@@ -469,22 +523,33 @@ class SettingsRuntimeEffectsAdapter:
         local_asr_runtime = self._pipeline.local_asr_runtime
         llm_runtime = self._pipeline.llm_runtime
         self_capture = self._self_capture()
+        self_direct = uses_direct_voice(settings, "self")
+        peer_direct = uses_direct_voice(settings, "peer")
+        self_desired = self_capture is not None and self_capture.snapshot.desired_active
+        peer_desired = self._peer.owner.desired_active(self._peer.state_for(None))
         return SettingsRuntimeState(
             runtime_available=(local_asr_runtime is not None and llm_runtime is not None),
-            self_stt_desired=bool(
-                self_capture is not None and self_capture.snapshot.desired_active
-            ),
+            self_stt_desired=self_desired,
             self_stt_available=(
-                local_asr_runtime is not None
+                (self_capture is not None and self_capture.snapshot.effective_active)
+                if self_direct
+                else local_asr_runtime is not None
                 and local_asr_runtime.snapshot.channel_for("self").provider_id is not None
             ),
-            peer_stt_desired=self._peer.owner.desired_active(self._peer.state_for(None)),
+            peer_stt_desired=peer_desired,
             peer_stt_available=(
-                local_asr_runtime is not None
+                self._peer.owner.effective_enabled(self._peer.state_for(None))
+                if peer_direct
+                else local_asr_runtime is not None
                 and local_asr_runtime.snapshot.channel_for("peer").provider_id is not None
             ),
             qwen_llm_desired=(
-                settings.intent.translation.model != TranslationModel.CUSTOM_HTTP.value
+                (
+                    not (self_direct or peer_direct)
+                    or (self_desired and not self_direct)
+                    or (peer_desired and not peer_direct)
+                )
+                and settings.intent.translation.model != TranslationModel.CUSTOM_HTTP.value
                 and provider_llm_for_translation(
                     settings.intent.translation.model,
                     settings.intent.translation.connection,
@@ -507,6 +572,8 @@ class SettingsRuntimeEffectsAdapter:
             await self._state.priority.set_enabled(settings.intent.performance.high_priority)
         elif settings.intent.performance.high_priority:
             raise RuntimeError("The priority controller is unavailable")
+        if self._sync_voice_authority is not None:
+            self._sync_voice_authority()
         if (
             transition.previous_settings is None
             or transition.previous_settings.intent.photo != settings.intent.photo
@@ -524,7 +591,7 @@ class SettingsRuntimeEffectsAdapter:
             self._clipboard.strict_runtime_errors = previous_strict_runtime_errors
         await self._provisioning.inspect_cpu()
         await self._provisioning.inspect_gpu(
-            explicit_intent=self._gpu.state_provider().selected_provider_requires_model,
+            explicit_intent=bool(self._gpu.state_provider().selected_model_ids),
         )
         self._clear_local_pending()
 
@@ -644,6 +711,8 @@ class SettingsRuntimeEffectsAdapter:
         if should_restart_stt:
             smooth_local = bool(
                 transition.previous_settings is not None
+                and not uses_direct_voice(transition.previous_settings, "self")
+                and not uses_direct_voice(canonical, "self")
                 and build_self_capture_vad_signature_from_vnext(
                     self._canonical_settings(transition.previous_settings)
                 )
@@ -657,7 +726,7 @@ class SettingsRuntimeEffectsAdapter:
             )
 
         self._sync_stt_signatures(settings)
-        if transition.source_language_changed:
+        if transition.source_language_changed and not uses_direct_voice(canonical, "self"):
             selected = build_self_capture_session_config_from_vnext(canonical)
             self._asr_diagnostics.selection_applied(
                 channel="self",
@@ -668,6 +737,7 @@ class SettingsRuntimeEffectsAdapter:
         if (
             transition.effective_peer_source_changed
             and next_peer_activation_requested
+            and not uses_direct_voice(canonical, "peer")
             and self._pipeline.peer_translation_channel is not None
         ):
             selected_peer = build_peer_capture_session_config_from_vnext(canonical)
@@ -688,6 +758,14 @@ class SettingsRuntimeEffectsAdapter:
             or transition.peer_source_language_changed
             or transition.peer_target_language_changed
             or transition.peer_source_mode_changed
+            or (
+                transition.previous_settings is not None
+                and any(
+                    uses_direct_voice(transition.previous_settings, channel)
+                    != uses_direct_voice(canonical, channel)
+                    for channel in ("self", "peer")
+                )
+            )
         ):
             self._projection.render(
                 settings,

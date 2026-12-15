@@ -781,7 +781,7 @@ async def open_hidden_view(
     dev_source_root: Path | None = None,
     caption_layer_fd: int | None = None,
 ) -> tuple[asyncio.subprocess.Process, str | None]:
-    if dev_source_root is None:
+    if dev_source_root is None or os.name != "nt":
         import flet_desktop
 
         require_flet_desktop_hooks(flet_desktop)

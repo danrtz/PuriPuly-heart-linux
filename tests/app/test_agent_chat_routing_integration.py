@@ -17,8 +17,8 @@ from puripuly_heart.app.services.agent_chat.owner import AgentChatOwner
 from puripuly_heart.ui.i18n import available_locales, t_for_locale
 from tests.app.test_agent_chat import Records, Responses, Tokens, answer, context_of, tool
 from tests.app.test_agent_chat_control_execution import ExecutionControl
-from tests.app.test_agent_chat_routing import decision
 from tests.app.test_agent_chat_tools import catalog as catalog
+from tests.helpers.agent_chat import decision
 
 
 class RoutedResponses(Responses):
@@ -31,6 +31,12 @@ class RoutedResponses(Responses):
         if isinstance(self.routing, Exception):
             raise self.routing
         return self.routing
+
+
+class RetainingResponses(RoutedResponses):
+    async def respond(self, **request):
+        self.requests.append(request)
+        yield {"type": "completed", "response": answer()}
 
 
 def owner_for(transport, records=None, **kwargs):
@@ -173,6 +179,68 @@ async def test_effective_effort_history_survives_social_and_tool_continuations()
             "Inspect output.",
             "Inspect settings.",
         ]
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["work", "unclear"])
+async def test_retained_responder_inputs_cannot_change_later_conversation(route):
+    transport = RetainingResponses(decision("work", "medium"))
+    owner = owner_for(transport)
+    await owner.start()
+    try:
+        await owner.send("Check caption output.")
+        transport.routing = decision("social")
+        await owner.send("Thanks!")
+        social = transport.requests[-1]["input"]
+        social[0]["content"] = "Not the original question."
+        social.clear()
+
+        transport.routing = decision(route)
+        await owner.send("Check the settings.")
+        work = transport.requests[-1]["input"]
+        old_reply = next(item for item in work if item.get("type") == "message")
+        old_reply["content"][0]["text"] = "Not the original answer."
+        work[0]["reasoning"]["effort"] = "low"
+        work.clear()
+
+        assert (await owner.send("Double-check.")).status == "completed"
+        current = transport.requests[-1]["input"]
+        assert current[0]["reasoning"]["effort"] == "medium"
+        first_question = {"role": "user", "content": "Check caption output."}
+        assert first_question in current
+        first_reply = next(item for item in current if item.get("type") == "message")
+        assert first_reply == answer()["output"][0]
+        transport.routing = decision("social")
+        await owner.send("Thanks again.")
+        assert transport.requests[-1]["input"][0] == first_question
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_social_request_detaches_shared_text_without_breaking_its_alias():
+    class AnnotatedText(str):
+        pass
+
+    transport = RetainingResponses(decision("social"))
+    owner = owner_for(transport)
+    question = AnnotatedText("Thanks!")
+    question.notes = []
+    await owner.start()
+    try:
+        await owner.send(question)
+        await owner.send(question)
+        first, second = (request["input"] for request in transport.requests)
+        old_text = first[0]["content"]
+        text = second[0]["content"]
+        assert text is second[-1]["content"]
+        text.notes.append("local to the request")
+        owner.new_conversation()
+        assert not old_text.notes and not question.notes
+        assert not owner.snapshot.messages[0].text.notes
+        assert second[-1]["content"].notes == ["local to the request"]
     finally:
         await owner.close()
 
@@ -643,12 +711,51 @@ async def test_notice_continuation_preserves_the_selected_work_effort(effort):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status, code", [(429, "service_busy"), (503, "service_shutdown")])
+async def test_response_capacity_failure_gives_service_guidance_and_allows_a_new_turn(status, code):
+    seen = []
+    responses = 0
+    transport = AgentRelayTransport(
+        "http://127.0.0.1:8788/v1/respond", Tokens(), allow_loopback_http=True
+    )
+
+    def handle(request):
+        nonlocal responses
+        seen.append(request.url.path)
+        if request.url.path == "/v1/classify":
+            return httpx.Response(200, json=decision("work", "high"))
+        responses += 1
+        if responses == 1:
+            return httpx.Response(status, json={"error": {"code": code}})
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content="data: " + json.dumps({"type": "completed", "response": answer()}) + "\n\n",
+        )
+
+    transport._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    owner = owner_for(transport)
+    await owner.start()
+    try:
+        failed = await owner.send("Inspect the app setup.")
+        assert failed.status == "service_unavailable"
+        assert failed.text == t_for_locale("ko", f"agent_chat.{code}")
+        assert not owner._allowance_exhausted
+        assert seen == ["/v1/classify", "/v1/respond"]
+        assert (await owner.send("Please try again.")).status == "completed"
+        assert seen == ["/v1/classify", "/v1/respond", "/v1/classify", "/v1/respond"]
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "code",
     [
         "service_authentication_failed",
         "service_allowance_exhausted",
         "service_shutdown",
+        "request_rejected",
         "unsupported_protocol",
     ],
 )
@@ -661,10 +768,13 @@ async def test_service_terminal_transport_outcomes_never_fall_back_to_model(code
     def handle(request):
         seen.append(request)
         return httpx.Response(
-            400 if code == "unsupported_protocol" else 503,
+            400 if code in {"unsupported_protocol", "request_rejected"} else 503,
             json={
                 "error": {
-                    "code": "unsupported_agent_protocol" if code == "unsupported_protocol" else code
+                    "code": {
+                        "unsupported_protocol": "unsupported_agent_protocol",
+                        "request_rejected": "invalid_request",
+                    }.get(code, code)
                 }
             },
         )
@@ -690,6 +800,7 @@ async def test_service_terminal_transport_outcomes_never_fall_back_to_model(code
         "service_authentication_failed",
         "service_allowance_exhausted",
         "service_shutdown",
+        "request_rejected",
         "unsupported_protocol",
     ],
 )
@@ -706,12 +817,13 @@ async def test_terminal_classification_retains_request_for_contextual_recovery(c
         seen.append(request)
         if len(seen) == 1:
             return httpx.Response(
-                400 if code == "unsupported_protocol" else 503,
+                400 if code in {"unsupported_protocol", "request_rejected"} else 503,
                 json={
                     "error": {
-                        "code": (
-                            "unsupported_agent_protocol" if code == "unsupported_protocol" else code
-                        )
+                        "code": {
+                            "unsupported_protocol": "unsupported_agent_protocol",
+                            "request_rejected": "invalid_request",
+                        }.get(code, code)
                     }
                 },
             )

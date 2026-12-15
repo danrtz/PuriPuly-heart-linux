@@ -27,6 +27,7 @@ from puripuly_heart.release_evidence.native_distribution import (
     stage_sounddevice_portaudio_runtime,
     validate_target,
 )
+from tests.helpers.native_pe import write_pe
 
 
 def _record_digest(data: bytes) -> str:
@@ -380,7 +381,8 @@ def test_bundle_cli_and_manifest_preserve_required_payload(
     for key in ("archive", "stdlib_archive"):
         record = bundled[key]
         with zipfile.ZipFile(tmp_path / record["path"]) as archive:
-            assert {entry["path"] for entry in record["members"]} == set(archive.namelist())
+            names = archive.namelist()
+            assert [entry["path"] for entry in record["members"]] == names == sorted(names)
         assert (
             inventory[record["path"]]["sha256"]
             == hashlib.sha256((tmp_path / record["path"]).read_bytes()).hexdigest()
@@ -392,6 +394,82 @@ def test_bundle_cli_and_manifest_preserve_required_payload(
     assert not any("/__pycache__/" in path and "/flet/" in path for path in inventory)
     assert "app/puripuly_heart/data/payload.txt" in inventory
     assert "app/puripuly_heart/data/prompts/system.txt" in inventory
+
+
+def test_release_target_reports_missing_worker_payload_and_voice_binding(tmp_path: Path) -> None:
+    repo = Path(__file__).resolve().parents[2]
+    actions = tmp_path / "app/puripuly_heart/data/voice_input/actions.json"
+    actions.parent.mkdir(parents=True)
+    manifest = json.loads(
+        (repo / "src/puripuly_heart/data/voice_input/actions.json").read_text(encoding="utf-8")
+    )
+    manifest["default_bindings"][0]["binding_url"] = "bindings/touch-default.json"
+    actions.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(FileNotFoundError) as missing:
+        validate_target(
+            tmp_path,
+            repo / "native/windows_host/artifact-layout.json",
+            tmp_path / "soxr.json",
+            tmp_path / "vc-runtime.json",
+        )
+    assert "PuriPulyHeartVoiceInput.exe" in str(missing.value)
+    assert "touch-default.json" in str(missing.value)
+    assert "PuriPulyHeartKanariaASRWorker.exe" in str(missing.value)
+    assert repr(str(tmp_path / "kanaria_asr_worker/onnxruntime.dll")) in str(missing.value)
+
+
+def test_release_target_requires_worker_local_crt_even_with_app_root_copies(
+    tmp_path: Path,
+) -> None:
+    repo = Path(__file__).resolve().parents[2]
+    write_pe(tmp_path / "msvcp140_1.dll")
+    write_pe(tmp_path / "kanaria_asr_worker/onnxruntime.dll", ("MSVCP140_1.dll",))
+    with pytest.raises(FileNotFoundError) as missing:
+        validate_target(
+            tmp_path,
+            repo / "native/windows_host/artifact-layout.json",
+            tmp_path / "soxr.json",
+            tmp_path / "vc-runtime.json",
+        )
+    assert repr(str(tmp_path / "kanaria_asr_worker/msvcp140_1.dll")) in str(missing.value)
+
+
+def test_bundled_voice_input_actions_resolve_for_either_selected_hand(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    staged_compact_archive_runtime: tuple[Path, Path, dict[str, object]],
+) -> None:
+    from puripuly_heart.core.voice_input.process import launch_paths
+    from puripuly_heart.runtime_layout import current_runtime_layout
+
+    layout, bytecode, _ = staged_compact_archive_runtime
+    relative = Path("puripuly_heart/data/voice_input")
+    source = Path(__file__).resolve().parents[2] / "src" / relative
+    shutil.copytree(source, tmp_path / "app" / relative)
+    bundle_runtime(tmp_path, layout, bytecode)
+    monkeypatch.setenv("PURIPULY_HEART_NATIVE_RUNTIME_ROOT", str(tmp_path))
+    monkeypatch.setenv("PURIPULY_HEART_NATIVE_RESOURCE_ROOT", str(tmp_path / "app"))
+    worker, actions = launch_paths(current_runtime_layout())
+    assert worker == tmp_path / "PuriPulyHeartVoiceInput.exe"
+    assert actions == tmp_path / "app" / relative / "actions.json"
+    manifest = json.loads(actions.read_text(encoding="utf-8"))
+    assert {"name": "/actions/voice", "usage": "leftright"} in manifest["action_sets"]
+    action_types = {action["name"]: action["type"] for action in manifest["actions"]}
+    defaults = {
+        entry["controller_type"]: entry["binding_url"] for entry in manifest["default_bindings"]
+    }
+    binding_url = Path(defaults["oculus_touch"])
+    assert not binding_url.anchor and ".." not in binding_url.parts
+    binding = json.loads((actions.parent / binding_url).read_text(encoding="utf-8"))
+    assert binding["controller_type"] == "oculus_touch"
+    sources = {entry["path"]: entry for entry in binding["bindings"]["/actions/voice"]["sources"]}
+    for hand in ("left", "right"):
+        for button in ("trigger", "grip"):
+            source_binding = sources[f"/user/hand/{hand}/input/{button}"]
+            assert source_binding["mode"] == "button"
+            action = source_binding["inputs"]["click"]["output"]
+            assert action == f"/actions/voice/in/{button}"
+            assert action_types[action] == "boolean"
 
 
 def test_bundling_identical_inputs_produces_identical_archives(
@@ -504,6 +582,7 @@ def test_validate_target_requires_the_deployed_python_archive(
         "console_executable",
         "python_executable",
         "overlay_executable",
+        "voice_input_executable",
         "asr_worker_executable",
         "openvr_dll",
     ):
@@ -514,7 +593,20 @@ def test_validate_target_requires_the_deployed_python_archive(
             tmp_path,
             layout_path,
             tmp_path / "soxr.json",
+            tmp_path / "vc-runtime.json",
         )
+
+
+def test_dependency_index_verification_observes_new_shadowing_package(
+    tmp_path: Path, staged_compact_bundled_runtime: tuple[Path, Path, dict[str, object]]
+) -> None:
+    dependencies = tmp_path / "site-packages"
+    archive = tmp_path / "app/python.zip"
+    members = _archive_members(archive, dependency_root=dependencies)
+    assert "_native_dependencies/masked.pyc" in members
+    (dependencies / "masked/__init__.py").write_text("VALUE = 42\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="differs from filesystem import precedence"):
+        _archive_members(archive, dependency_root=dependencies)
 
 
 @pytest.mark.parametrize(

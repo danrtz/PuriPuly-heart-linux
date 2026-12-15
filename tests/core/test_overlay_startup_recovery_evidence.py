@@ -396,7 +396,12 @@ async def test_renderer_envelope_feeds_manager_eligibility() -> None:
         log_level="INFO",
         locale="en",
     )
-    renderer = desktop_overlay.DesktopOverlayRenderer(manifest)
+    renderer = desktop_overlay.DesktopOverlayRenderer(
+        manifest,
+        window=desktop_overlay.FletDesktopRendererWindow(
+            window_z_order_port=desktop_overlay.NoopWindowZOrderPort()
+        ),
+    )
     envelope = renderer._startup_error_event(  # noqa: SLF001
         excinfo.value.failure_reason,
         startup_error=excinfo.value,

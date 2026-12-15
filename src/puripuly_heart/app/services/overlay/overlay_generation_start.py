@@ -18,6 +18,7 @@ from puripuly_heart.core.overlay.process import (
     OverlayProcessManager,
     OverlayProcessRunner,
 )
+from puripuly_heart.core.readings import ReadingService
 from puripuly_heart.core.runtime.overlay import OverlayRuntimeHandle
 
 OverlayGenerationStartStatus = Literal[
@@ -129,6 +130,7 @@ class OverlayGenerationStartOwner:
         default=lambda: secrets.token_urlsafe(16),
         repr=False,
     )
+    reading_service: ReadingService | None = field(default=None, repr=False)
 
     @property
     def owner_name(self) -> str:
@@ -160,6 +162,7 @@ class OverlayGenerationStartOwner:
                     japanese_furigana=request.config.japanese_furigana,
                     task_factory=runtime.create_child_task,
                     translation_enabled=request.translation_enabled,
+                    reading_service=self.reading_service,
                 )
             presenter = cast(OverlayPresenter, runtime.adopt_presenter(presenter))
             await presenter.update_translation_enabled(request.translation_enabled)
@@ -175,6 +178,8 @@ class OverlayGenerationStartOwner:
             bridge = OverlayBridge(
                 session_token=self.session_token_factory(),
                 initial_snapshot=presenter.snapshot(),
+                initial_block_expirations=presenter.snapshot_expirations(),
+                clock=request.clock,
                 overlay_instance_id=overlay_instance_id,
                 diagnostics=diagnostics,
                 desktop_runtime_controls_enabled=request.desktop,
@@ -204,7 +209,9 @@ class OverlayGenerationStartOwner:
             presenter.attach_bridge(bridge)
             latest_snapshot = presenter.snapshot()
             if bridge.snapshot() != latest_snapshot:
-                await bridge.replace_snapshot(latest_snapshot)
+                await bridge.replace_snapshot(
+                    latest_snapshot, block_expirations=presenter.snapshot_expirations()
+                )
             runtime.attach_diagnostics(diagnostics)
             await effects.replace_sink(presenter)
             effects.set_diagnostics(diagnostics)

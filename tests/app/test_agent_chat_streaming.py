@@ -9,7 +9,10 @@ import pytest
 from puripuly_heart.app.adapters.agent_relay_transport import AgentRelayTransport
 from puripuly_heart.app.ports.agent_chat import AGENT_CHAT_PROTOCOL, AgentTransportError
 from puripuly_heart.app.services.agent_chat.owner import AgentChatOwner
-from puripuly_heart.app.services.agent_chat.presentation import completed_sentences
+from puripuly_heart.app.services.agent_chat.presentation import (
+    AgentPresentationBuffer,
+    completed_sentences,
+)
 from tests.app.test_agent_chat import Records, Responses, Tokens, answer, tool
 
 
@@ -193,6 +196,41 @@ def test_sentence_boundaries_preserve_structured_text(text, expected):
     ) == text.replace(" ", "").replace("\n", "")
 
 
+@pytest.mark.parametrize(
+    "steps",
+    [
+        [
+            ("Ready.", ("Ready.",)),
+            ("com", ()),
+            ("?!", ("Ready.com?!",)),
+            ("”", ("Ready.com?!”",)),
+            (" 다음", ("Ready.com?!”",)),
+            ("。", ("Ready.com?!”", "다음。")),
+        ],
+        [
+            ("Try https://example.org!", ()),
+            (")", ()),
+            (" ", ("Try https://example.org!)",)),
+            ("Price $3.", ("Try https://example.org!)",)),
+            (" ", ("Try https://example.org!)", "Price $3.")),
+        ],
+        [
+            ("Use `", ()),
+            ("`a.", ()),
+            ("`", ()),
+            ("`!", ("Use ``a.``!",)),
+        ],
+    ],
+)
+def test_live_sentences_can_change_at_delta_edges(steps):
+    buffer = AgentPresentationBuffer(1, 1)
+    previous = ()
+    for delta, expected in steps:
+        assert buffer.append(delta) == (expected != previous)
+        assert buffer.snapshot.sentences == expected
+        previous = expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("events", "code"),
@@ -291,5 +329,37 @@ async def test_effective_decision_events_expose_safe_route_effort_and_fallback_c
         assert event["route"] == transport.requests[0]["route"]
         assert event["effort"] == transport.requests[0]["effort"]
         assert "PRIVATE" not in json.dumps(event)
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_exhausted_classifiers_continue_to_conservative_reply_on_same_turn():
+    reply = "The caption settings are available."
+    requests = []
+    transport = AgentRelayTransport("https://relay.example/v1/respond", Tokens())
+
+    def handle(request):
+        body = json.loads(request.content)
+        requests.append((request.url.path, body))
+        if request.url.path == "/v1/classify":
+            return httpx.Response(502, json={"error": {"code": "upstream_unavailable"}})
+        event = {"type": "completed", "response": answer(reply)}
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=f"data: {json.dumps(event)}\n\n",
+        )
+
+    transport._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    owner = AgentChatOwner(Records(), transport, localize=str)
+    await owner.start()
+    try:
+        result = await owner.send("Where are the caption settings?")
+        assert (result.status, result.text) == ("completed", reply)
+        (classification_path, classification), (response_path, response) = requests
+        assert (classification_path, response_path) == ("/v1/classify", "/v1/respond")
+        assert response["turn_id"] == classification["turn_id"]
+        assert (response["route"], response["effort"]) == ("unclear", "high")
     finally:
         await owner.close()

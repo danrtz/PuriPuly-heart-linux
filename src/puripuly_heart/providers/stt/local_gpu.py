@@ -10,9 +10,12 @@ import numpy as np
 
 from puripuly_heart.core.audio.format import AudioCaptureSpan, pcm16le_bytes_to_float32
 from puripuly_heart.core.audio.ownership import SegmentTerminalOutcome
+from puripuly_heart.core.local_asr.local_stt_assets import LOCAL_QWEN_GPU_MODEL_ID
+from puripuly_heart.core.local_asr.local_stt_catalog import LOCAL_GPU_PROVIDER_BY_MODEL
 from puripuly_heart.core.runtime.gpu_asr import (
     GpuASRChannel,
     GpuASRDecodeDropped,
+    GpuASRPendingTurn,
     GpuASRWorkDiscarded,
     GpuASRWorkExpired,
     SharedGpuASRRuntime,
@@ -54,6 +57,7 @@ class LocalGpuSTTBackend(STTBackend):
     request_id: str | None = None
     _closed: bool = field(init=False, default=False, repr=False)
     _active: bool = field(init=False, default=False, repr=False)
+    _suppress_qwen_hallucinations: bool = field(init=False, default=False, repr=False)
     _lock: asyncio.Lock = field(init=False, repr=False)
     _closing: bool = field(init=False, default=False, repr=False)
     _quarantined_session: _LocalGpuSTTSession | None = field(init=False, default=None, repr=False)
@@ -82,7 +86,7 @@ class LocalGpuSTTBackend(STTBackend):
             operation_id = operation_id if operation_id is not None else self.operation_id
             request_id = request_id if request_id is not None else self.request_id
             self.operation_id = self.request_id = None
-        await self.runtime.activate_channel(
+        activation = await self.runtime.activate_channel(
             self.channel,
             owner=self._resource_owner,
             model_path=self.model_path,
@@ -94,6 +98,11 @@ class LocalGpuSTTBackend(STTBackend):
         async with self._lock:
             if self._closed or self._closing:
                 raise asyncio.CancelledError
+            self._suppress_qwen_hallucinations = (
+                activation.model_arch == "qwen3_asr"
+                if activation.model_arch is not None
+                else self.model_id == LOCAL_QWEN_GPU_MODEL_ID
+            )
             self._active = True
 
     async def open_session(
@@ -147,6 +156,9 @@ class _LocalGpuSTTSession(STTBackendSession):
     _pcm_buffer: list[bytes] = field(init=False, default_factory=list, repr=False)
     _event_projection: STTSessionEventProjection = field(init=False, repr=False)
     _tasks: set[asyncio.Task[None]] = field(init=False, default_factory=set, repr=False)
+    _pending_turns: dict[STTProviderTurnIdentity, GpuASRPendingTurn] = field(
+        init=False, default_factory=dict, repr=False
+    )
     _closed: bool = field(init=False, default=False, repr=False)
     _stopping: bool = field(init=False, default=False, repr=False)
 
@@ -211,6 +223,7 @@ class _LocalGpuSTTSession(STTBackendSession):
         if not pcm:
             self._terminalize_scoped(identity, outcome="empty")
             return
+        self._pending_turns[identity] = GpuASRPendingTurn()
         task = asyncio.create_task(
             self._transcribe(pcm, self.backend.speech_end_clock(), identity),
             name=f"gpu-asr-{self.backend.channel}-scoped",
@@ -220,14 +233,23 @@ class _LocalGpuSTTSession(STTBackendSession):
 
     async def abort_turn(self, identity: STTProviderTurnIdentity, *, reason: str) -> None:
         self._event_projection.require_open(identity)
-        self._buffer.clear()
-        self._pcm_buffer.clear()
+        if self._event_projection.active_identity == identity:
+            self._buffer.clear()
+            self._pcm_buffer.clear()
+        await self._cancel_scoped_turn(identity, reason=reason, retire=True)
+
+    async def _cancel_scoped_turn(
+        self, identity: STTProviderTurnIdentity, *, reason: str, retire: bool
+    ) -> None:
+        turn = self._pending_turns.get(identity)
         self._terminalize_scoped(
             identity,
             outcome="cancelled",
             failure_reason=reason,
-            retire=True,
+            retire=retire,
         )
+        if turn is not None:
+            await self.backend.runtime.withdraw_pending_turn(turn)
 
     async def turn_events(self):
         async for event in self._event_projection.turn_events():
@@ -240,10 +262,12 @@ class _LocalGpuSTTSession(STTBackendSession):
         outcome: SegmentTerminalOutcome,
         text: str = "",
         final_language_runs: tuple[FinalLanguageRun, ...] = (),
+        reading_detected_language: str = "",
         failure_reason: str | None = None,
         retire: bool = False,
         exception: BaseException | None = None,
     ) -> None:
+        self._pending_turns.pop(identity, None)
         if not self._event_projection.can_terminal(identity):
             return
         self._event_projection.terminal(
@@ -252,6 +276,7 @@ class _LocalGpuSTTSession(STTBackendSession):
                 outcome=outcome,
                 text=text,
                 final_language_runs=final_language_runs,
+                reading_detected_language=reading_detected_language,
                 text_authority="authoritative" if outcome in ("final", "empty") else "none",
                 failure_reason=failure_reason,
                 epoch_disposition="retire" if retire else "reuse",
@@ -272,7 +297,9 @@ class _LocalGpuSTTSession(STTBackendSession):
                 failure_diagnostics=(
                     recognition_failure_diagnostics(
                         exception,
-                        provider="local_qwen_gpu",
+                        provider=LOCAL_GPU_PROVIDER_BY_MODEL.get(
+                            self.backend.model_id, "local_gpu"
+                        ),
                         channel=self.backend.channel,
                         operation="decode",
                         reason=failure_reason or "local_decode_failed",
@@ -320,12 +347,16 @@ class _LocalGpuSTTSession(STTBackendSession):
                     language_hint=self.backend.language_hint,
                 )
             else:
+                turn = self._pending_turns.get(scoped_identity)
+                if turn is None:
+                    return
                 submit_task = asyncio.create_task(
                     self.backend.runtime.submit_pcm16(
                         self.backend.channel,
                         samples,
                         speech_end_at=speech_end_at,
                         language_hint=self.backend.language_hint,
+                        turn=turn,
                     ),
                     name=f"gpu-asr-submit-{self.backend.channel}",
                 )
@@ -336,6 +367,8 @@ class _LocalGpuSTTSession(STTBackendSession):
                     timeout=self.backend.active_decode_timeout_s,
                 )
                 if not done:
+                    if self.projection.command:
+                        await self.backend.runtime.withdraw_pending_turn(turn)
                     await self.backend._quarantine(self)
                     self._terminalize_scoped(
                         scoped_identity,
@@ -403,7 +436,9 @@ class _LocalGpuSTTSession(STTBackendSession):
                 )
             )
         if scoped_identity is not None:
-            if text and is_known_local_qwen_hallucination(text):
+            if self.backend._suppress_qwen_hallucinations and is_known_local_qwen_hallucination(
+                text
+            ):
                 self._terminalize_scoped(scoped_identity, outcome="suppressed")
             else:
                 self._terminalize_scoped(
@@ -411,6 +446,15 @@ class _LocalGpuSTTSession(STTBackendSession):
                     outcome="final" if text else "empty",
                     text=text,
                     final_language_runs=final_language_runs,
+                    reading_detected_language=(
+                        detected_language
+                        if detected_language.casefold().replace("_", "-").split("-")[0]
+                        != (self.backend.language_hint or "")
+                        .casefold()
+                        .replace("_", "-")
+                        .split("-")[0]
+                        else ""
+                    ),
                 )
 
     async def stop(self) -> None:
@@ -423,10 +467,9 @@ class _LocalGpuSTTSession(STTBackendSession):
         self._stopping = True
         identities = self._event_projection.identities
         for index, identity in enumerate(identities):
-            self._terminalize_scoped(
+            await self._cancel_scoped_turn(
                 identity,
-                outcome="cancelled",
-                failure_reason="toggle_off",
+                reason="toggle_off",
                 retire=index == 0,
             )
         await self.close()
@@ -434,6 +477,12 @@ class _LocalGpuSTTSession(STTBackendSession):
     async def close(self) -> None:
         if self._closed:
             return
+        if self.projection.command:
+            self._stopping = True
+            for identity in tuple(self._pending_turns):
+                await self.abort_turn(identity, reason="command_retired")
+            if self._tasks:
+                await asyncio.wait(tuple(self._tasks))
         self._closed = True
         self._pcm_buffer.clear()
         self._buffer.clear()

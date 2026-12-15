@@ -223,6 +223,9 @@ export const appTools = [
             "chatbox.source.enabled": {
               "type": "boolean"
             },
+            "chatbox.source.format": {
+              "type": "string"
+            },
             "clipboard.enabled": {
               "type": "boolean"
             },
@@ -232,17 +235,20 @@ export const appTools = [
                 "source": {
                   "$ref": "#/$defs/language"
                 },
+                "secondary_source": {
+                  "$ref": "#/$defs/secondary_source"
+                },
                 "target": {
                   "$ref": "#/$defs/language"
                 },
                 "secondary_target": {
-                  "$ref": "#/$defs/optional_language"
+                  "$ref": "#/$defs/secondary_source"
                 },
                 "peer_source": {
-                  "$ref": "#/$defs/optional_language"
+                  "$ref": "#/$defs/secondary_source"
                 },
                 "peer_target": {
-                  "$ref": "#/$defs/optional_language"
+                  "$ref": "#/$defs/secondary_source"
                 },
                 "peer_source_mode": {
                   "type": "string",
@@ -353,6 +359,15 @@ export const appTools = [
             "performance.high_priority.enabled": {
               "type": "boolean"
             },
+            "photo.coordinates": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "normalized_xyxy",
+                "normalized_yxyx",
+                "pixel_xyxy"
+              ]
+            },
             "photo.delete_translated": {
               "type": "boolean"
             },
@@ -365,8 +380,18 @@ export const appTools = [
                 "managed",
                 "chatgpt",
                 "openai",
-                "gemini"
+                "gemini",
+                "custom"
               ]
+            },
+            "readings.japanese_furigana": {
+              "type": "boolean"
+            },
+            "readings.korean_romanization": {
+              "type": "boolean"
+            },
+            "readings.mandarin_pinyin": {
+              "type": "boolean"
             },
             "self_vad.speech_threshold": {
               "type": "number",
@@ -384,6 +409,13 @@ export const appTools = [
                 ]
               },
               "minItems": 1
+            },
+            "stt.custom.realtime_profile": {
+              "type": "string",
+              "enum": [
+                "legacy",
+                "official"
+              ]
             },
             "stt.elevenlabs_scribe.enable_speaker_diarization": {
               "type": "boolean"
@@ -442,13 +474,6 @@ export const appTools = [
                     "official_byok"
                   ]
                 },
-                "gemini_flash": {
-                  "type": "string",
-                  "enum": [
-                    "official_byok",
-                    "openrouter"
-                  ]
-                },
                 "gpt_6_luna": {
                   "type": "string",
                   "enum": [
@@ -501,6 +526,13 @@ export const appTools = [
             "translation.model": {
               "$ref": "#/$defs/translation_model"
             },
+            "translation.peer_voice_route": {
+              "type": "string",
+              "enum": [
+                "asr_llm",
+                "gemini-4-live-translate"
+              ]
+            },
             "translation.previous_llm_model": {
               "$ref": "#/$defs/translation_model"
             },
@@ -509,6 +541,13 @@ export const appTools = [
               "enum": [
                 "beijing",
                 "singapore"
+              ]
+            },
+            "translation.self_voice_route": {
+              "type": "string",
+              "enum": [
+                "asr_llm",
+                "gemini-4-live-translate"
               ]
             },
             "vrc_mic_intercept.enabled": {
@@ -543,6 +582,7 @@ export const appTools = [
             "elevenlabs_scribe_api_key",
             "soniox_api_key",
             "local_llm_api_key",
+            "photo_api_key",
             "custom_stt_api_key",
             "alibaba_api_key_beijing",
             "alibaba_api_key_singapore"
@@ -559,47 +599,7 @@ export const appTools = [
       ],
       "additionalProperties": false,
       "$defs": {
-        "language": {
-          "type": "string",
-          "enum": [
-            "ar",
-            "bg",
-            "ca",
-            "zh-CN",
-            "zh-TW",
-            "cs",
-            "da",
-            "nl",
-            "en",
-            "et",
-            "fi",
-            "fr",
-            "de",
-            "el",
-            "hi",
-            "hu",
-            "id",
-            "it",
-            "ja",
-            "ko",
-            "lv",
-            "lt",
-            "ms",
-            "no",
-            "pl",
-            "pt",
-            "ro",
-            "ru",
-            "sk",
-            "es",
-            "sv",
-            "th",
-            "tr",
-            "uk",
-            "vi"
-          ]
-        },
-        "optional_language": {
+        "secondary_source": {
           "type": "string",
           "enum": [
             "ar",
@@ -640,16 +640,56 @@ export const appTools = [
             ""
           ]
         },
+        "language": {
+          "type": "string",
+          "enum": [
+            "ar",
+            "bg",
+            "ca",
+            "zh-CN",
+            "zh-TW",
+            "cs",
+            "da",
+            "nl",
+            "en",
+            "et",
+            "fi",
+            "fr",
+            "de",
+            "el",
+            "hi",
+            "hu",
+            "id",
+            "it",
+            "ja",
+            "ko",
+            "lv",
+            "lt",
+            "ms",
+            "no",
+            "pl",
+            "pt",
+            "ro",
+            "ru",
+            "sk",
+            "es",
+            "sv",
+            "th",
+            "tr",
+            "uk",
+            "vi"
+          ]
+        },
         "stt_provider": {
           "type": "string",
           "enum": [
             "local_cpu_auto",
-            "local_granite",
+            "local_cohere_nano",
             "local_gigaam",
             "local_fun_asr_nano",
-            "local_fun_asr_mlt_nano",
-            "local_parakeet_ja",
+            "local_kanaria_ja",
             "local_qwen_gpu",
+            "local_cohere_gpu",
             "deepgram",
             "gemini_transcribe",
             "elevenlabs_scribe",
@@ -667,7 +707,6 @@ export const appTools = [
             "index_translate_35b",
             "gemma4_26b_31b",
             "deepseek_v4_flash_41",
-            "gemini_flash",
             "gpt_6_luna",
             "qwen38_flash",
             "managed_gemma",

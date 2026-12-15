@@ -70,7 +70,6 @@ from puripuly_heart.core.local_translation.assets import (
     GEMMA_MODEL_ID,
     resolve_gemma_spec,
 )
-from puripuly_heart.core.local_translation.devices import resolve_llama_vulkan_device
 from puripuly_heart.core.local_translation.runtime import ManagedGemmaRuntimeOwner
 from puripuly_heart.core.observability import ProviderObservationPort
 from puripuly_heart.core.openrouter.managed_openrouter_release import OpenRouterReleaseRuntimeConfig
@@ -86,7 +85,7 @@ from puripuly_heart.core.openrouter_routing import (
     OpenRouterProviderRouting,
     OpenRouterRoutingMode,
 )
-from puripuly_heart.core.storage.secrets import SecretStore
+from puripuly_heart.core.storage.secrets import SecretReader, SecretStore
 from puripuly_heart.core.translation_policy import FIXED_TRANSLATION_POLICY
 from puripuly_heart.domain.models import Translation
 from puripuly_heart.providers.llm.chatgpt_plan import ChatGptPlanLLMProvider
@@ -165,12 +164,9 @@ def prepare_llm_factory_extras(
     source = _openrouter_source_for_resolved_credential(target.credential)
     if source != OpenRouterCredentialSource.MANAGED:
         return current
-    if _extras_have_opposite_managed_claim_source(current, target.credential):
-        raise ValueError("OpenRouter managed local claim conflict")
-    config = _openrouter_credential_config_from_resolved_fields(
-        credential=target.credential, selected_source=source, extras=current
+    config, resolution = _resolve_managed_openrouter_credential(
+        target.credential, secrets=secrets, extras=current
     )
-    resolution = resolve_openrouter_credentials(config, secrets=secrets)
     user_identifier = (
         load_managed_openrouter_user_identifier(config, secrets=secrets)
         if resolution.api_key is not None
@@ -182,6 +178,32 @@ def prepare_llm_factory_extras(
             config=config, secrets=secrets, resolution=resolution, user_identifier=user_identifier
         ),
     )
+
+
+def managed_openrouter_local_credential_available(
+    settings: AppSettingsVNext,
+    credential: ResolvedCredentialRequirement,
+    *,
+    secrets: SecretReader,
+) -> bool:
+    _, resolution = _resolve_managed_openrouter_credential(
+        credential, secrets=secrets, extras=llm_factory_extras_from_vnext(settings)
+    )
+    return resolution.api_key is not None
+
+
+def _resolve_managed_openrouter_credential(
+    credential: ResolvedCredentialRequirement,
+    *,
+    secrets: SecretReader,
+    extras: LlmFactoryResolvedExtras,
+) -> tuple[OpenRouterCredentialRuntimeConfig, OpenRouterCredentialResolution]:
+    if _extras_have_opposite_managed_claim_source(extras, credential):
+        raise ValueError("OpenRouter managed local claim conflict")
+    config = _openrouter_credential_config_from_resolved_fields(
+        credential=credential, selected_source=OpenRouterCredentialSource.MANAGED, extras=extras
+    )
+    return config, resolve_openrouter_credentials(config, secrets=secrets)
 
 
 def runtime_resolution_input_from_vnext(settings: AppSettingsVNext) -> RuntimeResolutionInput:
@@ -766,9 +788,6 @@ def _provider_from_resolved_target(
         backend = target.provider_options.get("backend")
         if backend not in {"cpu", "gpu"}:
             raise ValueError("managed Gemma backend must be cpu or gpu")
-        vulkan_device = "Vulkan0"
-        if extras is not None:
-            vulkan_device = resolve_llama_vulkan_device(extras.gpu_device_id)
         return ManagedGemmaLLMProvider(
             runtime=managed_gemma_runtime,
             backend=backend,
@@ -778,7 +797,7 @@ def _provider_from_resolved_target(
                     MANAGED_GEMMA_26B_MODEL: GEMMA_26B_MODEL_ID,
                 }[target.model]
             ),
-            vulkan_device=vulkan_device,
+            gpu_device=extras.gpu_device_id if extras else "auto",
             release_runtime=managed_gemma_release,
             runtime_logging=runtime_logging,
         )

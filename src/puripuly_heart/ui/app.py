@@ -25,6 +25,8 @@ from puripuly_heart.app.ports.settings_view import (
     ImmediateSettingsIntent,
     LoopbackCaptureSettingsIntent,
     OpenRouterPkceTarget,
+    PhotoRouteSettingsIntent,
+    PhotoServerSettingsIntent,
     PhotoStatusSnapshot,
     PromptApplyIntent,
     ProviderApplyIntent,
@@ -63,6 +65,8 @@ from puripuly_heart.core.lifecycle import (
 from puripuly_heart.core.messages import ErrorDiagnostics
 from puripuly_heart.core.owned_thread import wait_for_owned_future
 from puripuly_heart.core.qq_auth_diagnostics import exception_fields, log_qq_auth
+from puripuly_heart.core.stt.recognition_units import gemini_publication_text
+from puripuly_heart.domain.models import Transcript
 from puripuly_heart.ui.agent_chat_preview import AgentChatPreview, PreviewFamily
 from puripuly_heart.ui.components.agent_secure_entry import AgentSecureEntryController
 from puripuly_heart.ui.components.audio_test_dialog import AudioTestDialog
@@ -78,6 +82,7 @@ from puripuly_heart.ui.components.title_bar import TitleBar
 from puripuly_heart.ui.dashboard.contract import (
     DashboardCaptureIntents,
     DashboardTranslationIntents,
+    InputActivityEffect,
 )
 from puripuly_heart.ui.fonts import (
     font_for_language,
@@ -167,21 +172,50 @@ class _AgentDictationSource:
 
     def __init__(self, app: "TranslatorApp") -> None:
         self._app = app
+        self._on_final: Callable[[Transcript], None] | None = None
+
+    def publish_final(self, transcript: Transcript) -> None:
+        if self._on_final is not None:
+            self._on_final(transcript)
 
     def observe(self, callback):  # noqa: ANN001, ANN201
         started = time.monotonic()
-        seen: set[str] = set()
+        admitted: set[str] = set()
 
         def turn(snapshot, source: str) -> None:  # noqa: ANN001
             if source not in {"Mic", None}:
                 return
             identity = str(snapshot.utterance_id)
-            if identity not in seen and snapshot.created_at < started:
-                return
-            seen.add(identity)
-            callback(identity, snapshot.source_text, bool(snapshot.source_closed))
+            if identity not in admitted and snapshot.created_at >= started:
+                callback(identity, snapshot.source_text, bool(snapshot.source_closed))
 
-        return self._app.conversation_history.observe_self_turns(turn)
+        def final(transcript: Transcript) -> None:
+            text = transcript.text
+            if transcript.created_at is None or transcript.created_at < started:
+                offset = next(
+                    (
+                        origin.text_start
+                        for origin in transcript.recognition_origins
+                        if origin.observed_at is not None and origin.observed_at >= started
+                    ),
+                    None,
+                )
+                if offset is None:
+                    return
+                text = gemini_publication_text(text[offset:]).strip()
+            if text:
+                identity = str(transcript.utterance_id)
+                admitted.add(identity)
+                callback(identity, text, True)
+
+        remove_turn = self._app.conversation_history.observe_self_turns(turn)
+        self._on_final = final
+
+        def unsubscribe() -> None:
+            self._on_final = None
+            remove_turn()
+
+        return unsubscribe
 
     def ensure_capture(self):  # noqa: ANN201
         dashboard = self._app.view_dashboard
@@ -246,6 +280,7 @@ class TranslatorApp:
         self._theme_config_path = Path(config_path)
         self._theme_preference_pending: bool | None = None
         self._theme_preference_write: asyncio.Task[None] | None = None
+        self.dictation_source = _AgentDictationSource(self)
         self._presentation_adapter = FletUiPresentationAdapter(self)
         application = application_factory(
             presentation=self._presentation_adapter,
@@ -361,6 +396,8 @@ class TranslatorApp:
                 loopback_capture_summary=(lambda: self.application.loopback_capture_summary()),
                 osc_effective_ports=self._effective_osc_ports,
                 photo_status=self._photo_status,
+                test_photo_coordinates=self._test_photo_coordinates,
+                save_photo_key=self._save_photo_key,
             ),
             prompt=SettingsPromptIntents(
                 prompt_apply_settings=self._on_prompt_apply_settings,
@@ -404,6 +441,27 @@ class TranslatorApp:
 
     async def _photo_status(self) -> PhotoStatusSnapshot:
         return await self.application.photo_status()
+
+    def _save_photo_key(self, key: str, value: str) -> None:
+        async def save() -> bool:
+            saved = await self.application.persist_provider_secret_change(key, value)
+            if saved:
+                self.view_settings.refresh_photo_status()
+            return saved
+
+        self._queue_settings_mutation_task(save)
+
+    async def _test_photo_coordinates(self) -> str:
+        ready = asyncio.Event()
+
+        async def after_changes() -> None:
+            ready.set()
+
+        self._queue_settings_mutation_task(after_changes)
+        await ready.wait()
+        if self._ensure_settings_queue().has_pending:
+            raise ValueError("photo settings not saved")
+        return await self.application.test_photo_coordinates()
 
     def _effective_osc_ports(self) -> tuple[int | None, int | None]:
         try:
@@ -661,7 +719,7 @@ class TranslatorApp:
                         self.application.settings_overlay_snapshot(), "japanese_furigana", False
                     )
                 ),
-                dictation=_AgentDictationSource(self),
+                dictation=self.dictation_source,
             ),
         )
         self.view_about = AboutView()
@@ -693,12 +751,12 @@ class TranslatorApp:
         self.layout = shell.layout
         self.page.add(shell.root)
 
-    def _open_model_assets(self) -> None:
+    def _open_model_assets(self, model_id: str | None = None) -> None:
         if getattr(self, "_model_assets_dialog", None) is None:
             self._model_assets_dialog = ModelAssetsDialog(
                 self.page, self.application, self._run_page_task
             )
-        self._model_assets_dialog.open()
+        self._model_assets_dialog.open(model_id)
 
     def _build_debug_preview_panel(self) -> DebugPreviewPanel:
         return DebugPreviewPanel(
@@ -879,25 +937,15 @@ class TranslatorApp:
             return False
 
     async def _check_for_update_after_launch(self) -> None:
-        update_kwargs = {}
+        load_update_info = self.application.check_for_update
         try:
-            update_parameters = inspect.signature(_check_and_notify_update).parameters
-        except TypeError, ValueError:
-            update_parameters = {}
-        if "load_update_info" in update_parameters or any(
-            parameter.kind == inspect.Parameter.VAR_KEYWORD
-            for parameter in update_parameters.values()
-        ):
-            update_kwargs["load_update_info"] = self.application.check_for_update
-        if "on_launch_snackbar_shown" in update_parameters or any(
-            parameter.kind == inspect.Parameter.VAR_KEYWORD
-            for parameter in update_parameters.values()
-        ):
-            update_kwargs["on_launch_snackbar_shown"] = lambda snackbar: (
-                self._mark_launch_high_priority_feedback_shown("update", snackbar)
+            diagnostics = await _check_and_notify_update(
+                self.page,
+                load_update_info=load_update_info,
+                on_launch_snackbar_shown=lambda snackbar: (
+                    self._mark_launch_high_priority_feedback_shown("update", snackbar)
+                ),
             )
-        try:
-            diagnostics = await _check_and_notify_update(self.page, **update_kwargs)
             self._retain_ui_diagnostics("update_check", diagnostics)
         except asyncio.CancelledError:
             raise
@@ -1270,6 +1318,12 @@ class TranslatorApp:
         elif isinstance(intent, PromptApplyIntent) and view is not None:
             view.acknowledge_prompt_apply_settings(intent)
         self.application.refresh_settings_projection()
+        if view is not None and (
+            isinstance(intent, PhotoServerSettingsIntent)
+            or isinstance(intent, PhotoRouteSettingsIntent)
+            and intent.route == "custom"
+        ):
+            view.refresh_photo_status()
         self._sync_audio_test_dialog_if_stopped()
 
     def _tab_key(self, index: int) -> str:
@@ -1541,11 +1595,12 @@ class TranslatorApp:
 
         self._run_page_task(_task)
 
-    def _on_message_input_activity(self, has_text: bool) -> None:
+    def _on_message_input_activity(self, has_text: bool) -> InputActivityEffect:
         async def _task():
             self.application.set_manual_input_activity(has_text)
 
         self._run_page_task(_task)
+        return InputActivityEffect.NOTIFICATION_ONLY
 
     def _on_keyboard_event(self, event) -> None:
         if getattr(event, "key", None) != "Tab":
@@ -2834,13 +2889,11 @@ async def main_gui(
 async def _check_and_notify_update(
     page: ft.Page,
     *,
-    on_launch_snackbar_shown=None,
-    load_update_info=None,
+    load_update_info,
+    on_launch_snackbar_shown: Callable[[ft.SnackBar], None],
 ) -> ErrorDiagnostics | None:
     """Check for updates and show notification as a toast."""
     try:
-        if not callable(load_update_info):
-            return
         update_info = await load_update_info()
         if update_info is None:
             return
@@ -2889,8 +2942,7 @@ async def _check_and_notify_update(
             close_icon_color=COLOR_ON_ACCENT,
         )
         page.show_dialog(snackbar)
-        if callable(on_launch_snackbar_shown):
-            on_launch_snackbar_shown(snackbar)
+        on_launch_snackbar_shown(snackbar)
 
     except Exception as exc:
         diagnostics = getattr(exc, "failure_diagnostics", None)

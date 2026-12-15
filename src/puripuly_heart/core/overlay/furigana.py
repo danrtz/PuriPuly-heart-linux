@@ -5,6 +5,8 @@ import threading
 from dataclasses import dataclass
 from functools import lru_cache
 
+from puripuly_heart.core.readings.annotation import ReadingAnnotation
+
 
 @dataclass(frozen=True, slots=True)
 class RubySegment:
@@ -100,3 +102,24 @@ def ruby_from_payload(value: object, text: str) -> tuple[RubySegment, ...]:
     if segments and "".join(segment.text for segment in segments) != text:
         raise ValueError("ruby segments must preserve caption text")
     return tuple(segments)
+
+
+def reading_segments(
+    text: str, parts: tuple[tuple[int, ReadingAnnotation], ...]
+) -> tuple[RubySegment, ...]:
+    result = []
+    start = 0
+    for offset, annotation in parts:
+        if offset < start or not text.startswith(annotation.text, offset):
+            continue
+        for span in annotation.spans:
+            if not span.reading:
+                continue
+            left = offset + span.start
+            if left > start:
+                result.append(RubySegment(text[start:left]))
+            result.append(RubySegment(span.text, span.reading))
+            start = offset + span.end
+    if result and start < len(text):
+        result.append(RubySegment(text[start:]))
+    return tuple(result)

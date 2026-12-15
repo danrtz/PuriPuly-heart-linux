@@ -194,6 +194,7 @@ DOMAIN_CODES = (
             "overlay_osc_output_runtime_apply_exception",
             "ui_prompt_clipboard_state_runtime_apply_exception",
             "provider_runtime_apply_exception",
+            "preset_http_extension_changed",
             "settings_runtime_apply_exception",
             "self_stt_runtime_apply_not_converged",
             "stt_runtime_apply_not_converged",
@@ -347,6 +348,17 @@ DOMAIN_CODES = (
     | QQ_AUTH_CODES
     | AUDIO_DIAGNOSE_FAILURE_CODES
     | PHOTO_FAILURE_CODES
+    | frozenset(
+        {
+            "gemini_live_translate.credential_required",
+            "gemini_live_translate.credential_read_failed",
+            "gemini_live_translate.startup_failed",
+            "gemini_live_translate.audio_backpressure",
+            "gemini_live_translate.transport_failed",
+            "gemini_live_translate.translation_stalled",
+            "gemini_live_translate.cleanup_failed",
+        }
+    )
     | frozenset(
         f"{surface}.{category}"
         for surface in ("provider", "stt")

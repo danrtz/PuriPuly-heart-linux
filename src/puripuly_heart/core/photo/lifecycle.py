@@ -47,7 +47,7 @@ class _Photo:
     phase: str = "offer"
     visible: bool = False
     failure_code: str | None = None
-    image: PreparedPhoto | None = None
+    preview: dict[str, str | int] | None = None
     preparations: dict[int, dict] = field(default_factory=dict)
     blocks: list[dict] = field(default_factory=list)
     excluded: dict[int, str] = field(default_factory=dict)
@@ -106,7 +106,6 @@ class PhotoLifecycle:
         value = None
         if photo is not None:
             capture = photo.capture
-            image = photo.image
             value = {
                 "photo_id": photo.photo_id,
                 "path": str(capture.path),
@@ -118,15 +117,7 @@ class PhotoLifecycle:
                 "phase": photo.phase,
                 "offer_open": photo.phase == "offer" and self._age(photo) < 10,
                 "visible": photo.visible,
-                "image": (
-                    None
-                    if image is None
-                    else {
-                        "path": str(image.source_path),
-                        "width": image.source_width,
-                        "height": image.source_height,
-                    }
-                ),
+                "image": None if photo.preview is None else photo.preview.copy(),
                 "preparations": [dict(item) for item in photo.preparations.values()],
                 "blocks": [dict(item) for item in photo.blocks],
                 "excluded_blocks": list(photo.excluded),
@@ -322,14 +313,19 @@ class PhotoLifecycle:
                 self._exclude(photo, index, "photo_incomplete_block")
 
     def _accept_parsed(
-        self, photo: _Photo, parsed: PhotoParseEvent, google: bool, elapsed: float
+        self,
+        photo: _Photo,
+        image: PreparedPhoto,
+        parsed: PhotoParseEvent,
+        google: bool,
+        elapsed: float,
+        coordinates: str | None,
     ) -> None:
         if parsed.index in photo.excluded:
             return
         if parsed.kind == "bbox_ready":
-            assert photo.image is not None
             try:
-                mapped = photo.image.map_box(parsed.bbox, google=google)
+                mapped = image.map_box(parsed.bbox, google=google, coordinates=coordinates)
             except PhotoImageError as error:
                 self._exclude(photo, parsed.index, error.code)
                 return
@@ -360,6 +356,7 @@ class PhotoLifecycle:
                         "bbox": preparation["bbox"],
                         "source": parsed.source,
                         "translation": parsed.translation,
+                        **({"layout": parsed.layout} if parsed.layout else {}),
                     }
                 )
                 if len(photo.blocks) == 1:
@@ -448,20 +445,25 @@ class PhotoLifecycle:
             setup_task.result()
             if not self._active(photo):
                 return
-            photo.image = preparation.result()
+            image = preparation.result()
+            photo.preview = {
+                "path": str(image.source_path),
+                "width": image.source_width,
+                "height": image.source_height,
+            }
             self._changed()
             target_language = self._target_language()
             photo.target_language = target_language
             for execution in range(2):
                 assert connection is not None
-                parser = PhotoBlockParser(google=connection.google)
+                parser = None
                 sent: float | None = None
                 completed = False
                 first_text = True
                 try:
                     await self._route_for(photo)
                     async with contextlib.aclosing(
-                        connection.stream(photo.image, target_language)
+                        connection.stream(image, target_language)
                     ) as stream:
                         async for event in stream:
                             if not self._active(photo):
@@ -470,21 +472,32 @@ class PhotoLifecycle:
                                 if sent is not None or photo.starts >= 2:
                                     raise PhotoProviderError("photo_send_contract", retryable=False)
                                 sent = event.monotonic_time
+                                coordinates = event.coordinates
+                                parser = PhotoBlockParser(
+                                    google=connection.google, custom=coordinates is not None
+                                )
                                 photo.starts += 1
                                 photo.phase = "requesting"
                                 self._measure(photo, "request_sent", model=connection.model)
                                 self._changed()
                             elif isinstance(event, PhotoTextDelta):
-                                if sent is None:
+                                if parser is None or sent is None:
                                     raise PhotoProviderError("photo_send_contract", retryable=False)
                                 elapsed = (self._clock() - sent) * 1000
                                 if first_text:
                                     self._measure(photo, "ttft", duration_ms=elapsed)
                                     first_text = False
                                 for parsed in parser.feed(event.text):
-                                    self._accept_parsed(photo, parsed, connection.google, elapsed)
+                                    self._accept_parsed(
+                                        photo,
+                                        image,
+                                        parsed,
+                                        connection.google,
+                                        elapsed,
+                                        coordinates,
+                                    )
                             elif isinstance(event, PhotoStreamCompleted):
-                                if sent is None or completed:
+                                if parser is None or sent is None or completed:
                                     raise PhotoProviderError("photo_send_contract", retryable=False)
                                 parser.finish()
                                 completed = True
@@ -506,7 +519,12 @@ class PhotoLifecycle:
                         raise PhotoProviderError("photo_incomplete")
                     if photo.excluded:
                         if not photo.blocks:
-                            raise PhotoProviderError("photo_no_usable_blocks", retryable=False)
+                            code = (
+                                "photo_coordinate_space_mismatch"
+                                if "photo_coordinate_space_mismatch" in photo.excluded.values()
+                                else "photo_no_usable_blocks"
+                            )
+                            raise PhotoProviderError(code, retryable=False)
                         photo.phase = "partial"
                     elif not photo.blocks:
                         photo.phase = "no_text"

@@ -27,6 +27,12 @@ export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
 export TRANSCRIBE_CMAKE_ARGS="${TRANSCRIBE_CMAKE_ARGS:+$TRANSCRIBE_CMAKE_ARGS }-DTRANSCRIBE_USE_SYSTEM_BLAS=OFF"
 cargo build --release --locked --manifest-path native/asr_worker/Cargo.toml
 cargo build --release --locked --manifest-path native/overlay/Cargo.toml
+cargo build --release --locked --manifest-path native/kanaria_asr_worker/Cargo.toml
+kanaria=build/kanaria_asr_worker/PuriPulyHeartKanariaASRWorker
+install -Dm755 "$CARGO_TARGET_DIR/release/PuriPulyHeartKanariaASRWorker" "$kanaria"
+ort=$("$task_python" -c 'from importlib.metadata import distribution; d = distribution("onnxruntime"); print(d.locate_file("onnxruntime/capi/libonnxruntime.so." + d.version))')
+"$kanaria" --check-ort "$ort"
+ln -sfn "$ort" build/kanaria_asr_worker/libonnxruntime.so
 install -Dm755 "$CARGO_TARGET_DIR/release/PuriPulyHeartASRWorker" build/asr_worker/PuriPulyHeartASRWorker
 install -Dm755 "$CARGO_TARGET_DIR/release/PuriPulyHeartOverlay" build/overlay/PuriPulyHeartOverlay
 install -Dm644 -t build/overlay/puripuly_heart/data/fonts src/puripuly_heart/data/fonts/NotoSans*

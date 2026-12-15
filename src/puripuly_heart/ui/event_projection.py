@@ -6,6 +6,7 @@ from uuid import UUID
 
 from puripuly_heart.domain.events import SelfTurnPresentation
 from puripuly_heart.domain.models import Transcript, Translation
+from puripuly_heart.domain.readings import ReadingContext
 from puripuly_heart.ui.event_mapping import MappedEvent
 
 
@@ -40,6 +41,7 @@ class HistoryProjection:
     language_code: str | None = None
     utterance_id: UUID | None = None
     peer_caption_revision: int = 0
+    reading_context: ReadingContext = ReadingContext()
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +175,7 @@ class EventProjectionService:
                     language_code=language_code,
                     utterance_id=transcript.utterance_id,
                     peer_caption_revision=mapped.peer_caption_revision,
+                    reading_context=transcript.reading_context,
                 ),
             )
         return EventProjectionBatch(
@@ -208,6 +211,9 @@ class EventProjectionService:
                     language_code=language_code,
                     utterance_id=translation.utterance_id,
                     peer_caption_revision=mapped.peer_caption_revision,
+                    reading_context=ReadingContext(
+                        target_language=translation.reading_target_language or ""
+                    ),
                 ),
             ),
             translation_diagnostic=TranslationAppliedDiagnostic(

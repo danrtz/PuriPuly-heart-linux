@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
+from puripuly_heart.app.ports.settings_view import READING_SETTINGS
 from puripuly_heart.core.language import get_language_info
 
 
@@ -22,8 +23,17 @@ _DEFINITIONS = {
     "performance.high_priority.enabled": ("settings.high_priority", "boolean", "general"),
     "photo.enabled": ("settings.photo.enabled.title", "boolean", "photo"),
     "photo.route": ("settings.photo.route.title", "photo_route", "photo"),
+    "photo.base_url": ("settings.local_llm.base_url", "private", "photo"),
+    "photo.model": ("settings.local_llm.model", "private", "photo"),
+    "photo.extra_body_json": ("settings.local_llm.extra_body", "private", "photo"),
+    "photo.coordinates": ("settings.photo.coordinates.title", "photo_coordinates", "photo"),
     "photo.delete_translated": ("settings.photo.delete_translated.title", "boolean", "photo"),
     "chatbox.source.enabled": ("settings.chatbox_include_source", "chatbox", "general"),
+    "chatbox.source.format": (
+        "settings.presentation.chatbox_source_format",
+        "chatbox_format",
+        "general",
+    ),
     "chatbox.activation_notice.enabled": ("settings.activation_notice.title", "boolean", "general"),
     "vrc_mic_intercept.enabled": ("settings.vrc_mic_intercept", "boolean", "general"),
     "overlay.target": ("settings.overlay.caption_location", "overlay", "overlay"),
@@ -94,6 +104,16 @@ _DEFINITIONS = {
     "audio.input_device": ("settings.section.microphone_audio", "device", "general"),
     "audio.output_device": ("settings.section.loopback_audio", "device", "general"),
     "translation.model": ("settings.section.translation", "provider", "api"),
+    "translation.self_voice_route": (
+        "settings.voice_translation.self",
+        "voice_route",
+        "api",
+    ),
+    "translation.peer_voice_route": (
+        "settings.voice_translation.peer",
+        "voice_route",
+        "api",
+    ),
     "translation.connection": ("settings.translation_connection", "connection", "api"),
     "translation.connection_history": ("settings.translation_connection", "connections", "api"),
     "translation.previous_llm_model": ("settings.section.translation", "provider", "api"),
@@ -105,6 +125,8 @@ _DEFINITIONS = {
     "audio": ("settings.section.microphone_audio", "device", "general"),
     "translation": ("settings.section.translation", "provider", "api"),
 }
+for _reading in READING_SETTINGS:
+    _DEFINITIONS[f"readings.{_reading}"] = (f"settings.readings.{_reading}", "boolean", "overlay")
 _LANGUAGE_CODE_FIELDS = (
     "source",
     "secondary_source",
@@ -123,13 +145,19 @@ for _name in (*_LANGUAGE_CODE_FIELDS, *_LANGUAGE_MODE_FIELDS):
     )
 
 _CANONICAL_PATHS = {
+    **{f"readings.{key}": f"readings.{key}" for key in READING_SETTINGS},
     "locale": "ui.locale",
     "clipboard.enabled": "clipboard.auto_translate_enabled",
     "performance.high_priority.enabled": "performance.high_priority",
     "photo.enabled": "photo.enabled",
     "photo.route": "photo.route",
+    "photo.base_url": "photo.base_url",
+    "photo.model": "photo.model",
+    "photo.extra_body_json": "photo.extra_body",
+    "photo.coordinates": "photo.coordinates",
     "photo.delete_translated": "photo.delete_translated",
     "chatbox.source.enabled": "osc.chatbox_include_source",
+    "chatbox.source.format": "osc.chatbox_source_format",
     "chatbox.activation_notice.enabled": "osc.activation_notice_enabled",
     "vrc_mic_intercept.enabled": "osc.vrc_mic_intercept",
     "overlay.target": "overlay.target",
@@ -172,6 +200,8 @@ for _field in (
     "audio.input_host_api",
     "audio.input_device",
     "translation.model",
+    "translation.self_voice_route",
+    "translation.peer_voice_route",
     "translation.connection",
     "translation.connection_history",
     "translation.previous_llm_model",
@@ -201,6 +231,7 @@ _SECRET_OWNERS = {
     "alibaba_api_key_beijing": "provider.alibaba_beijing",
     "alibaba_api_key_singapore": "provider.alibaba_singapore",
     "custom_stt_api_key": "settings.custom_stt.title",
+    "photo_api_key": "settings.photo.model.custom",
 }
 _BRAND_NAMES = {"openai": "OpenAI", "qq": "QQ", "discord": "Discord", "chatgpt": "ChatGPT"}
 COMMAND_CHANGES = {
@@ -355,10 +386,12 @@ def setting_value_text(
         "locale": "locale",
         "overlay": "settings.overlay.target",
         "photo_route": "settings.photo.route",
+        "photo_coordinates": "settings.photo.coordinates",
         "size": "settings.overlay.desktop.size.option",
         "connection": "settings.translation_connection",
         "region": "region",
         "realtime_profile": "settings.custom_stt.realtime_profile",
+        "voice_route": "settings.voice_translation",
     }
     if kind in prefixes:
         return _translated(f"{prefixes[kind]}.{text}", text, localize)

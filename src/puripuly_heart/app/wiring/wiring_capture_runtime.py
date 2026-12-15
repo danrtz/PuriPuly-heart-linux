@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from puripuly_heart.app.ports.capture_vad_runtime import (
     PeerCaptureVadEventRuntime,
@@ -25,9 +25,14 @@ from puripuly_heart.core.local_asr.local_asr_provider_runtime import (
     ProviderRuntimeBuildRequest,
 )
 from puripuly_heart.core.peer_capture import (
+    PeerCaptureAdmission,
     PeerCaptureDiagnostic,
     PeerCaptureSessionConfig,
     PeerCaptureSessionSnapshot,
+)
+from puripuly_heart.core.runtime.direct_voice_capture import (
+    DIRECT_VOICE_PROVIDER_ID,
+    DirectVoiceCaptureFactory,
 )
 from puripuly_heart.core.runtime.peer_channel import PeerCaptureSessionOwner
 from puripuly_heart.core.runtime.self_capture import SelfCaptureSessionOwner
@@ -39,6 +44,7 @@ from puripuly_heart.core.self_capture import (
     SelfCaptureSessionSnapshot,
 )
 from puripuly_heart.core.stt.diagnostics import recognition_cause
+from puripuly_heart.core.voice_input.microphone import SharedMicrophone
 
 from .root import (
     compose_peer_capture_session_owner,
@@ -62,7 +68,9 @@ from .wiring_stt_factory import (
 )
 
 _CAPTURE_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
-_CAPTURE_PROVIDER_IDS = frozenset(provider.value for provider in STTProviderName)
+_CAPTURE_PROVIDER_IDS = frozenset(
+    {DIRECT_VOICE_PROVIDER_ID, *(provider.value for provider in STTProviderName)}
+)
 _CAPTURE_DETAIL_TYPES = frozenset(
     {"RuntimeError", "OSError", "TimeoutError", "ConnectionError", "ValueError", "TypeError"}
 )
@@ -125,7 +133,7 @@ class CaptureDiagnosticsAdapter:
 class CaptureOwnerFactory:
     canonical_provider: Callable[[], AppSettingsVNext | None]
     self_admission: SelfCaptureAdmissionPort
-    ensure_peer_local_ready: Callable[[int | None], Awaitable[bool]]
+    admit_peer_local: Callable[[], Awaitable[PeerCaptureAdmission]]
     clock: Clock
     log_basic: Callable[[str], None]
     log_diagnostic: Callable[[str], None]
@@ -135,6 +143,19 @@ class CaptureOwnerFactory:
     peer_state_sink: Callable[[PeerCaptureSessionSnapshot], None]
     peer_diagnostic_sink: Callable[[PeerCaptureDiagnostic], None]
     local_asr_diagnostic_sink: Callable[[object], None]
+    microphone: SharedMicrophone = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "microphone",
+            SharedMicrophone(
+                create_self_capture_source_adapter(
+                    log_diagnostic=self.log_diagnostic,
+                    wrap_source=self.source_wrapper,
+                )
+            ),
+        )
 
     def compose_self(
         self,
@@ -142,16 +163,15 @@ class CaptureOwnerFactory:
         provider_runtime: LocalASRProviderRuntimePort | None,
         channel_reset: ProviderChannelResetPort | None,
         audio_gate: VrcMicAudioGate | None,
+        *,
+        get_direct_voice: DirectVoiceCaptureFactory[SelfCaptureSessionConfig] | None = None,
     ) -> SelfCaptureSessionOwner:
         return compose_self_capture_session_owner(
             provider_runtime=provider_runtime,
             channel_reset=channel_reset,
             admission=self.self_admission,
             provider_request_factory=self.self_provider_request,
-            source_factory=create_self_capture_source_adapter(
-                log_diagnostic=self.log_diagnostic,
-                wrap_source=self.source_wrapper,
-            ),
+            source_factory=self.microphone,
             vad_factory=create_self_capture_vad_adapter(),
             run_audio_loop=create_self_capture_audio_loop_adapter(
                 audio_gate_provider=lambda: audio_gate,
@@ -161,6 +181,8 @@ class CaptureOwnerFactory:
             state_changed=self.self_state_sink,
             diagnostic_sink=self.self_diagnostic_sink,
             audio_gate_reset=audio_gate.reset if audio_gate is not None else None,
+            audio_gate=audio_gate,
+            get_direct_voice=get_direct_voice,
         )
 
     def compose_peer(
@@ -168,6 +190,8 @@ class CaptureOwnerFactory:
         vad_runtime: PeerCaptureVadEventRuntime,
         provider_runtime: LocalASRProviderRuntimePort,
         channel_reset: ProviderChannelResetPort,
+        *,
+        get_direct_voice: DirectVoiceCaptureFactory[PeerCaptureSessionConfig] | None = None,
     ) -> PeerCaptureSessionOwner:
         return compose_peer_capture_session_owner(
             provider_runtime=provider_runtime,
@@ -176,7 +200,7 @@ class CaptureOwnerFactory:
                 runtime_available=lambda: (
                     self.canonical_provider() is not None and vad_runtime is not None
                 ),
-                ensure_local_ready=lambda: self.ensure_peer_local_ready(None),
+                ensure_local_ready=self.admit_peer_local,
             ),
             target_resolver=create_peer_capture_target_resolver_adapter(),
             clock=self.clock,
@@ -193,6 +217,7 @@ class CaptureOwnerFactory:
             state_changed=self.peer_state_sink,
             diagnostic_sink=self.peer_diagnostic_sink,
             local_asr_diagnostic_sink=self.local_asr_diagnostic_sink,
+            get_direct_voice=get_direct_voice,
         )
 
     def self_provider_request(

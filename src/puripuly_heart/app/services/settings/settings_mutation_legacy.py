@@ -56,6 +56,8 @@ ORDER21_TRANSLATION_PROVIDER_SETTINGS_PATHS: Final[tuple[str, ...]] = (
 ORDER22_STT_LANGUAGE_AUDIO_SETTINGS_PATHS: Final[tuple[str, ...]] = (
     "intent.stt.provider",
     "intent.peer_stt.provider",
+    "intent.translation.self_voice_route",
+    "intent.translation.peer_voice_route",
     "intent.languages.source_language",
     "intent.languages.target_language",
     "intent.languages.secondary_target_language",
@@ -127,6 +129,8 @@ ORDER23_OVERLAY_OSC_OUTPUT_SETTINGS_PATHS: Final[tuple[str, ...]] = (
     "intent.osc.chatbox_max_chars",
     "intent.osc.vrc_mic_intercept",
     "intent.osc.chatbox_include_source",
+    "intent.osc.chatbox_source_format",
+    "intent.osc.chatbox_custom_format",
     "intent.osc.activation_notice_enabled",
 )
 
@@ -268,7 +272,15 @@ class _SettingsPathSnapshot:
         *,
         paths: tuple[str, ...],
     ) -> _SettingsPathSnapshot:
-        data = _canonical_settings_dict(settings)
+        return cls.from_dict(_canonical_settings_dict(settings), paths=paths)
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: dict[str, object],
+        *,
+        paths: tuple[str, ...],
+    ) -> _SettingsPathSnapshot:
         return cls(
             tuple((path, copy.deepcopy(_get_settings_path_value(data, path))) for path in paths)
         )
@@ -276,11 +288,14 @@ class _SettingsPathSnapshot:
     def patch_to(self, settings: AppSettingsVNext) -> dict[str, object]:
         data = _canonical_settings_dict(settings)
         patch: dict[str, object] = {}
+        self.update_patch(data, patch)
+        return patch
+
+    def update_patch(self, data: dict[str, object], patch: dict[str, object]) -> None:
         for path, previous_value in self.values_by_path:
             next_value = _get_settings_path_value(data, path)
             if previous_value != next_value:
                 patch[path] = copy.deepcopy(next_value)
-        return patch
 
     def materialize_base_from(self, settings: AppSettingsVNext) -> AppSettingsVNext:
         patch = {path: previous_value for path, previous_value in self.values_by_path}

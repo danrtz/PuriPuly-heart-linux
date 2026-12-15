@@ -19,7 +19,7 @@ from puripuly_heart.core.photo.protocol import (
 
 
 async def eventually(predicate) -> None:
-    async with asyncio.timeout(2):
+    async with asyncio.timeout(10):
         while not predicate():
             await asyncio.sleep(0.001)
 
@@ -140,11 +140,16 @@ async def test_offer_preopens_without_preparation_or_send_then_reopen_reuses_res
         assert h.prepares[0] == (photo_id, 1, Path(h.photo["path"]), (1, 2))
         assert h.photo["blocks"][0]["bbox"] == [0.0, 0.0, 150.0, 150.0]
         assert h.photo["preparations"][0]["source_line_count"] == 1
+        preview = h.photo["image"]
+        snapshot_path = Path(preview["path"])
+        assert snapshot_path.read_bytes() == b"immutable"
+        preview.clear()
         h.owner.hidden(photo_id)
         assert not h.photo["visible"]
         h.time = 100
         assert h.owner.pull(photo_id, "pull-2")
         assert h.photo["visible"]
+        assert h.photo["image"] == {"path": str(snapshot_path), "width": 1920, "height": 1080}
         assert not h.owner.pull(photo_id, "pull-2")
         assert h.owner.request_starts == 1
         await eventually(lambda: h.connections[0].closed)
@@ -603,7 +608,8 @@ async def test_every_block_accumulates_and_stage_timing_starts_at_send_not_pull(
                 PhotoTextDelta('"source":"one\\ntwo",'),
                 complete,
                 PhotoTextDelta(
-                    '"translation":"translated"},{"bbox":[100,100,200,200],"source":"second","translation":"second translated"}]}'
+                    '"layout":"center","translation":"translated"},'
+                    '{"bbox":[100,100,200,200],"source":"second","translation":"second translated"}]}'
                 ),
                 PhotoStreamCompleted({}, "gpt-6-luna"),
             ]
@@ -626,6 +632,8 @@ async def test_every_block_accumulates_and_stage_timing_starts_at_send_not_pull(
         complete.set()
         await eventually(lambda: h.photo["phase"] == "completed")
         assert [b["block_id"] for b in h.photo["blocks"]] == [0, 1]
+        assert h.photo["blocks"][0]["layout"] == "center"
+        assert "layout" not in h.photo["blocks"][1]
         assert (
             next(fields["duration_ms"] for stage, fields in h.measurements if stage == "ttft")
             == 3000

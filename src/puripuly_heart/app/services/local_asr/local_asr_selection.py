@@ -4,27 +4,21 @@ from dataclasses import dataclass
 
 from puripuly_heart.core.local_asr.local_asr_provisioning import LocalASRProvisioningSnapshot
 from puripuly_heart.core.local_asr.local_stt_assets import (
-    FUN_ASR_MLT_NANO_MODEL_ID,
-    FUN_ASR_NANO_MODEL_ID,
-    GIGAAM_MODEL_ID,
-    GRANITE_MODEL_ID,
-    PARAKEET_JAPANESE_MODEL_ID,
+    COHERE_GPU_MODEL_ID,
+    KANARIA_JAPANESE_MODEL_ID,
     REQUIRED_CPU_LOCAL_STT_MODEL_IDS,
 )
 from puripuly_heart.core.local_asr.local_stt_catalog import (
+    COHERE_SUPPORTED_LANGUAGE_CODES,
+    LOCAL_CPU_DIRECT_MODEL_BY_PROVIDER,
+    LOCAL_GPU_MODEL_BY_PROVIDER,
     LocalSTTUnsupportedLanguageError,
+    canonical_local_stt_language_code,
     local_cpu_model_supports_language,
     resolve_cpu_auto_model,
 )
 
 LOCAL_CPU_AUTO_PROVIDER = "local_cpu_auto"
-LOCAL_CPU_DIRECT_MODEL_BY_PROVIDER = {
-    "local_granite": GRANITE_MODEL_ID,
-    "local_gigaam": GIGAAM_MODEL_ID,
-    "local_fun_asr_nano": FUN_ASR_NANO_MODEL_ID,
-    "local_fun_asr_mlt_nano": FUN_ASR_MLT_NANO_MODEL_ID,
-    "local_parakeet_ja": PARAKEET_JAPANESE_MODEL_ID,
-}
 LOCAL_CPU_PROVIDERS = frozenset({LOCAL_CPU_AUTO_PROVIDER, *LOCAL_CPU_DIRECT_MODEL_BY_PROVIDER})
 
 
@@ -68,6 +62,17 @@ def resolve_local_asr_selection(
             model_id=model_id,
             supported=model_id is not None,
         )
+    if provider in LOCAL_GPU_MODEL_BY_PROVIDER:
+        model_id = LOCAL_GPU_MODEL_BY_PROVIDER[provider]
+        return LocalASRSelectionDecision(
+            provider,
+            provider,
+            source_language,
+            model_id,
+            model_id != COHERE_GPU_MODEL_ID
+            or canonical_local_stt_language_code(source_language)
+            in COHERE_SUPPORTED_LANGUAGE_CODES,
+        )
     model_id = LOCAL_CPU_DIRECT_MODEL_BY_PROVIDER.get(provider)
     if model_id is None:
         return LocalASRSelectionDecision(
@@ -84,3 +89,8 @@ def resolve_local_asr_selection(
         model_id=model_id,
         supported=local_cpu_model_supports_language(model_id, source_language),
     )
+
+
+def local_asr_uses_kanaria_hotwords(provider: str, source_language: str) -> bool:
+    selection = resolve_local_asr_selection(provider, source_language)
+    return selection.supported and selection.model_id == KANARIA_JAPANESE_MODEL_ID

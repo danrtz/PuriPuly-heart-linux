@@ -209,6 +209,24 @@ def adapter(control, *, watching=False):
 
 
 @pytest.mark.asyncio
+async def test_custom_photo_settings_never_reach_cloud_context(catalog):
+    control = Control(catalog)
+    control.settings["intent"]["photo"].update(
+        route="custom",
+        model="private-vision-model",
+        base_url="http://private-host",
+        extra_body={"sampling": "private-value"},
+    )
+    context = project_settings({"settings": control.settings})
+    assert context["settings"]["photo.route"] == "custom"
+    assert "private-" not in json.dumps(context)
+    schemas = app_tool_schemas(catalog)
+    fields = schemas["manage_proposal"]["properties"]["changes"]["properties"]
+    assert "custom" in fields["photo.route"]["enum"]
+    assert not {"photo.base_url", "photo.model", "photo.extra_body_json"} & fields.keys()
+
+
+@pytest.mark.asyncio
 async def test_photo_settings_change_through_the_normal_approval_card(catalog):
     control = Control(catalog)
     tools, _actions, _events = adapter(control)
@@ -232,6 +250,31 @@ async def test_photo_settings_change_through_the_normal_approval_card(catalog):
             "manage_proposal", {"action": "settings", "changes": {"photo.route": "openai-api"}}
         )
         assert rejected["status"] != "needs_confirmation"
+    finally:
+        await tools.close()
+
+
+@pytest.mark.asyncio
+async def test_current_agent_asr_choices_admit_cohere_and_reject_retired_providers(catalog):
+    control = Control(catalog)
+    tools, _actions, _events = adapter(control)
+    try:
+        changes = {"stt.provider": "local_cohere_gpu", "peer_stt.provider": "local_cohere_nano"}
+        proposed = await tools.execute(
+            "manage_proposal", {"action": "settings", "changes": changes}
+        )
+        assert proposed["status"] == "needs_confirmation"
+        await tools.confirm(proposed["confirmation"]["id"], True)
+        assert control.submissions[0]["changes"] == changes
+        for key, retired in (
+            ("stt.provider", "local_fun_asr_mlt_nano"),
+            ("peer_stt.provider", "local_granite"),
+        ):
+            rejected = await tools.execute(
+                "manage_proposal", {"action": "settings", "changes": {key: retired}}
+            )
+            assert rejected["status"] != "needs_confirmation"
+        assert len(control.submissions) == 1
     finally:
         await tools.close()
 
