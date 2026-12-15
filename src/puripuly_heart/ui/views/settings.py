@@ -167,6 +167,7 @@ from puripuly_heart.core.chatbox_format import (
 from puripuly_heart.core.diagnostics import exception_diagnostics
 from puripuly_heart.core.http_extensions import http_extension_secret_key
 from puripuly_heart.core.language import get_stt_compatibility_warning
+from puripuly_heart.core.overlay.reply_context import ReplyStudy
 from puripuly_heart.core.photo.coordinates import inferred_coordinates
 from puripuly_heart.core.stt.custom import (
     CustomSTTConfigurationError,
@@ -525,6 +526,7 @@ class SettingsView(ft.Column):
 
         # Callbacks (assigned by App)
         self.on_settings_changed: Callable[[ImmediateSettingsIntent], None] | None = None
+        self.reply_study: Callable[[], ReplyStudy | None] = lambda: None
         self.on_prompt_apply_settings: Callable[[PromptApplyIntent], None] | None = None
         self.on_pending_prompt_changed: Callable[[PromptApplyIntent], None] | None = None
         self.on_providers_changed: Callable[[], None] | None = None
@@ -7303,6 +7305,91 @@ class SettingsView(ft.Column):
             return
         self.page.show_dialog(self._reply_profile_dialog())
 
+    def _reply_study_controls(self) -> ft.Control:
+        session = self.reply_study()
+        examples = session.examples() if session else ()
+        if not session or not examples:
+            return ft.Text(t("assist.study_empty"), color=COLOR_SECONDARY, size=14)
+        pronunciation = ft.Text(color=COLOR_PRIMARY, size=16, selectable=True)
+        meaning = ft.Text(size=17, selectable=True)
+        details = ft.Text(color=COLOR_SECONDARY, size=15, selectable=True, visible=False)
+        selected = ft.Dropdown(
+            label=t("assist.recent"),
+            value="0",
+            width=520,
+            menu_height=260,
+            options=[
+                ft.DropdownOption(key=str(i), text=option.text)
+                for i, (_, _, option) in enumerate(examples)
+            ],
+        )
+        revision = 0
+
+        def select(e):
+            nonlocal revision
+            revision += 1
+            _, _, option = examples[int(selected.value)]
+            pronunciation.value = option.pronunciation
+            pronunciation.visible = bool(option.pronunciation)
+            meaning.value = option.meaning
+            details.visible = False
+            explain_button.disabled = False
+            if e is not None:
+                panel.update()
+
+        async def explain(e):
+            request = revision
+            details.visible = True
+            details.value = t("assist.thinking")
+            explain_button.disabled = True
+            panel.update()
+            text = await session.explain(examples[int(selected.value)])
+            if request == revision and is_control_mounted(panel):
+                details.value = text or t("assist.busy")
+                explain_button.disabled = False
+                panel.update()
+
+        def feedback(step):
+            async def click(e):
+                nonlocal revision
+                revision += 1
+                lang = examples[int(selected.value)][0]
+                current = session.adjust(lang, step)
+                details.value = (
+                    t("assist.adjusted", language=lang.upper(), step=f"{current:+d}")
+                    if current is not None
+                    else t("assist.adaptive_only")
+                )
+                details.visible = True
+                explain_button.disabled = False
+                panel.update()
+
+            return click
+
+        explain_button = ft.FilledTonalButton(t("assist.explain"), on_click=explain)
+        selected.on_select = select
+        panel = ft.Column(
+            tight=True,
+            spacing=8,
+            controls=[
+                selected,
+                pronunciation,
+                meaning,
+                ft.Row(
+                    wrap=True,
+                    spacing=8,
+                    controls=[
+                        explain_button,
+                        ft.TextButton(t("assist.easier"), on_click=feedback(-1)),
+                        ft.TextButton(t("assist.harder"), on_click=feedback(1)),
+                    ],
+                ),
+                details,
+            ],
+        )
+        select(None)
+        return panel
+
     def _reply_profile_dialog(self) -> ft.AlertDialog:
         prefs = self._overlay_snapshot.assist_preferences
         interests = ft.TextField(
@@ -7356,6 +7443,8 @@ class SettingsView(ft.Column):
                         ft.Row(controls=[style, level], spacing=14),
                         ft.Text(t("assist.japanese"), size=14, color=COLOR_SECONDARY),
                         quiet,
+                        ft.Divider(height=1, color=COLOR_DIVIDER),
+                        self._reply_study_controls(),
                     ],
                 ),
             ),

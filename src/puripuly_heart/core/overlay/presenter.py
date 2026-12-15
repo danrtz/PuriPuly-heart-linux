@@ -10,6 +10,7 @@ from uuid import UUID
 from puripuly_heart.config.assist_preferences import AssistPreferences
 from puripuly_heart.config.overlay_calibration import OverlayCalibration
 from puripuly_heart.core.clock import Clock, SystemClock
+from puripuly_heart.core.overlay.reply_context import ReplyStudy
 from puripuly_heart.core.readings import ReadingService
 
 from .conversation_assist import ConversationAssist
@@ -726,7 +727,6 @@ class OverlayPresenter(OverlaySink):
         )
         if (
             changed
-            and not attribution_only
             and self.conversation_assist
             and self.show_translation
             and self.translation_enabled
@@ -816,6 +816,9 @@ class OverlayPresenter(OverlaySink):
                     and entry.peer_fragments
                 )
             await self._publish_if_changed()
+
+    def reply_study(self) -> ReplyStudy | None:
+        return self._assist
 
     def _start_assist(self) -> ConversationAssist:
         if self._assist is None:

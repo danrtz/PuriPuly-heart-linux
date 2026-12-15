@@ -31,6 +31,7 @@ from puripuly_heart.config.settings_vnext.schema import AppSettingsVNext
 from puripuly_heart.core.http_extensions import LoadedHttpExtension
 from puripuly_heart.core.messages import TransactionResult
 from puripuly_heart.core.orchestrator.self_translation_channel import TextSubmissionAdmission
+from puripuly_heart.core.overlay.reply_context import ReplyStudy
 
 
 class UiInputRuntimePort(Protocol):
@@ -244,6 +245,8 @@ class UiAudioTestRuntimePort(Protocol):
 
 
 class UiOverlayRuntimePort(Protocol):
+    def reply_study(self) -> ReplyStudy | None: ...
+
     async def set_overlay_enabled(self, enabled: bool) -> object: ...
 
     async def wait_overlay_transition(self) -> dict[str, object]: ...

@@ -44,6 +44,7 @@ from puripuly_heart.app.services.application_shutdown import (
 from puripuly_heart.config.alibaba_connection import AlibabaEndpointMode, AlibabaRegion
 from puripuly_heart.config.settings_vnext.schema import AppSettingsVNext
 from puripuly_heart.core.orchestrator.self_translation_channel import TextSubmissionAdmission
+from puripuly_heart.core.overlay.reply_context import ReplyStudy
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +72,8 @@ class UiApplicationFactoryPort(Protocol):
 
 
 class UiApplicationPort(Protocol):
+    def reply_study(self) -> ReplyStudy | None: ...
+
     def model_asset_entries(self) -> tuple[object, ...]: ...
 
     async def refresh_model_assets(self) -> tuple[object, ...]: ...

@@ -703,6 +703,7 @@ class TranslatorApp:
             http_extension_registry=self.application.http_extension_registry()
         )
         self.view_settings.bind_recent_language_queue(self.view_dashboard)
+        self.view_settings.reply_study = self.application.reply_study
         self.conversation_history = ConversationHistory()
         agent_chat = self.application.agent_chat()
         if agent_chat is None:

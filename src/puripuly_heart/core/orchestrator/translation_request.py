@@ -18,6 +18,7 @@ from puripuly_heart.core.diagnostics import emit_failure
 from puripuly_heart.core.language import get_llm_language_name, map_detected_language_for_llm
 from puripuly_heart.core.llm.latency import observe_request
 from puripuly_heart.core.llm.provider import SemaphoreLLMProvider
+from puripuly_heart.core.local_translation.priority import translation_priority
 from puripuly_heart.core.messages import (
     SEVERITY_ERROR,
     ErrorDiagnostics,
@@ -827,24 +828,27 @@ class TranslationRequestOwner:
             applied_mode = prepared.applied_context_mode
             context_texts = prepared.context_texts
             self._record_latency(request, "llm_request_start")
-            with observe_request(
-                sink=self.diagnostics.runtime_logging,
-                utterance_id=request.utterance_id,
-                parent_utterance_id=request.parent_utterance_id,
-                channel=request.channel,
-                kind=(
-                    f"peer_{request.peer_request_kind}"
-                    if request.peer_caption_revision
-                    else request.turn_kind or request.channel
-                ),
-                source_language=source_language,
-                target_language=request.target_language,
-                provider_generation=generation,
-                input_chars=len(request.text),
-                prompt_chars=len(prepared.system_prompt),
-                context_chars=len(prepared.context),
-                clock=self.clock.now,
-            ) as observation:
+            with (
+                observe_request(
+                    sink=self.diagnostics.runtime_logging,
+                    utterance_id=request.utterance_id,
+                    parent_utterance_id=request.parent_utterance_id,
+                    channel=request.channel,
+                    kind=(
+                        f"peer_{request.peer_request_kind}"
+                        if request.peer_caption_revision
+                        else request.turn_kind or request.channel
+                    ),
+                    source_language=source_language,
+                    target_language=request.target_language,
+                    provider_generation=generation,
+                    input_chars=len(request.text),
+                    prompt_chars=len(prepared.system_prompt),
+                    context_chars=len(prepared.context),
+                    clock=self.clock.now,
+                ) as observation,
+                translation_priority.foreground(),
+            ):
                 try:
                     try:
                         if terminal_failure is not None:
