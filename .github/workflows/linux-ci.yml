@@ -1,0 +1,75 @@
+name: Linux CI
+
+on:
+  pull_request:
+    branches: [linux-port]
+  push:
+    branches: [linux-port]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Python build, lint and tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install desktop and audio libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libportaudio2 pulseaudio-utils libgtk-layer-shell0 fonts-noto-cjk
+      - uses: ./.github/actions/setup-uv-environment
+        with:
+          python-version: "3.14.10"
+          uv-version: "0.13.12"
+          sync-args: --extra dev
+          lock-mode: locked
+      - name: Build application wheel
+        run: uv build --wheel --out-dir "$RUNNER_TEMP/wheels"
+      - name: Check Python style
+        run: |
+          .venv/bin/ruff check .
+          .venv/bin/black --check .
+      - name: Run full Python suite
+        env:
+          PYTHON_KEYRING_BACKEND: keyring.backends.null.Keyring
+        run: |
+          .venv/bin/python -m pytest --capture=fd -n 2 --dist=loadfile \
+            --max-worker-restart=0 --tb=short -o faulthandler_timeout=90 tests
+
+  native:
+    name: Linux overlay and speech workers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      TRANSCRIBE_CMAKE_ARGS: -DTRANSCRIBE_USE_SYSTEM_BLAS=OFF
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config glslc libvulkan-dev spirv-headers \
+            libgtk-3-dev libgtk-layer-shell-dev libpango1.0-dev fonts-noto-cjk
+      - name: Build GTK caption helper
+        run: |
+          cc -shared -fPIC -O2 -Wall -Wextra -o "$RUNNER_TEMP/libpuripuly-gtk-rgba.so" \
+            native/linux/gtk_rgba.c $(pkg-config --cflags --libs gtk+-3.0 gtk-layer-shell-0) -ldl
+      - name: Test OpenXR overlay
+        run: cargo test --locked --manifest-path native/overlay/Cargo.toml
+      - name: Test Kanaria speech worker
+        run: cargo test --locked --manifest-path native/kanaria_asr_worker/Cargo.toml
+      - name: Test Vulkan speech worker
+        run: cargo test --locked --manifest-path native/asr_worker/Cargo.toml

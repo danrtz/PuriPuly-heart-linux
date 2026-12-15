@@ -254,5 +254,6 @@ opencode.json
 /scripts/linux/*
 !/scripts/linux/build-native.sh
 !/scripts/linux/install-user.sh
+!/scripts/linux/install-neural-readings.py
 
 /diagnostics/

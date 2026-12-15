@@ -934,3 +934,37 @@ INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
 DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM OTHER
 DEALINGS IN THE FONT SOFTWARE.
+
+----
+
+Reading guide data (modified, offline tables)
+
+readings_ja.json
+National Diet Library, Japan, furigana-annotated bibliographic corpus.
+https://github.com/ndl-lab/huriganacorpus-ndlbib
+https://creativecommons.org/licenses/by/4.0/
+Selected and aggregated adjacent compound readings, excluding published errata.
+
+readings_zh.json
+Kakao Brain, CPP training split, g2pM, Apache License 2.0.
+https://github.com/kakaobrain/g2pM
+See licenses/G2PM-LICENSE.txt. Aggregated marked-character contexts and
+converted numbered tones to diacritics.
+
+readings_ko.json
+English Wiktionary contributors, Korean entries via Tatu Ylonen's
+Wiktextract and Kaikki.org, https://kaikki.org/dictionary/Korean/
+https://en.wiktionary.org/wiki/Special:History/물엿 (example history)
+Selected compound spellings and derived insertion indices from phonetic Hangul.
+This adapted table is distributed under CC BY-SA 4.0.
+https://creativecommons.org/licenses/by-sa/4.0/
+
+ja_context.json.gz
+Compact weights trained using the National Diet Library, Japan, Aozora
+furigana corpus and synthetic Japanese contexts. The corpus is marked
+No Copyright by its publisher.
+https://github.com/ndl-lab/huriganacorpus-aozora
+https://github.com/ndl-lab/huriganacorpus-aozora/blob/main/LICENSE
+Synthetic labels were checked with pakutoma's Jasmine Yomi 0.8B Q4_K_M.
+https://huggingface.co/pakutoma/jasmine-yomi-0.8b-GGUF
+No Jasmine model files or original Aozora texts are distributed.

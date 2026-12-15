@@ -7,9 +7,10 @@ import regex
 from puripuly_heart.domain.readings import ReadingContext
 
 HAN = regex.compile(r"\p{sc=Han}")
-HANGUL = regex.compile("[가-힣]+")
+_SYLLABLES = r"(?:[가-힣]|[ᄀ-ᄒ][ᅡ-ᅵ][ᆨ-ᇂ]?)+"
+HANGUL = regex.compile(_SYLLABLES)
 _KANA = regex.compile(r"[\p{sc=Hiragana}\p{sc=Katakana}]")
-_SCRIPT_RUN = regex.compile(r"[가-힣]+|[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}ー]+")
+_SCRIPT_RUN = regex.compile(_SYLLABLES + r"|[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}ー]+")
 _ALIASES = {"jpn": "ja", "kor": "ko", "zho": "zh", "chi": "zh", "cmn": "zh"}
 _UNSPECIFIED = {"auto", "mul", "und", "unknown", "multilingual"}
 MAX_INPUT_SIZE = 8192
@@ -69,7 +70,7 @@ def resolve(text: str, context: ReadingContext, enabled: frozenset[str]) -> Lang
         else:
             for token in _SCRIPT_RUN.finditer(text, start, end):
                 left, right = token.span()
-                if "가" <= text[left] <= "힣":
+                if HANGUL.match(text, left, right):
                     if "ko" in enabled:
                         result.append((left, right, "ko"))
                 elif (
