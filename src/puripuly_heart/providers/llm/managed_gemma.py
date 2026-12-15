@@ -18,6 +18,7 @@ from puripuly_heart.core.llm.latency import (
     observe_attempt,
 )
 from puripuly_heart.core.local_translation.assets import GEMMA_26B_MODEL_ID, GemmaModelSpec
+from puripuly_heart.core.local_translation.priority import translation_priority
 from puripuly_heart.core.local_translation.runtime import (
     ManagedGemmaCompletion,
     ManagedGemmaMetrics,
@@ -438,7 +439,10 @@ class ManagedGemmaLLMProvider:
             if self.spec is not None and self.spec.model_id == GEMMA_26B_MODEL_ID
             else MANAGED_GEMMA_MODEL_ALIAS
         )
-        with observe_attempt(provider="managed_gemma", model=model):
+        with (
+            observe_attempt(provider="managed_gemma", model=model),
+            translation_priority.foreground(),
+        ):
             response = await self.runtime.translate(**runtime_kwargs)  # type: ignore[arg-type]
             request = current_request()
             if request is not None:

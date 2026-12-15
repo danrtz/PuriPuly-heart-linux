@@ -8,7 +8,7 @@ from puripuly_heart.config.desktop_overlay_values import (
     DESKTOP_FLET_DEFAULT_BACKGROUND_ALPHA,
     DESKTOP_FLET_DEFAULT_TEXT_SCALE,
 )
-from puripuly_heart.core.overlay.protocol import OverlayPresentationSnapshot
+from puripuly_heart.core.overlay.protocol import OverlayPresentationSnapshot, ReplyOption
 from puripuly_heart.ui.fonts import FONT_FAMILY_NOTO_SANS_CJK_JP
 from puripuly_heart.ui.theme import COLOR_BACKGROUND
 
@@ -345,6 +345,7 @@ class DesktopCaptionSlot:
     card_width: float = 0.0
     card_text_width: float = 0.0
     active: bool = False
+    reply_options: tuple[ReplyOption, ...] = ()
 
     @property
     def reading_eligible(self) -> bool:
@@ -478,3 +479,4 @@ class _RetainedDesktopCaptionSurface:
     secondary_texts: tuple[Any, ...]
     empty_lock_action: Any
     speaker_divider: Any
+    reply_rail: Any

@@ -91,6 +91,7 @@ from puripuly_heart.core.lifecycle import (
 )
 from puripuly_heart.core.messages import ErrorDiagnostics
 from puripuly_heart.core.orchestrator.self_translation_channel import TextSubmissionAdmission
+from puripuly_heart.core.overlay.reply_context import ReplyStudy
 from puripuly_heart.core.runtime.github_star_prompt import GithubStarPromptRuntime
 from puripuly_heart.core.runtime.oauth import OAuthRuntime
 from puripuly_heart.core.updater import check_for_update
@@ -994,6 +995,9 @@ class UiApplicationBoundary:
         result = await self._provider.apply_providers(settings)
         await self._publish_osc_state()
         return result
+
+    def reply_study(self) -> ReplyStudy | None:
+        return self._overlay.reply_study()
 
     def settings_overlay_snapshot(self) -> OverlaySettingsSnapshot | None:
         return self._settings.overlay_snapshot()

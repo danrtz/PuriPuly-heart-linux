@@ -1,0 +1,521 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import signal
+from dataclasses import replace
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
+
+import flet as ft
+import httpx
+import pytest
+
+from puripuly_heart.app.ports.settings_view import ConversationAssistSettingsIntent
+from puripuly_heart.app.services.settings.settings_application import (
+    materialize_immediate_settings_intent,
+    overlay_settings_snapshot,
+)
+from puripuly_heart.app.wiring.wiring_overlay_factory import (
+    overlay_runtime_intent_from_vnext,
+    resolve_overlay_config,
+)
+from puripuly_heart.config.assist_preferences import AssistPreferences
+from puripuly_heart.config.overlay_calibration import OverlayCalibration
+from puripuly_heart.config.settings_vnext.facade import load_vnext_settings, save_vnext_settings
+from puripuly_heart.config.settings_vnext.schema import AppSettingsVNext
+from puripuly_heart.core.local_translation.priority import TranslationPriority
+from puripuly_heart.core.overlay.conversation_assist import (
+    ConversationAssist,
+    LocalReplyModel,
+    _parse,
+)
+from puripuly_heart.core.overlay.presenter import OverlayPresenter
+from puripuly_heart.core.overlay.protocol import OverlayPresentationSnapshot, ReplyOption
+from puripuly_heart.core.overlay.reply_context import (
+    ReplyMemory,
+    distinct,
+    japanese_tip,
+    matches_script,
+    mood,
+    starter,
+    unconfirmed_time,
+)
+from puripuly_heart.core.overlay.sink import (
+    SelfActiveUpdate,
+    SelfTranscriptFinal,
+    TranslationFinal,
+    TranslationStreamUpdate,
+)
+from puripuly_heart.domain.models import SpeakerAssignment, SpeakerAttribution, SpeakerKey
+from puripuly_heart.ui.desktop_overlay_surface import renderer
+from puripuly_heart.ui.views.settings import SettingsView
+
+
+def peer(seq, text):
+    return TranslationFinal(
+        event_id=str(seq),
+        seq=seq,
+        utterance_id=uuid4(),
+        channel="peer",
+        created_at=seq,
+        text="Want to play?",
+        source_text=text,
+        source_language="ja",
+        target_language="en",
+    )
+
+
+def spoken(seq, text):
+    return SelfTranscriptFinal(
+        event_id=str(seq),
+        seq=seq,
+        utterance_id=uuid4(),
+        channel="self",
+        created_at=seq,
+        text=text,
+        source_language="en",
+        target_language="ja",
+    )
+
+
+class PendingModel:
+    def __init__(self):
+        self.started = asyncio.Event()
+        self.ready = asyncio.Event()
+        self.requests = []
+        self.closed = False
+
+    async def start(self):
+        pass
+
+    async def generate(self, turns, reply, meaning):
+        self.requests.append((turns, reply, meaning))
+        self.started.set()
+        await self.ready.wait()
+        return (ReplyOption("何時？", "なんじ？", "What time?"),)
+
+    async def close(self):
+        self.closed = True
+
+
+def test_overlay_setting_round_trip_and_default(tmp_path):
+    settings = AppSettingsVNext()
+    view = SettingsView()
+    view._overlay_snapshot = overlay_settings_snapshot(settings)
+    assert not view._overlay_snapshot.conversation_assist
+    events = []
+    view.on_settings_changed = events.append
+    view._on_assist_click(None)
+    assert events == [ConversationAssistSettingsIntent(True)]
+    updated = materialize_immediate_settings_intent(settings, events[0])
+    prefs = AssistPreferences("guitar", "intermediate", "friendly", False)
+    view._save_reply_profile(prefs)
+    assert events[-1] == ConversationAssistSettingsIntent(True, prefs)
+    assert view._reply_profile_dialog().content.content.controls[1].value == "guitar"
+    updated = materialize_immediate_settings_intent(updated, events[-1])
+    path = tmp_path / "settings.json"
+    assert save_vnext_settings(path, updated).ok
+    loaded = load_vnext_settings(path).settings
+    for target in ("steamvr", "desktop"):
+        runtime = overlay_runtime_intent_from_vnext(loaded, enabled=True)
+        assert resolve_overlay_config(replace(runtime, target=target)).conversation_assist
+        assert resolve_overlay_config(replace(runtime, target=target)).assist_preferences == prefs
+    view._on_assist_click(None)
+    assert events[-1] == ConversationAssistSettingsIntent(False)
+    assert (
+        materialize_immediate_settings_intent(loaded, events[-1]).intent.overlay.assist_preferences
+        == prefs
+    )
+
+
+async def test_caption_does_not_wait_for_replies_and_toggle_clears_them():
+    model = PendingModel()
+    p = OverlayPresenter(OverlayCalibration(), conversation_assist=True)
+    p._assist = ConversationAssist(p._refresh_assist, model)
+    try:
+        await asyncio.wait_for(p.emit(peer(1, "一緒に遊ぶ？")), 1)
+        assert p.snapshot().blocks[0].primary_text == "Want to play?"
+        assert not p.snapshot().blocks[0].reply_options
+        expires = p.snapshot_expirations()
+        await asyncio.wait_for(model.started.wait(), 2)
+        model.ready.set()
+        await p._assist._job
+        snapshot = OverlayPresentationSnapshot.from_dict(p.snapshot().to_dict())
+        assert snapshot.blocks[0].reply_options[0].text == "何時？"
+        assert p.snapshot_expirations() == expires
+        plan = renderer.build_desktop_caption_plan(snapshot)
+        surface = renderer._build_retained_desktop_caption_surface(
+            ft, plan, empty_lock_label="", on_empty_lock=None, preview=False
+        )
+        assert surface.reply_rail.visible
+        await p.update_display_preferences(
+            show_translation=True, show_peer_original=True, conversation_assist=False
+        )
+        assert not p.snapshot().blocks[0].reply_options and model.closed
+        renderer._apply_retained_desktop_caption_plan(
+            ft, surface, renderer.build_desktop_caption_plan(p.snapshot()), empty_lock_label=""
+        )
+        assert not surface.reply_rail.visible and surface.reply_rail.content is None
+    finally:
+        await p.close()
+
+
+async def test_real_turns_replace_interrupted_suggestions():
+    model = PendingModel()
+    published = []
+
+    async def publish():
+        published.append(True)
+
+    assist = ConversationAssist(publish, model)
+    try:
+        first = peer(1, "ゲームする？")
+        assist.observe(first)
+        await asyncio.wait_for(model.started.wait(), 2)
+        old = assist._job
+        assist.observe(
+            SelfActiveUpdate(
+                event_id="2",
+                seq=2,
+                utterance_id=uuid4(),
+                channel="self",
+                created_at=2,
+                occupant_key="self:2",
+                text="I like building cities.",
+                caption_complete=True,
+            )
+        )
+        await asyncio.gather(old, return_exceptions=True)
+        assert old.cancelled() and not published
+        model.ready.set()
+        second = replace(peer(3, "それ、面白そう。"), text="That sounds fun.")
+        assist.observe(second)
+        await assist._job
+        assert model.requests[-1] == (
+            [
+                ("peer", "ゲームする？"),
+                ("me", "I like building cities."),
+                ("peer", "それ、面白そう。"),
+            ],
+            "ja",
+            "en",
+        )
+        assert not assist.options_for(first.utterance_id)
+        assert assist.options_for(second.utterance_id)
+        assist.observe(spoken(4, "Minecraft"))
+        assert not assist.options_for(second.utterance_id)
+        assert all(words != "何時？" for _, words in assist._turns.values())
+        for seq in range(5, 30):
+            assist.observe(spoken(seq, "a" * 200))
+        assist.observe(peer(31, "まだ？"))
+        await assist._job
+        assert len(assist._turns) <= 14
+        assert sum(len(s) for _, s in model.requests[-1][0]) <= 1000
+        assist._last -= 121
+        assist.observe(peer(32, "こんにちは"))
+        await assist._job
+        assert model.requests[-1][0] == [("peer", "こんにちは")]
+        assist.reset()
+        assert not assist._turns and assist._idle is None
+    finally:
+        await assist.close()
+
+
+async def test_disabled_or_unknown_language_and_missing_worker_never_block_captions():
+    model = PendingModel()
+    model.start = AsyncMock(side_effect=FileNotFoundError)
+    p = OverlayPresenter(OverlayCalibration())
+    try:
+        await p.emit(peer(1, "ゲームする？"))
+        assert p._assist is None
+        p._assist = ConversationAssist(p._refresh_assist, model)
+        await p.update_display_preferences(
+            show_translation=True, show_peer_original=True, conversation_assist=True
+        )
+        await p.emit(replace(peer(2, "映画を見る。"), source_language="auto"))
+        assert p._assist._job is None
+        p.reset_scene()
+        await p.emit(replace(peer(3, "見て。"), text="Look."))
+        await p._assist._job
+        assert not model.requests and model.closed
+        assert any(b.primary_text == "Look." for b in p.snapshot().blocks)
+        assert all(not b.reply_options for b in p.snapshot().blocks)
+    finally:
+        await p.close()
+
+
+async def test_pause_question_is_cancelled_by_new_speech(monkeypatch):
+    monkeypatch.setattr("puripuly_heart.core.overlay.conversation_assist._QUIET_SECONDS", 0.50)
+    model = PendingModel()
+    model.generate = AsyncMock(
+        return_value=(
+            ReplyOption("好啊", "hǎo a", "Great"),
+            ReplyOption("不错", "bú cuò", "Nice"),
+            ReplyOption("去哪？", "qù nǎ", "Where to?"),
+        )
+    )
+    posted = []
+    ready = asyncio.Event()
+
+    async def publish():
+        posted.append(len(assist.options_for(assist._current)))
+        ready.set()
+
+    assist = ConversationAssist(publish, model)
+    try:
+        assist.observe(replace(peer(1, "去玩。"), source_language="zh-CN"))
+        await asyncio.wait_for(ready.wait(), 1)
+        assert posted == [2]
+        delayed = assist._job
+        assist.observe(spoken(2, "Let's go."))
+        await asyncio.gather(delayed, return_exceptions=True)
+        assert delayed.cancelled() and posted == [2]
+        assist.observe(replace(peer(3, "一起玩。"), source_language="zh-CN"))
+        await assist._job
+        assert posted == [2, 2, 3]
+        assist.configure(AssistPreferences(quiet_followup=False))
+        assist.observe(replace(peer(4, "一起玩。"), source_language="zh-CN"))
+        await assist._job
+        assert posted == [2, 2, 3, 3]
+    finally:
+        await assist.close()
+
+
+def test_assist_multilingual_readings_and_unverified_biography():
+    assert _parse("ギター|Guitar", "ja")[0].pronunciation == "ぎたー"
+    assert "hǎo" in _parse("好啊|Okay", "zh")[0].pronunciation
+    assert "annyeong" in _parse("안녕하세요|Hi", "ko")[0].pronunciation
+    assert _parse("D’accord|Okay", "fr")[0].pronunciation == ""
+    assert not _parse("東京に住んでいます|I live in Tokyo.\n二十歳です|I'm 20", "ja")
+    assert not _parse("他の曜日も大丈夫だよ|Other days are fine too.", "ja")
+    assert not _parse("我做拉面啦|I made ramen", "zh")
+    assert _parse("すごいね！すごいね|Amazing!", "ja")[0].text == "すごいね！"
+
+
+def test_structured_options_ignore_placeholders_duplicates_and_bad_lines():
+    text = "1. 何時がいい？|What time?\n何時がいい？|When?\n〇〇です|XX\nnote\n3時なら|At three.\nいいよ|Sure.\nええ|Yes."
+    options = _parse(text, "ja")
+    assert len(options) == 3 and options[0].pronunciation == "なんじがいい？"
+    assert options[1].text == "3時なら"
+
+
+def test_nested_translation_always_resumes_worker():
+    p = TranslationPriority()
+    worker = Mock()
+    p.register(worker)
+    with pytest.raises(RuntimeError), p.foreground():
+        with p.foreground():
+            raise RuntimeError()
+    assert [c.args[0] for c in worker.send_signal.call_args_list] == [
+        signal.SIGSTOP,
+        signal.SIGCONT,
+    ]
+    p.unregister(worker)
+
+
+class StreamingModel(PendingModel):
+    def __init__(self):
+        super().__init__()
+        self.calibration = {}
+        self.explaining = asyncio.Event()
+
+    async def stream(self, turns, reply, meaning):
+        self.requests.append((turns, reply, meaning))
+        yield ReplyOption("楽しそうですね", "たのしそうですね", "That sounds fun.")
+        self.started.set()
+        await self.ready.wait()
+        yield ReplyOption("楽しそうですね！", "たのしそうですね！", "That sounds fun!")
+        yield ReplyOption("どこに行く？", "どこにいく？", "Where shall we go?")
+
+    async def explain(self, row, reply, meaning):
+        self.explaining.set()
+        await self.ready.wait()
+        return "A gentle reaction."
+
+
+def preview(event):
+    return TranslationStreamUpdate(
+        event_id="preview",
+        seq=0,
+        utterance_id=event.utterance_id,
+        channel="peer",
+        created_at=0,
+        source_text=event.source_text,
+        source_language="ja",
+        target_language="en",
+        text="Want",
+    )
+
+
+async def test_prefetch_is_invisible_until_confirmation_and_streams_unique_rows():
+    model = StreamingModel()
+    publish = AsyncMock()
+    service = ConversationAssist(publish, model)
+    event = peer(1, "一緒に遊ぶ？")
+    try:
+        service.observe(preview(event))
+        await asyncio.wait_for(model.started.wait(), 2)
+        assert service.examples() == () and not service.options_for(event.utterance_id)
+        publish.assert_not_awaited()
+        service.observe(event)
+        assert len(service.options_for(event.utterance_id)) == 1
+        model.ready.set()
+        await service._job
+        assert len(service.options_for(event.utterance_id)) == 2
+        assert len(model.requests) == 1
+        publish.assert_awaited_once()
+    finally:
+        await service.close()
+
+
+async def test_corrected_source_cancels_speculation_and_new_speech_stops_explanation():
+    model = StreamingModel()
+    service = ConversationAssist(AsyncMock(), model)
+    event = peer(1, "遊ぼう")
+    try:
+        service.observe(preview(event))
+        await asyncio.wait_for(model.started.wait(), 2)
+        initial = service._job
+        event = replace(event, source_text="映画を見よう")
+        service.observe(event)
+        assert not service.examples()
+        model.ready.set()
+        await service._job
+        assert initial.cancelled()
+        assert model.requests[-1][0] == [("peer", event.source_text)]
+        example = service.examples()[0]
+        model.ready.clear()
+        task = asyncio.create_task(service.explain(example))
+        await asyncio.wait_for(model.explaining.wait(), 1)
+        service.observe(spoken(2, "Okay"))
+        assert await task == "" and not service._explanations
+        model.ready.set()
+        assert await service.explain(example) == "A gentle reaction."
+        assert service.adjust("ja", -1) == -1 and not service._explanations
+        assert service.adjust("ko", 1) is None and model.calibration == {"ja": -1}
+        service._last -= 121
+        service.observe(spoken(3, "New room"))
+        assert not service.examples() and not service._cache
+        assert not await service.explain(example)
+    finally:
+        await service.close()
+
+
+async def test_only_distinct_spoken_matches_raise_adaptive_difficulty():
+    model = StreamingModel()
+    model.ready.set()
+    service = ConversationAssist(AsyncMock(), model)
+    try:
+        service.observe(peer(1, "遊ぼう"))
+        await service._job
+        for i in range(2, 7):
+            service.observe(replace(spoken(i, "楽しそうですね"), source_language="ja"))
+        assert not model.calibration
+        for i, word in enumerate(("また会いましょう", "一緒に行きたいです"), 7):
+            service._examples[uuid4()] = ("ja", "en", (ReplyOption(word, "", "Example"),))
+            service.observe(replace(spoken(i, word), source_language="ja"))
+        assert model.calibration == {"ja": 1}
+        service.configure(AssistPreferences(level="beginner"))
+        assert service.adjust("ja", 1) is None
+    finally:
+        await service.close()
+
+
+def test_recall_is_bounded_scoped_anonymous_and_does_not_guess():
+    memory = ReplyMemory()
+    key = SpeakerKey("test", "room", "secret-id")
+    attribution = SpeakerAttribution("identified", key, "test", "room")
+    one = memory.speaker(SpeakerAssignment(attribution))
+    two = memory.speaker(
+        SpeakerAssignment(replace(attribution, key=replace(key, local_speaker_id="second")))
+    )
+    assert one != two and one != "peer"
+    assert memory.speaker(SpeakerAssignment(replace(attribution, state="mixed"))) == "peer"
+    assert memory.speaker(SpeakerAssignment(replace(attribution, speaker_scope_id="new"))) == "peer"
+    for i in range(80):
+        memory.remember(uuid4(), "me", f"unrelated remark {i}")
+    memory.remember(uuid4(), one, "A castle in Minecraft")
+    memory.remember(uuid4(), two, "A village in Minecraft")
+    for _ in range(14):
+        memory.remember(uuid4(), "me", "okay")
+    context = memory.context(uuid4(), one, "Remember Minecraft?")
+    assert len(memory.recent) == 14 and len(memory.earlier) == 50
+    assert ("earlier " + one, "A castle in Minecraft") in context
+    assert "village" not in str(context) and "secret-id" not in str(context)
+    assert len(context) <= 18
+    assert "castle" not in str(memory.context(uuid4(), "peer", "Remember Minecraft?"))
+    memory.clear()
+    assert not memory.earlier and not memory.recent and not memory._labels
+
+
+def test_language_tone_privacy_and_avoid_echoes():
+    assert mood("悲しいな笑") == "support"
+    assert mood("また迷子？笑") == "banter"
+    assert mood("お時間をいただきありがとうございます") == "formal"
+    assert "秘密" in starter("どこに住んでる？", "ja", "en", "auto")
+    assert not starter("どこに住んでる？", "ja", "fr", "auto")
+    assert not starter("寂しくないよ", "ja", "en", "auto")
+    assert not matches_script("이건ですね", "ko")
+    assert not distinct(ReplyOption("何時ならいい？", "", "When?"), (), "何時がいい？")
+    assert not distinct(ReplyOption("いいね", "", "Let's play!"), (), "遊ぼう", "Let's play.")
+
+
+def test_schedule_and_japanese_study_notes():
+    assert unconfirmed_time("土曜の午後なら大丈夫|Saturday afternoon works.", "Saturday.")
+    assert unconfirmed_time("四時で大丈夫|Four works.", "Saturday after 3 pm.")
+    assert not unconfirmed_time(
+        "午後三時以降なら大丈夫|After 3 pm is fine.", "Saturday after 3 pm."
+    )
+    assert "楽しい" in japanese_tip("楽しそうですね。")
+    assert not japanese_tip("面白い！")
+
+
+async def test_explain_limits_model_to_selected_example_and_reuses_local_notes():
+    model = LocalReplyModel()
+    row = ReplyOption("Salut", "", "Hi")
+    observed = []
+
+    async def lines(system, body, limit):
+        observed.append(body)
+        yield "Salut means hi. Use it with friends. Extraneous detail."
+
+    model._lines = lines
+    explanation = await model.explain(row, "fr", "en")
+    assert explanation == "Salut means hi. Use it with friends."
+    assert observed == [{"phrase": "Salut", "gloss": "Hi"}]
+    assert "楽しそう" in await model.explain(ReplyOption("楽しそう", "", "Looks fun"), "ja", "en")
+    assert len(observed) == 1
+
+
+async def test_local_stream_decodes_complete_rows_and_rejects_conflicting_times():
+    model = LocalReplyModel()
+
+    async def handle(request):
+        body = json.loads(request.content)
+        assert body["stream"] and "grammar" in body
+        parts = [
+            "もっと早い時間でも大丈夫|Earlier is fine.\nいい",
+            "ですね|Sounds good.\n途中|Partial",
+        ]
+        lines = []
+        for part in parts:
+            data = {"choices": [{"delta": {"content": part}}]}
+            lines.append("data: " + json.dumps(data))
+        return httpx.Response(
+            200,
+            text="\n\n".join(
+                lines + ['data: {"choices":[{"finish_reason":"length"}]}', "data: [DONE]"]
+            ),
+        )
+
+    model._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://localhost"
+    )
+    try:
+        rows = await model.generate(
+            [("me", "Saturday after 3 pm."), ("peer", "何時がいい？")], "ja", "en"
+        )
+        assert [r.text for r in rows] == ["予定を確認してみるね", "いいですね"]
+    finally:
+        await model.close()

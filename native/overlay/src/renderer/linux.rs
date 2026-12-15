@@ -211,6 +211,55 @@ impl LinuxCaptionRenderer {
         Ok(truncated)
     }
 
+    fn draw_replies(
+        &mut self,
+        rows: &[[String; 3]],
+        width: f64,
+        height: f64,
+        two_turns: bool,
+    ) -> Result<(), CaptionRenderError> {
+        let gap = width * 0.008;
+        let w = (width - gap * (rows.len() as f64 + 1.0)) / rows.len() as f64;
+        let h = height * if two_turns { 0.35 } else { 0.42 };
+        let top = height * 0.975 - h;
+        let radius = h * 0.14;
+        let ctx = self.context.clone();
+        for (i, row) in rows.iter().enumerate() {
+            let (r, g, b) = [(1.0, 0.67, 0.76), (0.55, 0.89, 0.87), (0.78, 0.71, 1.0)][i];
+            let left = gap + (w + gap) * i as f64;
+            ctx.new_sub_path();
+            for (x, y, quarter) in [(w-radius, radius, -1), (w-radius, h-radius, 0),
+                                    (radius, h-radius, 1), (radius, radius, 2)] {
+                let start = quarter as f64 * std::f64::consts::FRAC_PI_2;
+                ctx.arc(left+x, top+y, radius, start, start+std::f64::consts::FRAC_PI_2);
+            }
+            ctx.close_path();
+            ctx.set_source_rgba(0.12, 0.106, 0.165, 0.95);
+            ctx.fill_preserve().map_err(draw_error)?;
+            ctx.set_source_rgba(r, g, b, 0.55);
+            ctx.set_line_width(h / 90.0);
+            ctx.stroke().map_err(draw_error)?;
+            let levels = if row[1].is_empty() { [0.34, 0.0, 0.70] } else { [0.225, 0.53, 0.791] };
+            for (line, text) in row.iter().enumerate() {
+                if text.is_empty() { continue; }
+                let size = h * [0.246, 0.16, 0.181][line];
+                let label = self.layout(text, None, size as f32, -1.0, (size*1.35) as f32, 1);
+                let (ink, _) = label.pixel_extents();
+                let fit = (w * 0.89 / ink.width().max(1) as f64).min(1.0);
+                ctx.save().map_err(draw_error)?;
+                ctx.translate(left + w * 0.5, top + h * levels[line]);
+                ctx.scale(fit, fit);
+                ctx.move_to(-ink.x() as f64 - ink.width() as f64 / 2.0,
+                            -ink.y() as f64 - ink.height() as f64 / 2.0);
+                let color = [(1.0, 0.98, 0.99), (r, g, b), (0.90, 0.87, 0.94)][line];
+                ctx.set_source_rgb(color.0, color.1, color.2);
+                pangocairo::functions::show_layout(&ctx, &label);
+                ctx.restore().map_err(draw_error)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn render(
         &mut self,
         policy: &CaptionLayoutPolicy,
@@ -244,6 +293,16 @@ impl LinuxCaptionRenderer {
         let mut resolved =
             policy.resolve_blocks_for_presentation(blocks.clone(), width, height, presentation);
         let scale = presentation.text_scale.max(0.1);
+        let replies = blocks.iter().rev().find(|b| !b.readings.reply_options.is_empty());
+        if replies.is_some() {
+            self.context.save().map_err(draw_error)?;
+            if blocks.len() > 1 {
+                self.context.translate(width as f64 * 0.19, 0.0);
+                self.context.scale(0.62, 0.62);
+            } else if let Some(block) = resolved.visible_blocks.first() {
+                self.context.translate(0.0, -f64::from(block.bounds.top_px));
+            }
+        }
         for (source, block) in blocks.iter().zip(&mut resolved.visible_blocks) {
             let primary_budget = if block.secondary_reserved { 2 } else { 3 };
             let x = block.bounds.left_px + DEFAULT_STRIP_HORIZONTAL_PADDING_PX as f32;
@@ -372,6 +431,10 @@ impl LinuxCaptionRenderer {
                 (band.bottom_px - band.top_px) as f64,
             );
             self.context.fill().map_err(draw_error)?;
+        }
+        if let Some(reply) = replies {
+            self.context.restore().map_err(draw_error)?;
+            self.draw_replies(&reply.readings.reply_options, width as f64, height as f64, blocks.len() > 1)?;
         }
         let fully_transparent =
             !crate::renderer::layout::resolved_layout_has_drawable_text(&resolved);
@@ -597,6 +660,22 @@ mod tests {
             .primary_lines
             .iter()
             .all(|line| line.width_px <= block.content_width_px + 1.0));
+    }
+
+    #[test]
+    fn replies_update_and_clear_on_the_same_caption() {
+        let renderer = CaptionRenderer::new().unwrap();
+        let mut block = CaptionBlock::new("peer", "I like building cities.");
+        let original = renderer.render_blocks(vec![block.clone()]).unwrap().pixels().unwrap();
+        block.readings.reply_options = vec![
+            ["見たい！".into(), "みたい！".into(), "I'd love to see!".into()],
+        ];
+        let suggested = renderer.render_blocks(vec![block.clone()]).unwrap().pixels().unwrap();
+        let bottom = original.len() * 4 / 5;
+        assert!(original[bottom..] != suggested[bottom..]);
+        block.readings.reply_options.clear();
+        let cleared = renderer.render_blocks(vec![block]).unwrap().pixels().unwrap();
+        assert!(original == cleared);
     }
 
     #[test]

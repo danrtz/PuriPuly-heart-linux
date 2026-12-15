@@ -93,6 +93,7 @@ from puripuly_heart.core.local_translation.devices import gemma_device_choices
 from puripuly_heart.core.messages import TransactionResult
 from puripuly_heart.core.openrouter.openrouter_handoff import is_effectively_exhausted
 from puripuly_heart.core.orchestrator.self_translation_channel import TextSubmissionAdmission
+from puripuly_heart.core.overlay.reply_context import ReplyStudy
 from puripuly_heart.core.telemetry import (
     AppActiveDayTelemetryResult,
     AppActiveDayTelemetryService,
@@ -212,6 +213,10 @@ class UiOverlayRuntimeAdapter:
     overlay: OverlayApplicationOwner
     desktop: DesktopOverlayApplicationOwner
     calibration: OverlayCalibrationApplicationOwner
+
+    def reply_study(self) -> ReplyStudy | None:
+        presenter = self.overlay.current_presenter()
+        return presenter.reply_study() if presenter is not None else None
 
     async def set_overlay_enabled(self, enabled: bool) -> object:
         return await self.overlay.set_enabled(enabled)

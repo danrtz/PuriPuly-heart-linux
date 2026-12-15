@@ -40,6 +40,7 @@ _DEFINITIONS = {
     "overlay.translation.enabled": ("settings.overlay.show_translation", "boolean", "overlay"),
     "overlay.peer_original.enabled": ("settings.overlay.show_peer_original", "boolean", "overlay"),
     "overlay.furigana.enabled": ("settings.overlay.furigana", "boolean", "overlay"),
+    "overlay.assist.enabled": ("settings.overlay.conversation_assist", "boolean", "overlay"),
     "overlay.vr_compatibility_mode": (
         "settings.overlay.target.steamvr_compatibility",
         "boolean",
@@ -164,6 +165,7 @@ _CANONICAL_PATHS = {
     "overlay.translation.enabled": "overlay.show_translation",
     "overlay.peer_original.enabled": "overlay.show_peer_original",
     "overlay.furigana.enabled": "overlay.japanese_furigana",
+    "overlay.assist.enabled": "overlay.conversation_assist",
     "overlay.vr_compatibility_mode": "overlay.vr_compatibility_mode",
     "overlay.background_alpha": "overlay.desktop_flet.visual.background_alpha",
     "overlay.swap_caption_languages": "overlay.desktop_flet.swap_caption_languages",

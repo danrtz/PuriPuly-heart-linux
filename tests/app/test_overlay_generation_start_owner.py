@@ -16,6 +16,7 @@ from puripuly_heart.app.services.overlay.overlay_generation_start import (
     OverlayGenerationStartOwner,
     OverlayGenerationStartRequest,
 )
+from puripuly_heart.config.assist_preferences import AssistPreferences
 from puripuly_heart.config.overlay_calibration import OverlayCalibration
 from puripuly_heart.config.resolved import ResolvedOverlayConfig
 from puripuly_heart.core.clock import FakeClock
@@ -63,6 +64,8 @@ class FakePresenter:
         show_translation: bool,
         show_peer_original: bool,
         japanese_furigana: bool = False,
+        conversation_assist: bool = False,
+        assist_preferences: AssistPreferences = AssistPreferences(),
     ) -> None:
         self.events.append(f"presenter:preferences:{show_translation}:{show_peer_original}")
 

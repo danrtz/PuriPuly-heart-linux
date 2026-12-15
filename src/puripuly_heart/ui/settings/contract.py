@@ -289,6 +289,8 @@ class SettingsOverlaySurfaceSlots:
     desktop_status: ft.Control
     desktop_status_trailing: ft.Control
     furigana: ft.Control | None = None
+    conversation_assist: ft.Control | None = None
+    assist_profile: ft.Control | None = None
 
 
 @dataclass(frozen=True, slots=True)
