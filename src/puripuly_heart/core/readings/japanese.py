@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator
 
+from .context import corrections
 from .resolution import HAN
 
 _DIGITS = "一二三四五六七八九"
@@ -364,7 +365,11 @@ def adjusted_tokens(
         ):
             reading = "じゅう"
         else:
-            reading = _contextual(text, start, base, reading, previous if start == end else "")
+            before = previous if start == end else ""
+            contextual = _contextual(text, start, base, reading, before)
+            if before and reading and contextual == reading:
+                contextual = corrections("ja").get(f"{before}|{base}|{reading}", reading)
+            reading = contextual
         yield start, base, reading
         end = start + len(base)
         previous, previous_reading = base, reading

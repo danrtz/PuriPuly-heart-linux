@@ -29,3 +29,23 @@ The initial Linux furigana integration was based on upstream dev `005bb36a` (2.1
 Real local GPU probes produced authoritative speech-recognition finals for both channels and a synthetic Gemma translation, using the existing Qwen 1.7B Q6 and Gemma E4B Q4 models. These probes do not record the microphone or publish to VRChat. They verify inference and cleanup, not recognition accuracy. The GUI setting was rendered and toggled, the reading placement was inspected in desktop/native renders, and the saved setting survived a real host restart.
 
 The history/readability follow-up passed 349 affected Python checks and all 224 native overlay checks. Generated conversation-history, desktop and native previews were inspected for reading placement and wrapping. The full Python suite above belongs to the initial integration; it was not rerun for this presentation-only follow-up.
+
+## Offline reading corrections
+
+Both Japanese paths use the preceding token, current spelling and dictionary reading to distinguish compounds such as 与那国島. The training script requires at least six observations with 98% agreement and keeps the first token's reading intact. Titles and personal names can have several valid readings.
+
+For Mandarin, the model checks either immediate neighbor of a marked character. It requires three unanimous examples per context or 95% agreement over at least 100 examples for a character default. Conflicting predictions keep the existing reading. The model skips nondefault dictionary readings and leaves 一, 不, 个, 得 and 地 to the existing rules. Traditional spelling conversion is selective.
+
+For Korean, agreeing phonetic Hangul entries identify where to insert ㄴ in compounds such as 물엿 and 수학여행. The lookup also supports a single trailing particle. Romanization still comes from ko_pron. Names and alternate pronunciations can differ.
+
+The three tables are loaded independently on first use. Missing files fall back to the usual rules. No recordings, network access, additional inference service or GPU allocation are needed for these lookups.
+
+### Rebuilding the tables
+
+Run `python scripts/train_reading_guides.py /path/to/inputs` from the repository root with the Linux reading dependencies. The script overwrites the three packaged JSON files. Inputs and SHA-256 hashes for this revision follow. Public exports may change, especially Kaikki. See the packaged third-party notices for attribution.
+
+- `shosi.part` is bytes 0–33554431 of the [NDL title archive](https://lab.ndl.go.jp/dataset/huriganacorpus/shosi_dataset.zip). Only complete members are used. `ee83ffc06a1f2a27c6a1864f09bef07d8f9bb17d34a2895387e714f97b2d9b82`
+- `errata.txt` is the [NDL correction list](https://lab.ndl.go.jp/dataset/huriganacorpus/2026_shosi_dataset_errata.txt). `6327f8ab50382dbc40bdf1575e6361dde4c521fcd9d1bbe5b0aa87dad5f4d712`
+- [train.sent](https://raw.githubusercontent.com/kakaobrain/g2pM/master/data/train.sent) `6029a6881e97e79163d0e66879e8c47eb83b6a4e208b3f5622ed2029a160dc39`
+- [train.lb](https://raw.githubusercontent.com/kakaobrain/g2pM/master/data/train.lb) `4476a4cf96046f41e1d826318322f583f39c88fd141604135c6484e36f63c616`
+- [korean.jsonl](https://kaikki.org/dictionary/Korean/kaikki.org-dictionary-Korean.jsonl) `c160b1dadd49b14109c2c1a29a616cc44064a738f91d2b98c1cdf457b90fde7f`

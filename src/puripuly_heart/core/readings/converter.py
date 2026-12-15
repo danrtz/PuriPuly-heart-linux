@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from .annotation import ReadingAnnotation, ReadingScheme, ReadingSpan, grapheme_ends, valid_reading
+from .context import corrections, polyphone
 from .japanese import adjusted_tokens
 from .resolution import HAN, HANGUL, LanguageRuns
 
@@ -21,13 +22,25 @@ _TRADITIONAL = str.maketrans(
     "熱現畫當發確禮種節紅給統綠網線練總繼續習聖聲聽臉與華萬蓋"
     "處號裏裡製見視親覺觀訂訊訓試話該認誕說調請謝讀變讓讚買資"
     "賣車軟輕轉這連週進遊運過達遠選還邊醫銀錄錢錯鍵長門開間關"
-    "陽隊雙離難電靜領頭頻題風體麼黃點龍",
+    "陽隊雙離難電靜領頭頻題風體麼黃點龍"
+    "喪麗僕價傭側僂興馮衝涼創剎剝勁匱佔壓廁廈葉嚇嗎吶唄嗆啞嘩喲嘮"
+    "囉餵噴囪夾寧盡屬豈嶄廡彈強惡掃掄搶擔擰撾挾擋掙摻擱摟攢斂鬥暈"
+    "術桿槓櫃檔檻橫轂湯沒漚瀧淺漿濟湧渦漲漸漊瘧監矯禪稱籠纖紇約紀"
+    "結絡綽繃綜綴緝縕縫繆繒罷翹脈腳臘薺蕩蒔蝦螞論識語謎謚謾譙賁賈"
+    "賺蹌軋軻軸載轍適採釘釕鈀鑽鈿鐺銑鋌銚鋪鋦鋸鎬鏑鐔悶閬闍閼闕陸"
+    "隱雋靚頁頃頡頦飲餾饢馱騎鮮鳥鵠齦",
     "来个们备传亿儿别划动区参问单国团执报场奋学实写将专对导师"
     "带帮几厂广后从爱庆应戏择据数时暂书会东业乐样机岁气准满为"
     "热现画当发确礼种节红给统绿网线练总继续习圣声听脸与华万盖"
     "处号里里制见视亲觉观订讯训试话该认诞说调请谢读变让赞买资"
     "卖车软轻转这连周进游运过达远选还边医银录钱错键长门开间关"
-    "阳队双离难电静领头频题风体么黄点龙",
+    "阳队双离难电静领头频题风体么黄点龙"
+    "丧丽仆价佣侧偻兴冯冲凉创刹剥劲匮占压厕厦叶吓吗呐呗呛哑哗哟唠"
+    "啰喂喷囱夹宁尽属岂崭庑弹强恶扫抡抢担拧挝挟挡挣掺搁搂攒敛斗晕"
+    "术杆杠柜档槛横毂汤没沤泷浅浆济涌涡涨渐溇疟监矫禅称笼纤纥约纪"
+    "结络绰绷综缀缉缊缝缪缯罢翘脉脚腊荠荡莳虾蚂论识语谜谥谩谯贲贾"
+    "赚跄轧轲轴载辙适采钉钌钯钻钿铛铣铤铫铺锔锯镐镝镡闷阆阇阏阙陆"
+    "隐隽靓页顷颉颏饮馏馕驮骑鲜鸟鹄龈",
 )
 
 
@@ -86,6 +99,7 @@ def _mandarin(text: str) -> Iterator[tuple[int, int, str]]:
     syllables = lazy_pinyin(lookup, style=Style.TONE, errors=list, v_to_u=True)
     if len(syllables) != len(text):
         return
+    syllables = [polyphone(lookup, i, s) for i, s in enumerate(syllables)]
     for match in HAN.finditer(text):
         index = match.start()
         yield index, index + 1, _mandarin_tone(lookup, syllables, index)
@@ -105,17 +119,25 @@ def _aspirate(match: re.Match[str]) -> str:
     return stem.translate(_STEMS) + unicodedata.normalize("NFC", initial + ending[1:])
 
 
+def _insertion(word: str) -> list[int]:
+    compound = _INSERT_N.match(word)
+    if compound:
+        return [2 if compound.group() in {"나뭇잎", "서울역", "집안일"} else 1]
+    table = corrections("ko")
+    if word in table:
+        return table[word]
+    if len(word) >= 3 and word[-1] in "이가는을를은와과도만에의":
+        return table.get(word[:-1], [])
+    return []
+
+
 def _korean(text: str) -> Iterator[tuple[int, int, str]]:
     from ko_pron import romanise
 
     for match in HANGUL.finditer(text):
         word = unicodedata.normalize("NFC", match.group())
         word = _ASPIRATED.sub(_aspirate, word)
-        compound = _INSERT_N.match(word)
-        insert = (
-            [2 if compound.group() in {"나뭇잎", "서울역", "집안일"} else 1] if compound else []
-        )
-        yield *match.span(), romanise(word, "rr", ni=insert)
+        yield *match.span(), romanise(word, "rr", ni=_insertion(word))
 
 
 class ReadingConverter:

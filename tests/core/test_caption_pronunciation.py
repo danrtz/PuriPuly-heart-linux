@@ -182,3 +182,34 @@ def test_decomposed_korean_keeps_offsets(converter, language):
 def test_korean_sound_changes(converter, text, expected):
     for form in ("NFC", "NFD"):
         assert guide(converter, unicodedata.normalize(form, text), "ko") == expected
+
+
+@pytest.mark.parametrize(
+    "language,text,expected",
+    [
+        ("ja", "久石譲", "ひさいしじょう"),
+        ("ja", "与那国島", "よなぐにじま"),
+        ("zh", "她掺了水", "tāchānleshuǐ"),
+        ("zh", "她摻了水", "tāchānleshuǐ"),
+        ("ko", "수학여행", "suhangnyeohaeng"),
+        ("ko", "물엿을", "mullyeoseul"),
+        ("ko", "출산율", "chulsanyul"),
+    ],
+)
+def test_specialized_guides(converter, language, text, expected):
+    assert guide(converter, text, language) == expected
+    if language == "ja":
+        assert "".join(x.reading or x.text for x in japanese_readings(text, "ja")) == expected
+
+
+def test_missing_correction_table(converter, monkeypatch, tmp_path):
+    from puripuly_heart.core.readings import context
+
+    monkeypatch.setattr(context, "__file__", str(tmp_path / "core" / "readings" / "context.py"))
+    context.corrections.cache_clear()
+    try:
+        assert guide(converter, "久石譲", "ja") == "ひさいしゆずる"
+        assert guide(converter, "银行", "zh") == "yínháng"
+        assert guide(converter, "물엿", "ko") == "muryeot"
+    finally:
+        context.corrections.cache_clear()
