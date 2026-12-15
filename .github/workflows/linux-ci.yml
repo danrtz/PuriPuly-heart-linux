@@ -40,7 +40,11 @@ jobs:
           .venv/bin/ruff check .
           .venv/bin/black --check .
       - name: Run full Python suite
-        run: .venv/bin/python -m pytest --capture=fd -n 2 --dist=loadfile --max-worker-restart=0 --tb=short tests
+        env:
+          PYTHON_KEYRING_BACKEND: keyring.backends.null.Keyring
+        run: |
+          .venv/bin/python -m pytest --capture=fd -n 2 --dist=loadfile \
+            --max-worker-restart=0 --tb=short -o faulthandler_timeout=90 tests
 
   native:
     name: Linux overlay and speech workers
