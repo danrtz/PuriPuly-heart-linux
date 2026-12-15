@@ -167,6 +167,7 @@ class ReadingConverter:
         node = self._tagger.parseToNode(text)
         offset = 0
         tokens = []
+        surname_ends = set()
         while node is not None:
             word, node = node, node.next
             base = word.surface
@@ -179,10 +180,12 @@ class ReadingConverter:
             reading = ""
             if HAN.search(base) and word.stat == MECAB_NOR_NODE:
                 fields = next(csv.reader([word.feature]))
+                if fields[2:4] == ["人名", "姓"]:
+                    surname_ends.add(offset)
                 if len(fields) > 17:
                     reading = fields[17].translate(_KANA_TO_HIRAGANA)
             tokens.append((start, base, reading))
-        for start, base, reading in adjusted_tokens(text, tokens):
+        for start, base, reading in adjusted_tokens(text, tokens, surname_ends):
             left, right = 0, len(base)
             while left < right and reading and base[left] == reading[0]:
                 left += 1

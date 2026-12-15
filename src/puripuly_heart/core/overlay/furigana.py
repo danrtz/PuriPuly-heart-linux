@@ -49,14 +49,18 @@ def japanese_readings(text: str, language: str | None) -> tuple[RubySegment, ...
                 from fugashi import Tagger
 
                 _converter = Tagger()
-            tokens = [(word.surface, word.feature.kana or "") for word in _converter(text)]
+            tokens = [
+                (word.surface, word.feature.kana or "", getattr(word.feature, "pos4", None) == "姓")
+                for word in _converter(text)
+            ]
     except Exception:
         _logger.warning("Japanese reading dictionary unavailable; marking unknown readings")
         return tuple(RubySegment(char, "？" if has_kanji(char) else "") for char in text)
     segments: list[RubySegment] = []
     offset = 0
     aligned = []
-    for base, reading in tokens:
+    surname_ends = set()
+    for base, reading, surname in tokens:
         start = text.find(base, offset)
         if start < 0:
             return tuple(RubySegment(char, "？" if has_kanji(char) else "") for char in text)
@@ -65,8 +69,10 @@ def japanese_readings(text: str, language: str | None) -> tuple[RubySegment, ...
         )
         aligned.append((start, base, reading))
         offset = start + len(base)
+        if surname:
+            surname_ends.add(offset)
     offset = 0
-    for start, base, reading in adjusted_tokens(text, aligned):
+    for start, base, reading in adjusted_tokens(text, aligned, surname_ends):
         if start > offset:
             segments.append(RubySegment(text[offset:start]))
         offset = start + len(base)
