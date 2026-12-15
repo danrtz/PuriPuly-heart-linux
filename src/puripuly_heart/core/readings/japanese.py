@@ -9,7 +9,7 @@ _DIGITS = "一二三四五六七八九"
 _ONES = ("", "いち", "に", "さん", "よん", "ご", "ろく", "なな", "はち", "きゅう")
 _DAYS = "ついたち ふつか みっか よっか いつか むいか なのか ようか ここのか とおか".split()
 _NUMBER = re.compile(
-    r"(?<![〇零一二三四五六七八九十百千万億兆\d])([一二三四五六七八九十]{1,3}|[0-9０-９]{1,2})(週間|時間|分間|[月日時分人本匹歳回階個冊杯])"
+    r"(?<![〇零一二三四五六七八九十百千万億兆\d])([一二三四五六七八九十]{1,3}|[0-9０-９]{1,2})(週間|時間|分間|日間|[月日時分人本匹歳回階個冊杯])"
 )
 _COUNTRIES = {
     "日本",
@@ -51,6 +51,9 @@ def _counter(n: int, unit: str, after_month: bool) -> str | None:
             + {4: "よ", 7: "しち", 9: "く"}.get(last, _ONES[last])
             + ("じ" if unit == "時" else "じかん")
         )
+    if unit == "日間" and 1 <= n <= 31:
+        day = _counter(n, "日", False) or "いちにち"
+        return day + "かん"
     if unit == "日" and 1 <= n <= 31:
         if n == 1 and not after_month:
             return None
@@ -103,23 +106,113 @@ _COMPOUNDS = {
     "会社": (
         "がいしゃ",
         frozenset(
-            "株式 有限 合同 合資 合名 保険 旅行 運送 航空 関連 子 親 不動産 派遣 管理 証券 鉄道 電力 製薬 制作 建設 販売 広告".split()
+            "株式 有限 合同 合資 合名 保険 旅行 運送 航空 関連 子 親 不動産 派遣 管理 証券 鉄道 電力 製薬 制作 建設 販売 広告 翻訳 紹介 通販 運行 バス 印刷 動産 提携 放送 通信 製造 施工 運営 開発 運輸 物流 ゲーム 清掃 製作".split()
         ),
     ),
     "日": (
         "び",
         frozenset(
-            "誕生 記念 営業 定休 発売 開催 更新 公開 休業 締切 給料 開始 終了 予定 発表 出発 到着 指定".split()
+            "誕生 記念 営業 定休 発売 開催 更新 公開 休業 締切 給料 開始 終了 予定 発表 出発 到着 指定 休館 受診 挙式 排卵 生理 満了 登録 休刊 来館 休診 試験 授業 配信 放送 発行 休校 入学 卒業 支払 購入 契約 受取 受付".split()
         ),
     ),
     "所": ("じょ", {"研究", "相談", "保健", "裁判", "停留"}),
     "風呂": ("ぶろ", {"露天", "水", "朝", "家族", "岩", "女", "男"}),
-    "通り": ("どおり", {"予定", "計画", "予想", "普段", "希望", "期待", "言葉", "注文", "指示"}),
+    "通り": (
+        "どおり",
+        frozenset(
+            "予定 計画 予想 普段 希望 期待 言葉 注文 指示 約束 イメージ 公約 通常 平常 時間 ふだん 狙い".split()
+        ),
+    ),
+    "作り": (
+        "づくり",
+        frozenset(
+            "友達 仲間 思い出 料理 野菜 家 街 組織 店舗 雰囲気 作品 ゲーム チーム キャラ アバター お菓子 菓子 パン 物 もの 環境 健康 体".split()
+        ),
+    ),
+    "人": (
+        "じん",
+        frozenset(
+            "社会 芸能 有名 一般 国際 古代 地球 欧米 関西 香港 ユダヤ ポーランド ポルトガル 文化 宇宙 未来 現代 ロシア イタリア フィリピン アラブ スペイン メキシコ ブラジル インドネシア ベトナム タイ オランダ".split()
+        ),
+    ),
+    "中": ("じゅう", {"世界", "日本", "国", "町", "街", "体", "家", "一年", "今日", "明日"}),
+    "係": (
+        "がかり",
+        frozenset("受付 案内 管理 担当 会計 出納 福祉 保護 企画 予約 整理 道路 連絡 広報".split()),
+    ),
+    "時計": ("どけい", {"腕", "置き", "掛け", "目覚まし", "砂", "懐中"}),
 }
+
+
+_WEEKDAY = dict(zip("月火水木金土日", "げつ か すい もく きん ど にち".split(), strict=True))
+_PERSON = re.compile(
+    r"(?:(?:会員|学生|受験生|初心者|参加者|利用者|初めて|希望|検討中|在住|出身|対象|登録済み|"
+    r"未登録|参加|会社員|外国人|日本人|読者|ファン|経験者|未経験|同伴者|たくさん|多く|歳|"
+    r"お(?:持ち|住ま?い|探し|考え|困り|越し|好み|勤め|悩み|求め|使い|申込み)|"
+    r"ご(?:覧|存じ|存知|利用|希望|参加|検討中|来場|予約|登録|入会|購入|興味))の|"
+    r"好きな|苦手な|得意な|必要な|興味がある|お持ちでない|お持ちで無い|お越しになった|"
+    r"された|いただいた|くださった|経験がない|お好きな|さまざまな|様々な)$"
+)
+_COMPARISON = re.compile(
+    r"が(?:いい|良|よい|早|速|安|高|大き|小さ|強|弱|好き|楽|便利|簡単|まし|マシ|得|上手|安全|面白|正しい|近い|遠い|適切|優れ)"
+)
+_DURATION = re.compile(
+    r"中|あたり|当たり|ごと|につき|平均|目|だけ|かけ|に?[一二三四五六七八九十何０-９0-9]+回"
+)
+_WEEK_RANGE = re.compile(
+    r"(?<![〇零一二三四五六七八九十百千万億兆\d])[月火水木金土日][〜～][月火水木金土日]"
+)
 
 
 def _contextual(text: str, start: int, base: str, reading: str, previous: str) -> str:
     end = start + len(base)
+    if (
+        base == "方"
+        and reading == "ほう"
+        and _PERSON.search(text, max(0, start - 12), start)
+        and not _COMPARISON.match(text, end)
+    ):
+        return "かた"
+    if base in _WEEKDAY:
+        if (
+            (
+                start
+                and end < len(text)
+                and (text[start - 1], text[end]) in {("（", "）"), ("(", ")"), ("【", "】")}
+            )
+            or _WEEK_RANGE.match(text, start)
+            or (start >= 2 and _WEEK_RANGE.fullmatch(text, start - 2, end))
+        ):
+            return _WEEKDAY[base]
+    if base == "年中" and previous in {"１", "1", "一"}:
+        return "ねんじゅう"
+    if base == "御" and text.startswith("礼", end):
+        return "お"
+    if base == "施工":
+        return "せこう"
+    if base == "他" and (
+        end == len(text) or text.startswith(("、", "に", "は", "も", "を", "と", "。"), end)
+    ):
+        return "ほか"
+    if base == "言う" and reading == "ゆう":
+        return "いう"
+    if base == "御礼":
+        return "おれい"
+    if (
+        base == "行っ"
+        and reading == "いっ"
+        and (
+            (
+                previous not in {"へ", "に", "まで", "も"}
+                and text.startswith(("ております", "ており、", "ておりまし", "ておりません"), end)
+            )
+            or re.search(
+                r"(?:活動|募集|販売|調査|手術|サービス|診察|訓練|制作|相談|診療|工事|検査|研究|作業|イベント|授業|修理|発表|供養|配信)[をもは]$",
+                text[max(0, start - 6) : start],
+            )
+        )
+    ):
+        return "おこなっ"
     compound = _COMPOUNDS.get(base)
     if compound and previous in compound[1]:
         return compound[0]
@@ -132,11 +225,28 @@ def _contextual(text: str, start: int, base: str, reading: str, previous: str) -
             return "わたし"
     if (
         base == "日本"
-        and previous not in {"全", "東", "西", "新"}
+        and (previous not in {"全", "東", "西", "新"} or text.startswith(("語", "人"), end))
         and (
             end == len(text)
             or text[end] in "にでのはもへをがと、。？！"
             or text.startswith("から", end)
+            or (
+                HAN.match(text, end)
+                and not text.startswith(
+                    (
+                        "一",
+                        "代表",
+                        "銀行",
+                        "放送",
+                        "郵便",
+                        "武道館",
+                        "生命",
+                        "株式会社",
+                        "電信電話",
+                    ),
+                    end,
+                )
+            )
         )
     ):
         return "にほん"
@@ -189,11 +299,13 @@ def adjusted_tokens(
             continue
         if n is not None and n <= 60 and m.end() in boundaries:
             reading = _counter(n, unit, m.start() > 0 and text[m.start() - 1] == "月")
+            if unit == "日" and n == 1 and reading is None and _DURATION.match(text, m.end()):
+                reading = "いちにち"
             if reading:
                 numbers[m.start()] = (m[0], reading)
     end = 0
-    previous = ""
-    for i, (start, base, reading) in enumerate(tokens):
+    previous = previous_reading = ""
+    for start, base, reading in tokens:
         if start < end:
             continue
         if start in numbers and not (
@@ -202,19 +314,17 @@ def adjusted_tokens(
             or text.startswith(("さん", "様", "君", "氏"), start + len(numbers[start][0]))
         ):
             base, reading = numbers[start]
-        elif (
-            base == "日本"
-            and i + 1 < len(tokens)
-            and tokens[i + 1][0] == start + 2
-            and tokens[i + 1][1] in {"語", "人", "人形"}
-        ):
-            reading = "にほん"
         elif base == "人" and start == end and previous in _COUNTRIES:
             reading = "じん"
-        elif base == "中" and text[max(0, start - 2) : start] == "一日" and previous == "日":
+        elif (
+            base == "中"
+            and start == end
+            and previous in {"一日", "1日", "１日"}
+            and previous_reading == "いちにち"
+        ):
             reading = "じゅう"
         else:
             reading = _contextual(text, start, base, reading, previous if start == end else "")
         yield start, base, reading
         end = start + len(base)
-        previous = base
+        previous, previous_reading = base, reading
