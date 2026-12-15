@@ -36,6 +36,7 @@ from puripuly_heart.app.ports.settings_view import (
     ChatboxSourceSettingsIntent,
     ClipboardSettingsIntent,
     CloudFreeTierProvidersEdit,
+    ConversationAssistSettingsIntent,
     CustomSttEndpointEdit,
     CustomSttExtraEdit,
     CustomSttModelEdit,
@@ -103,6 +104,7 @@ from puripuly_heart.app.services.local_asr.local_asr_selection import (
     resolve_local_asr_selection,
 )
 from puripuly_heart.config.alibaba_connection import workspace_api_host_region
+from puripuly_heart.config.assist_preferences import ASSIST_LEVELS, ASSIST_STYLES, AssistPreferences
 from puripuly_heart.config.desktop_overlay_values import (
     DESKTOP_FLET_DEFAULT_BACKGROUND_ALPHA,
     DESKTOP_FLET_SIZE_PRESET_DISPLAY_ORDER,
@@ -1968,6 +1970,28 @@ class SettingsView(ft.Column):
             value=self._overlay_peer_original_button,
         )
 
+        self._assist_title = ft.Text(
+            t("settings.overlay.conversation_assist"),
+            size=22,
+            weight=ft.FontWeight.BOLD,
+            color=COLOR_SECONDARY,
+        )
+        self._assist_button = self._build_clickable_text(
+            t("settings.option.off"), self._on_assist_click, toggle=True
+        )
+        self._assist_card = self._wrap_unit_card(
+            title=self._assist_title, value=self._assist_button
+        )
+        self._assist_card.tooltip = t("settings.overlay.assist_description")
+
+        self._profile_title = self._unit_card_title(t("assist.profile"))
+        self._profile_button = self._build_clickable_text(
+            t("assist.edit"), self._on_reply_profile_click, size=25
+        )
+        self._profile_card = self._wrap_unit_card(
+            title=self._profile_title, value=self._profile_button
+        )
+
         self._overlay_furigana_title = ft.Text(
             t("settings.overlay.furigana"),
             size=24,
@@ -2294,6 +2318,8 @@ class SettingsView(ft.Column):
                 overlay_translation=self._overlay_translation_card,
                 overlay_peer_original=self._overlay_peer_original_card,
                 furigana=self._overlay_furigana_card,
+                conversation_assist=self._assist_card,
+                assist_profile=self._profile_card,
                 anchor=self._overlay_anchor_card,
                 distance=self._overlay_distance_card,
                 offset_x=self._overlay_offset_x_card,
@@ -7174,6 +7200,16 @@ class SettingsView(ft.Column):
             ),
         )
         self._overlay_furigana_button.disabled = self._overlay_snapshot is None
+        self._set_unit_card_value_text(
+            self._assist_button,
+            t(
+                "settings.option.on"
+                if self._overlay_snapshot and self._overlay_snapshot.conversation_assist
+                else "settings.option.off"
+            ),
+        )
+        self._assist_button.disabled = self._overlay_snapshot is None
+        self._profile_button.disabled = self._overlay_snapshot is None
         self._sync_overlay_target_control()
         self._sync_overlay_target_specific_visibility()
         self._sync_desktop_overlay_main_controls()
@@ -7261,6 +7297,93 @@ class SettingsView(ft.Column):
         )
         self._animate_toggle(self._overlay_translation_button, enabled)
         self._emit_settings_changed(OverlayTranslationSettingsIntent(enabled))
+
+    def _on_reply_profile_click(self, e) -> None:
+        if self._overlay_snapshot is None or not is_control_mounted(self):
+            return
+        self.page.show_dialog(self._reply_profile_dialog())
+
+    def _reply_profile_dialog(self) -> ft.AlertDialog:
+        prefs = self._overlay_snapshot.assist_preferences
+        interests = ft.TextField(
+            value=prefs.interests,
+            label=t("assist.interests"),
+            hint_text=t("assist.example"),
+            max_length=200,
+            multiline=True,
+            min_lines=2,
+            max_lines=3,
+            border_radius=14,
+        )
+
+        def selector(label, choices, current):
+            return ft.Dropdown(
+                label=t(label),
+                value=current,
+                expand=True,
+                border_radius=14,
+                options=[ft.DropdownOption(key=key, text=t("assist." + key)) for key in choices],
+            )
+
+        level = selector("assist.level", ASSIST_LEVELS, prefs.level)
+        style = selector("assist.style", ASSIST_STYLES, prefs.style)
+        quiet = ft.Switch(label=t("assist.quiet"), value=prefs.quiet_followup)
+
+        def save(e):
+            self._save_reply_profile(
+                AssistPreferences(
+                    interests=(interests.value or "").strip(),
+                    level=level.value or prefs.level,
+                    style=style.value or prefs.style,
+                    quiet_followup=bool(quiet.value),
+                )
+            )
+            self.page.pop_dialog()
+
+        return ft.AlertDialog(
+            title=ft.Text(t("assist.profile"), weight=ft.FontWeight.BOLD),
+            scrollable=True,
+            content=ft.Container(
+                width=520,
+                padding=ft.Padding.only(top=8),
+                content=ft.Column(
+                    tight=True,
+                    spacing=18,
+                    controls=[
+                        ft.Text(t("assist.description"), color=COLOR_SECONDARY, size=16),
+                        interests,
+                        ft.Row(controls=[style, level], spacing=14),
+                        ft.Text(t("assist.japanese"), size=14, color=COLOR_SECONDARY),
+                        quiet,
+                    ],
+                ),
+            ),
+            actions=[
+                ft.TextButton(t("assist.cancel"), on_click=lambda e: self.page.pop_dialog()),
+                ft.FilledButton(t("assist.save"), on_click=save),
+            ],
+        )
+
+    def _save_reply_profile(self, preferences: AssistPreferences) -> None:
+        if (
+            self._overlay_snapshot is None
+            or self._overlay_snapshot.assist_preferences == preferences
+        ):
+            return
+        self._overlay_snapshot = replace(self._overlay_snapshot, assist_preferences=preferences)
+        self._emit_settings_changed(
+            ConversationAssistSettingsIntent(
+                self._overlay_snapshot.conversation_assist, preferences
+            )
+        )
+
+    def _on_assist_click(self, e) -> None:
+        if self._overlay_snapshot is None:
+            return
+        enabled = not self._overlay_snapshot.conversation_assist
+        self._overlay_snapshot = replace(self._overlay_snapshot, conversation_assist=enabled)
+        self._sync_overlay_controls()
+        self._emit_settings_changed(ConversationAssistSettingsIntent(enabled))
 
     def _on_overlay_furigana_click(self, e) -> None:
         if self._overlay_snapshot is None:
@@ -7826,6 +7949,10 @@ class SettingsView(ft.Column):
         self._overlay_translation_title.value = t("settings.overlay.show_translation")
         self._overlay_peer_original_title.value = t("settings.overlay.show_peer_original")
         self._overlay_furigana_title.value = t("settings.overlay.furigana")
+        self._assist_title.value = t("settings.overlay.conversation_assist")
+        self._profile_title.value = t("assist.profile")
+        self._profile_button.content.value = t("assist.edit")
+        self._assist_card.tooltip = t("settings.overlay.assist_description")
         self._audio_settings.apply_locale()
         self._sync_general_audio_card_texts()
         self._overlay_anchor_title.value = t("settings.overlay.calibration.anchor")

@@ -160,6 +160,8 @@ class OverlayGenerationStartOwner:
                     show_translation=request.config.show_translation,
                     show_peer_original=request.config.show_peer_original,
                     japanese_furigana=request.config.japanese_furigana,
+                    conversation_assist=request.config.conversation_assist,
+                    assist_preferences=request.config.assist_preferences,
                     task_factory=runtime.create_child_task,
                     translation_enabled=request.translation_enabled,
                     reading_service=self.reading_service,
@@ -171,6 +173,8 @@ class OverlayGenerationStartOwner:
                 show_translation=request.config.show_translation,
                 show_peer_original=request.config.show_peer_original,
                 japanese_furigana=request.config.japanese_furigana,
+                conversation_assist=request.config.conversation_assist,
+                assist_preferences=request.config.assist_preferences,
             )
             await presenter.begin_runtime_epoch(
                 native_fresh_retry=request.vr_compatibility_mode is True,

@@ -639,6 +639,8 @@ class SettingsRuntimeEffectsAdapter:
                 show_translation=settings.intent.overlay.show_translation,
                 show_peer_original=settings.intent.overlay.show_peer_original,
                 japanese_furigana=settings.intent.overlay.japanese_furigana,
+                conversation_assist=settings.intent.overlay.conversation_assist,
+                assist_preferences=settings.intent.overlay.assist_preferences,
             )
 
         if transition.previous_overlay_enabled != self._settings.overlay_enabled():

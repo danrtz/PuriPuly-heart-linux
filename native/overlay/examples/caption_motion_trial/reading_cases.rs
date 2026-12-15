@@ -66,6 +66,7 @@ fn payload(p: Option<Use>, s: Option<Use>) -> CaptionReadings {
         secondary_reading_text: s.and_then(Use::alias),
         secondary_reading_eligible: s.is_some(),
         secondary_readings: s.and_then(Use::units),
+        ..Default::default()
     }
 }
 struct Payloads {

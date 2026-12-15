@@ -20,6 +20,7 @@ from puripuly_heart.app.ports.settings_view import (
     ChatboxSourceSettingsIntent,
     ClipboardSettingsIntent,
     CloudFreeTierProvidersEdit,
+    ConversationAssistSettingsIntent,
     CustomSttEndpointEdit,
     CustomSttExtraEdit,
     CustomSttModelEdit,
@@ -397,6 +398,8 @@ def overlay_settings_snapshot(settings: object) -> OverlaySettingsSnapshot:
         show_translation=intent.overlay.show_translation,
         show_peer_original=intent.overlay.show_peer_original,
         japanese_furigana=intent.overlay.japanese_furigana,
+        conversation_assist=intent.overlay.conversation_assist,
+        assist_preferences=intent.overlay.assist_preferences,
         vr_compatibility_mode=intent.overlay.vr_compatibility_mode,
         desktop_size_preset=intent.overlay.desktop_flet.size_preset,
         desktop_background_alpha=intent.overlay.desktop_flet.visual.background_alpha,
@@ -726,6 +729,15 @@ def materialize_immediate_settings_intent(
     elif isinstance(intent, OverlayFuriganaSettingsIntent):
         updated = _with_intent(
             updated, overlay=replace(updated.intent.overlay, japanese_furigana=intent.enabled)
+        )
+    elif isinstance(intent, ConversationAssistSettingsIntent):
+        updated = _with_intent(
+            updated,
+            overlay=replace(
+                updated.intent.overlay,
+                conversation_assist=intent.enabled,
+                assist_preferences=intent.preferences or updated.intent.overlay.assist_preferences,
+            ),
         )
     elif isinstance(intent, OverlayVrCompatibilitySettingsIntent):
         updated = _with_intent(

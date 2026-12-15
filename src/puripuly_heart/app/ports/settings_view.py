@@ -8,6 +8,7 @@ from puripuly_heart.config.alibaba_connection import (
     AlibabaEndpointMode,
     AlibabaRegion,
 )
+from puripuly_heart.config.assist_preferences import AssistPreferences
 from puripuly_heart.config.provider_values import (
     LLMProviderName,
     OpenRouterCredentialSource,
@@ -206,6 +207,8 @@ class OverlaySettingsSnapshot:
     desktop_swap_caption_languages: bool
     calibration: OverlayCalibrationSnapshot
     japanese_furigana: bool = False
+    conversation_assist: bool = False
+    assist_preferences: AssistPreferences = AssistPreferences()
     vr_compatibility_mode: bool = False
 
 
@@ -365,6 +368,12 @@ class OverlayFuriganaSettingsIntent:
 
 
 @dataclass(frozen=True, slots=True)
+class ConversationAssistSettingsIntent:
+    enabled: bool
+    preferences: AssistPreferences | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class OverlayVrCompatibilitySettingsIntent:
     enabled: bool
 
@@ -419,6 +428,7 @@ ImmediateSettingsIntent: TypeAlias = (
     | OverlayTranslationSettingsIntent
     | OverlayPeerOriginalSettingsIntent
     | OverlayFuriganaSettingsIntent
+    | ConversationAssistSettingsIntent
     | OverlayVrCompatibilitySettingsIntent
     | DesktopOverlayBackgroundAlphaIntent
     | DesktopOverlaySwapCaptionLanguagesIntent
@@ -620,6 +630,7 @@ __all__ = [
     "OverlayCalibrationSettingsIntent",
     "OverlayPeerOriginalSettingsIntent",
     "OverlayFuriganaSettingsIntent",
+    "ConversationAssistSettingsIntent",
     "OverlaySettingsSnapshot",
     "OverlayTargetSettingsIntent",
     "OverlayTranslationSettingsIntent",

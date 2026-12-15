@@ -450,9 +450,28 @@ def _contextual(text: str, start: int, base: str, reading: str, previous: str) -
         return "ばしら"
     if base == "祭" and text.endswith("御柱", 0, start):
         return "さい"
+    if base == "何時頃" and text.startswith(("に集合", "に会", "がいい", "に着"), end):
+        return "なんじごろ"
     if base == "何時" and (
         previous == "今"
-        or text.startswith(("何分", "半", "ですか", "に集合", "に会", "ぐらい"), end)
+        or text.startswith(
+            (
+                "何分",
+                "半",
+                "ですか",
+                "に集合",
+                "に会",
+                "ぐらい",
+                "がいい",
+                "が良い",
+                "頃",
+                "ごろ",
+                "から",
+                "まで",
+                "なら",
+            ),
+            end,
+        )
     ):
         return "なんじ"
     if (

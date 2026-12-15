@@ -21,6 +21,7 @@ from puripuly_heart.core.overlay.furigana import reading_segments
 from puripuly_heart.core.overlay.protocol import (
     OverlayPresentationBlock,
     OverlayPresentationSnapshot,
+    ReplyOption,
 )
 from puripuly_heart.ui.desktop_overlay_surface.contract import (
     _DESKTOP_CAPTION_BACKGROUND_RGB,
@@ -265,6 +266,73 @@ def _apply_caption_column_geometry(ft: Any, column: Any, plan: DesktopCaptionPla
     column.spacing = plan.slot_gap
 
 
+def _layout_replies(
+    ft: Any, plan: DesktopCaptionPlan, column: Any, divider: Any, rail: Any
+) -> None:
+    options = next((slot.reply_options for slot in reversed(plan.slots) if slot.reply_options), ())
+    rail.visible = bool(options)
+    column.scale = None
+    column.offset = None
+    if not options:
+        rail.content = None
+        return
+    two = len(plan.slots) > 1
+    if two:
+        column.scale = ft.Scale(scale=0.62, alignment=ft.Alignment.TOP_CENTER)
+        if plan.speaker_divider:
+            divider.top *= 0.62
+    elif plan.lower_slot:
+        column.offset = ft.Offset(0, -plan.slot_pitch / plan.window_height)
+    height = plan.window_height * (0.35 if two else 0.42)
+    gap = max(4, plan.window_width * 0.008)
+    width = (plan.window_width - gap * (len(options) + 1)) / len(options)
+    rail.left = gap
+    rail.right = gap
+    rail.height = height
+    rail.bottom = plan.window_height * 0.025
+    rail.content = ft.Row(
+        spacing=gap,
+        controls=[
+            _reply_card(ft, option, width, height, index) for index, option in enumerate(options)
+        ],
+    )
+
+
+def _reply_card(ft: Any, option: ReplyOption, width: float, height: float, index: int) -> Any:
+    accent = ("#FFABC1", "#8CE4DE", "#C8B6FF")[index]
+
+    def label(value: str, fraction: float, color: str, bold: bool = False):
+        units = max(1, _estimated_caption_line_width(value, 1.0))
+        return ft.Text(
+            value,
+            size=min(height * fraction, width * 0.88 / units),
+            color=color,
+            font_family=_DESKTOP_CAPTION_FONT_FAMILY,
+            weight=ft.FontWeight.BOLD if bold else ft.FontWeight.W_500,
+            text_align=ft.TextAlign.CENTER,
+            no_wrap=True,
+        )
+
+    labels = [label(option.text, 0.246, "#FFFAFD", True)]
+    if option.pronunciation:
+        labels.append(label(option.pronunciation, 0.16, accent))
+    labels.append(label(option.meaning, 0.181, "#E5DEEF"))
+    return ft.Container(
+        width=width,
+        height=height,
+        bgcolor="#F21F1B2A",
+        border_radius=height * 0.14,
+        border=ft.Border.all(max(1, height / 90), "#80" + accent[1:]),
+        alignment=ft.Alignment.CENTER,
+        content=ft.Column(
+            controls=labels,
+            tight=True,
+            spacing=0,
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+        ),
+    )
+
+
 def build_desktop_caption_surface(plan: DesktopCaptionPlan) -> Any:
     """Build no-outline fixed-slot Flet caption controls from a caption plan."""
 
@@ -296,6 +364,10 @@ def build_desktop_caption_surface(plan: DesktopCaptionPlan) -> Any:
         speaker_divider = ft.Container()
         _apply_speaker_divider(ft, speaker_divider, plan)
         stack_controls.append(speaker_divider)
+    if any(slot.reply_options for slot in plan.slots):
+        rail = ft.Container()
+        _layout_replies(ft, plan, column, speaker_divider if plan.speaker_divider else None, rail)
+        stack_controls.append(rail)
     return ft.Container(
         content=ft.Stack(
             controls=stack_controls,
@@ -679,6 +751,7 @@ def _caption_slots_for_snapshot(
                 lines=lines,
                 secondary_enabled=block.secondary_enabled,
                 active=block.block_variant in {"active_self", "active_peer"},
+                reply_options=block.reply_options,
             )
         )
     return tuple(slots)
@@ -1674,8 +1747,9 @@ def _build_retained_desktop_caption_surface(
         tight=True,
     )
     speaker_divider = ft.Container()
+    reply_rail = ft.Container(visible=False)
     caption_stack = ft.Stack(
-        controls=[full_background, slot_column, speaker_divider],
+        controls=[full_background, slot_column, speaker_divider, reply_rail],
         alignment=ft.Alignment.CENTER,
     )
     caption_surface = ft.Container(
@@ -1729,6 +1803,7 @@ def _build_retained_desktop_caption_surface(
         secondary_texts=tuple(secondary_texts),
         empty_lock_action=empty_lock_action,
         speaker_divider=speaker_divider,
+        reply_rail=reply_rail,
     )
     _apply_retained_desktop_caption_plan(ft, model, plan, empty_lock_label=empty_lock_label)
     return model
@@ -1840,6 +1915,7 @@ def _apply_retained_desktop_caption_plan(
             fallback_font_size=plan.secondary_font_size,
         )
     _apply_speaker_divider(ft, model.speaker_divider, plan)
+    _layout_replies(ft, plan, model.slot_column, model.speaker_divider, model.reply_rail)
     show_empty_lock = plan.full_window_background_visible and not plan.slots
     model.empty_lock_action.visible = show_empty_lock
     model.empty_lock_action.text = empty_lock_label if show_empty_lock else ""

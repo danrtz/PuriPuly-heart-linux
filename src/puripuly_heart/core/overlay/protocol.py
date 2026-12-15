@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from puripuly_heart.core.readings import ReadingAnnotation
 
@@ -17,6 +17,26 @@ SpeakerStyle = Literal["gray", "gold", "cyan", "coral", "blue"]
 # `active_peer` remains a reserved compatibility/fallback variant. Normal
 # product peer rows are primary-visible only after translation arrival.
 BlockVariant = Literal["active_self", "active_peer", "finalized"]
+
+
+class ReplyOption(NamedTuple):
+    text: str
+    pronunciation: str
+    meaning: str
+
+
+def _reply_options(data: object) -> tuple[ReplyOption, ...]:
+    if not isinstance(data, list) or len(data) > 3:
+        return ()
+    return tuple(
+        ReplyOption(*row)
+        for row in data
+        if isinstance(row, list)
+        and len(row) == 3
+        and all(isinstance(value, str) and len(value) <= 140 for value in row)
+        and row[0].strip()
+        and row[2].strip()
+    )
 
 
 class RuntimeStopReason(StrEnum):
@@ -87,6 +107,7 @@ class OverlayPresentationBlock:
     secondary_reading_eligible: bool = False
     primary_reading_text: str | None = None
     secondary_reading_text: str | None = None
+    reply_options: tuple[ReplyOption, ...] = ()
     direct_voice_is_current: Callable[[], bool] | None = field(
         default=None, compare=False, repr=False
     )
@@ -102,6 +123,8 @@ class OverlayPresentationBlock:
             "secondary_text": self.secondary_text,
             "secondary_enabled": self.secondary_enabled,
         }
+        if self.reply_options:
+            payload["reply_options"] = [list(option) for option in self.reply_options]
         if self.primary_ruby:
             payload["primary_ruby"] = [segment.to_dict() for segment in self.primary_ruby]
         if self.secondary_ruby:
@@ -205,6 +228,11 @@ class OverlayPresentationBlock:
             secondary_reading_text=secondary_group[0],
             secondary_readings=secondary_group[1],
             secondary_reading_eligible=secondary_group[2],
+            reply_options=(
+                _reply_options(data.get("reply_options"))
+                if channel == "peer" and block_variant == "finalized"
+                else ()
+            ),
         )
 
 

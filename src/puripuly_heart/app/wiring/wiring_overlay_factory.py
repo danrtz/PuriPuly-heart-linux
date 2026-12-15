@@ -44,6 +44,8 @@ def overlay_runtime_intent_from_vnext(
         show_translation=overlay.show_translation,
         show_peer_original=overlay.show_peer_original,
         japanese_furigana=overlay.japanese_furigana,
+        conversation_assist=overlay.conversation_assist,
+        assist_preferences=overlay.assist_preferences,
         vr_compatibility_mode=overlay.vr_compatibility_mode,
         calibration=overlay.calibration.to_dict(),
         desktop_overlay_options=_desktop_overlay_options_from_vnext(

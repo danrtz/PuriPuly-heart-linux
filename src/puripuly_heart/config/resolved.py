@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias, cast
 
+from puripuly_heart.config.assist_preferences import AssistPreferences
+
 RuntimeChannel: TypeAlias = Literal["self", "peer"]
 RUNTIME_CHANNEL_SELF: Final[RuntimeChannel] = "self"
 RUNTIME_CHANNEL_PEER: Final[RuntimeChannel] = "peer"
@@ -454,6 +456,8 @@ class ResolvedOverlayConfig:
     calibration: Mapping[str, ResolvedOptionValue]
     desktop_overlay_options: Mapping[str, ResolvedOptionValue]
     japanese_furigana: bool = False
+    conversation_assist: bool = False
+    assist_preferences: AssistPreferences = AssistPreferences()
     vr_compatibility_mode: bool = False
 
     def __post_init__(self) -> None:

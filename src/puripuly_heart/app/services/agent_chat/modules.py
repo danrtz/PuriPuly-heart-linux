@@ -85,6 +85,7 @@ MODULE_FIELDS = {
         "overlay.translation.enabled",
         "overlay.peer_original.enabled",
         "overlay.furigana.enabled",
+        "overlay.assist.enabled",
         "overlay.vr_compatibility_mode",
         "overlay.background_alpha",
         "overlay.swap_caption_languages",

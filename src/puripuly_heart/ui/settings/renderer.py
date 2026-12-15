@@ -224,7 +224,9 @@ def compose_settings_overlay_surface(
             *(
                 (
                     compose_settings_triple_row(
-                        slots.furigana, placeholder_factory(), placeholder_factory()
+                        slots.furigana,
+                        slots.conversation_assist or placeholder_factory(),
+                        slots.assist_profile or placeholder_factory(),
                     ),
                 )
                 if slots.furigana is not None

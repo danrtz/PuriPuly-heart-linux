@@ -20,6 +20,8 @@ pub struct ReadingSpan {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(from = "WireReadings")]
 pub struct CaptionReadings {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reply_options: Vec<[String; 3]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_reading_text: Option<Arc<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -36,6 +38,8 @@ pub struct CaptionReadings {
 
 #[derive(Deserialize)]
 struct WireReadings {
+    #[serde(default, deserialize_with = "optional_field")]
+    reply_options: Vec<[String; 3]>,
     primary_reading_text: Option<serde_json::Value>,
     secondary_reading_text: Option<serde_json::Value>,
     primary_readings: Option<serde_json::Value>,
@@ -60,6 +64,7 @@ impl From<WireReadings> for CaptionReadings {
         );
         Self {
             primary_reading_text,
+            reply_options: wire.reply_options,
             primary_readings,
             primary_reading_eligible,
             secondary_reading_text,
@@ -112,6 +117,13 @@ impl CaptionReadings {
     }
 
     pub(crate) fn validate(&mut self, primary: &str, secondary: &str, finalized_peer: bool) {
+        if !finalized_peer || self.reply_options.len() > 3 {
+            self.reply_options.clear();
+        }
+        self.reply_options.retain(|row| {
+            !row[0].trim().is_empty() && !row[2].trim().is_empty()
+                && row.iter().all(|s| s.chars().count() <= 140 && !s.contains(char::is_control))
+        });
         for (ordinary, alternate, spans, eligible) in [
             (
                 primary,

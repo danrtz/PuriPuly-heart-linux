@@ -7,10 +7,12 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 from uuid import UUID
 
+from puripuly_heart.config.assist_preferences import AssistPreferences
 from puripuly_heart.config.overlay_calibration import OverlayCalibration
 from puripuly_heart.core.clock import Clock, SystemClock
 from puripuly_heart.core.readings import ReadingService
 
+from .conversation_assist import ConversationAssist
 from .furigana import japanese_readings
 from .peer_caption_layout import peer_fragment_reading_budget
 from .presenter_acceptance import PresenterAcceptanceLedger
@@ -104,6 +106,9 @@ class OverlayPresenter(OverlaySink):
     show_translation: bool = True
     show_peer_original: bool = True
     japanese_furigana: bool = False
+    conversation_assist: bool = False
+    assist_preferences: AssistPreferences = AssistPreferences()
+    _assist: ConversationAssist | None = field(init=False, default=None)
     translation_enabled: bool = True
     native_retry_enabled: bool = False
     task_factory: Any | None = None
@@ -229,6 +234,8 @@ class OverlayPresenter(OverlaySink):
         }
 
     def reset_scene(self) -> None:
+        if self._assist:
+            self._assist.reset()
         self._reset_readings()
         self._peer_lineage_scene = object()
         self._cancel_all_expiration_tasks()
@@ -251,6 +258,9 @@ class OverlayPresenter(OverlaySink):
         )
 
     async def clear_for_runtime_detach(self) -> None:
+        if self._assist:
+            await self._assist.close()
+            self._assist = None
         reading_task = self._reset_readings()
         if reading_task is not None:
             await asyncio.gather(reading_task, return_exceptions=True)
@@ -714,6 +724,14 @@ class OverlayPresenter(OverlaySink):
             and event.peer_lineage_revision is not None
             and event.peer_lineage_revision.attribution_only
         )
+        if (
+            changed
+            and not attribution_only
+            and self.conversation_assist
+            and self.show_translation
+            and self.translation_enabled
+        ):
+            self._start_assist().observe(event)
         if changed or expired:
             await self._publish_if_changed(
                 admit_peer=event.channel != "self" and not attribution_only,
@@ -799,15 +817,45 @@ class OverlayPresenter(OverlaySink):
                 )
             await self._publish_if_changed()
 
+    def _start_assist(self) -> ConversationAssist:
+        if self._assist is None:
+            self._assist = ConversationAssist(
+                self._refresh_assist, preferences=self.assist_preferences
+            )
+            self._assist.start()
+        return self._assist
+
+    async def _refresh_assist(self) -> None:
+        async with self._ownership_transition_lock:
+            if self._assist is not None and not self._closing and not self._closed:
+                await self._publish_if_changed(admit_peer=False)
+
     async def update_display_preferences(
         self,
         *,
         show_translation: bool,
         show_peer_original: bool,
         japanese_furigana: bool | None = None,
+        conversation_assist: bool | None = None,
+        assist_preferences: AssistPreferences | None = None,
     ) -> None:
         async with self._ownership_transition_lock:
             next_show_translation = bool(show_translation)
+            previous_assist = self.conversation_assist
+            changed_preferences = (
+                assist_preferences is not None and self.assist_preferences != assist_preferences
+            )
+            if assist_preferences is not None and changed_preferences:
+                self.assist_preferences = assist_preferences
+                if self._assist is not None:
+                    self._assist.configure(assist_preferences)
+            if conversation_assist is not None:
+                self.conversation_assist = conversation_assist
+            if self.conversation_assist and next_show_translation:
+                self._start_assist()
+            elif self._assist is not None:
+                await self._assist.close()
+                self._assist = None
             next_show_peer_original = bool(show_peer_original)
             next_furigana = (
                 self.japanese_furigana if japanese_furigana is None else japanese_furigana
@@ -816,6 +864,8 @@ class OverlayPresenter(OverlaySink):
                 next_show_translation == self.show_translation
                 and next_show_peer_original == self.show_peer_original
                 and next_furigana == self.japanese_furigana
+                and self.conversation_assist == previous_assist
+                and not changed_preferences
             ):
                 return
             self.show_translation = next_show_translation
@@ -829,6 +879,8 @@ class OverlayPresenter(OverlaySink):
             if next_enabled == self.translation_enabled:
                 return
             self.translation_enabled = next_enabled
+            if not next_enabled and self._assist:
+                self._assist.reset()
             self._reconcile_peer_views(
                 entry
                 for entry in tuple(self._entries.values())
@@ -1248,6 +1300,18 @@ class OverlayPresenter(OverlaySink):
                 for key, block in rendered_entries
             ]
         rendered_entries = self._reading_blocks(rendered_entries)
+        if self._assist is not None:
+            for index in range(len(rendered_entries) - 1, -1, -1):
+                key, block = rendered_entries[index]
+                if block.channel != "peer" or block.block_variant != "finalized":
+                    continue
+                entry = self._presentation_state.display_entry(key)
+                options = self._assist.options_for(
+                    (entry.peer_parent_id if entry else None) or key[1]
+                )
+                if options:
+                    rendered_entries[index] = key, replace(block, reply_options=options)
+                    break
         speaker_divider = self._speaker_divider(rendered_entries)
         next_blocks = [block for _, block in rendered_entries]
         self_scene_changed = (

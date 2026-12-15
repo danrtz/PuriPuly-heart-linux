@@ -10,6 +10,7 @@ from puripuly_heart.config.alibaba_connection import (
     AlibabaRegionalSettings,
     resolve_alibaba_connection,
 )
+from puripuly_heart.config.assist_preferences import AssistPreferences
 from puripuly_heart.config.llm_profiles import (
     OPENROUTER_CREDENTIAL_SOURCE_BYOK,
     OPENROUTER_CREDENTIAL_SOURCE_MANAGED,
@@ -918,6 +919,8 @@ class OverlayRuntimeIntent:
     show_translation: bool = True
     show_peer_original: bool = True
     japanese_furigana: bool = False
+    conversation_assist: bool = False
+    assist_preferences: AssistPreferences = AssistPreferences()
     vr_compatibility_mode: bool = False
     calibration: Mapping[str, ResolvedOptionValue] = field(default_factory=_empty_options)
     desktop_overlay_options: Mapping[str, ResolvedOptionValue] = field(
@@ -1464,6 +1467,8 @@ def resolve_overlay_config(intent: OverlayRuntimeIntent) -> ResolvedOverlayConfi
         show_translation=intent.show_translation,
         show_peer_original=intent.show_peer_original,
         japanese_furigana=intent.japanese_furigana,
+        conversation_assist=intent.conversation_assist,
+        assist_preferences=intent.assist_preferences,
         vr_compatibility_mode=intent.vr_compatibility_mode,
         calibration=intent.calibration,
         desktop_overlay_options=intent.desktop_overlay_options,

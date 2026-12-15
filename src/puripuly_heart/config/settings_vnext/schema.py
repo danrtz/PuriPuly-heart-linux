@@ -12,6 +12,7 @@ from datetime import date
 from typing import Final, Literal
 
 from puripuly_heart.config.alibaba_connection import AlibabaRegionalSettings, normalize_api_host
+from puripuly_heart.config.assist_preferences import AssistPreferences
 from puripuly_heart.config.audio_host_api import (
     LINUX_AUDIO_HOST_API,
     WINDOWS_WASAPI_COMPATIBILITY_HOST_API,
@@ -746,6 +747,8 @@ class OverlayIntent:
     show_translation: bool = True
     show_peer_original: bool = True
     japanese_furigana: bool = False
+    conversation_assist: bool = False
+    assist_preferences: AssistPreferences = AssistPreferences()
     vr_compatibility_mode: bool = False
     calibration: OverlayCalibration = field(default_factory=OverlayCalibration)
     desktop_flet: DesktopFletOverlayIntent = field(default_factory=DesktopFletOverlayIntent)

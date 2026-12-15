@@ -1890,6 +1890,7 @@ class OverlayPresentationState:
             block.secondary_enabled,
             block.primary_ruby,
             block.secondary_ruby,
+            block.reply_options,
             block.primary_language,
             block.secondary_language if block.secondary_enabled else None,
             block.update_id if include_translation_metadata else None,
