@@ -824,3 +824,104 @@ async def test_frustration_rejects_blame_and_near_identical_reactions():
     model._lines = lines
     rows = await model.generate([("peer", "最高、また落ちたよ")], "ja", "en")
     assert [r.text for r in rows] == ["それはきついね"]
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("週末に一緒に遊ばない？", ("何時", "予定", "やめとく")),
+        ("もう寝るね、おやすみ", ("おやすみ", "夢", "また")),
+        ("その声ちょっとドキドキする", ("照れ", "ありがとう", "褒め")),
+        ("初めてで緊張しています", ("緊張", "ゆっくり")),
+    ],
+)
+async def test_distinct_direct_replies_need_no_inference(source, expected):
+    model = LocalReplyModel()
+    model._lines = Mock(side_effect=AssertionError("unexpected generation"))
+    rows = await model.generate([("peer", source)], "ja", "en")
+    assert len(rows) == len(expected)
+    assert all(cue in row.text and row.meaning for cue, row in zip(expected, rows, strict=True))
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (
+            ReplyOption("ありがとう、うれしい！", "", "Thanks, that makes me happy."),
+            ReplyOption("ありがとう、嬉しいよ", "ありがとう、うれしいよ", "Thanks, I'm happy."),
+        ),
+        (
+            ReplyOption("うん、おやすみ！", "", "Good night."),
+            ReplyOption("おやすみー", "", "Sleep tight."),
+        ),
+        (ReplyOption("没事，慢慢来", "", "Take it easy."), ReplyOption("没事", "", "It's fine.")),
+        (
+            ReplyOption("Pas de souci", "", "No worries."),
+            ReplyOption("C’est rien", "", "No big deal."),
+        ),
+        (
+            ReplyOption("どうしますか", "", "What shall we do"),
+            ReplyOption("行きますか", "", "Shall we go"),
+        ),
+    ],
+)
+def test_spoken_duplicates_and_second_questions_are_suppressed(first, second):
+    assert not distinct(second, (first,), "雑談")
+
+
+async def test_generated_alternatives_are_independent_and_use_one_request():
+    model = LocalReplyModel()
+    calls = []
+
+    async def lines(system, body, limit, **kwargs):
+        calls.append(body)
+        yield "どういたしまして|You're welcome."
+        yield "他にどうですか？|Anything else?"
+        yield "気づいてくれたんだ！|You noticed!"
+
+    model._lines = lines
+    rows = await model.generate([("peer", "その服似合ってるね")], "ja", "en")
+    assert len(calls) == 1
+    assert calls[0]["already_suggested"] == [r.text for r in rows[:2]]
+    assert rows[-1].text == "気づいてくれたんだ！"
+
+
+async def test_disbelief_and_reversed_hobby_questions_do_not_fill_slots():
+    model = LocalReplyModel(AssistPreferences(interests="guitar"))
+
+    async def lines(system, body, limit, **kwargs):
+        if "my_interests" in body:
+            yield "ギターを弾きます|I play guitar."
+            yield "ギターは楽しいですか|Is guitar fun"
+            yield "そちらは？|How about you?"
+        else:
+            yield "え、本当に受かったの？|Did you really pass?"
+
+    model._lines = lines
+    rows = await model.generate([("peer", "趣味は何ですか？")], "ja", "en")
+    assert [r.text for r in rows] == ["ギターを弾きます", "そちらは？"]
+    rows = await model.generate([("peer", "試験に受かったよ！")], "ja", "en")
+    assert len(rows) == 2 and all("?" not in r.meaning for r in rows)
+
+
+async def test_preference_question_does_not_choose_a_favorite_without_context():
+    model = LocalReplyModel()
+    rows = await model.generate([("peer", "犬と猫、どっちが好き？")], "ja", "en")
+    assert len(rows) == 2
+    assert all("犬" not in row.text and "猫" not in row.text for row in rows)
+
+
+async def test_alternatives_for_a_statement_add_something_new():
+    model = LocalReplyModel()
+    rows = await model.generate([("peer", "泳ぐのが好きなんだ")], "ja", "en")
+    assert len(rows) == 2 and "どんなところ" in rows[0].text
+    assert not distinct(
+        ReplyOption("友達と喧嘩したんだね", "", "You fought with your friend."),
+        rows,
+        "友達とけんかしちゃった",
+    )
+    assert distinct(
+        ReplyOption("そんなこともできるんだね", "", "That's another skill!"),
+        rows,
+        "友達とけんかしちゃった",
+    )
