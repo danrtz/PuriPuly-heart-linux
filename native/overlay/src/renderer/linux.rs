@@ -219,8 +219,21 @@ impl LinuxCaptionRenderer {
         two_turns: bool,
     ) -> Result<(), CaptionRenderError> {
         let gap = width * 0.008;
-        let w = (width - gap * (rows.len() as f64 + 1.0)) / rows.len() as f64;
         let h = height * if two_turns { 0.35 } else { 0.42 };
+        let mut count = rows.len();
+        let minimum = (h * 0.115) as f32;
+        while count > 1 {
+            let room = (width - gap * (count + 1) as f64) * 0.89 / count as f64;
+            if rows[..count].iter().flatten().filter(|s| !s.is_empty()).all(|line| {
+                let layout = self.layout(line, None, minimum, -1.0, minimum * 1.35, 1);
+                f64::from(layout.pixel_extents().0.width()) <= room
+            }) {
+                break;
+            }
+            count -= 1;
+        }
+        let rows = &rows[..count];
+        let w = (width - gap * (count + 1) as f64) / count as f64;
         let top = height * 0.975 - h;
         let radius = h * 0.14;
         let ctx = self.context.clone();
@@ -676,6 +689,20 @@ mod tests {
         block.readings.reply_options.clear();
         let cleared = renderer.render_blocks(vec![block]).unwrap().pixels().unwrap();
         assert!(original == cleared);
+    }
+
+    #[test]
+    fn oversized_later_readings_keep_the_first_option_legible() {
+        let renderer = CaptionRenderer::new().unwrap();
+        let mut block = CaptionBlock::new("peer", "Talk later?");
+        block.readings.reply_options = vec![["またね".into(), "".into(), "See you!".into()]];
+        let first = renderer.render_blocks(vec![block.clone()]).unwrap().pixels().unwrap();
+        block.readings.reply_options.push(["二".into(), "あ".repeat(138), "Second".into()]);
+        let limited = renderer.render_blocks(vec![block.clone()]).unwrap().pixels().unwrap();
+        assert!(first == limited);
+        block.readings.reply_options[1][1] = "に".into();
+        let both = renderer.render_blocks(vec![block]).unwrap().pixels().unwrap();
+        assert!(first != both);
     }
 
     #[test]

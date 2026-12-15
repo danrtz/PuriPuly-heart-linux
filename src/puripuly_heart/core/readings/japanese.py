@@ -431,8 +431,30 @@ _WEEK_RANGE = re.compile(
 )
 
 
+_FOOD = re.compile(
+    r"スープ|カレー|ラーメン|キムチ|料理|唐辛子|調味料|香辛料|麻婆|ソース|わさび|担々麺|味付け|食べ|辛い(?:味|物|もの|のが苦手|の苦手)"
+)
+
+
+def spicy_context(text: str, start: int) -> bool:
+    local = (
+        re.split(r"[。！？!?\n]", text[:start])[-1][-14:]
+        + re.split(r"[。！？!?\n]", text[start:])[0][:16]
+    )
+    return bool(
+        _FOOD.search(local)
+        and not re.search(
+            r"辛い(?:話|時|経験|日|気持ち|仕事)|(?:作る|食べる|飲む|待つ|する)の(?:が|は)辛", local
+        )
+    )
+
+
 def _contextual(text: str, start: int, base: str, reading: str, previous: str) -> str:
     end = start + len(base)
+    if base == "何時ごろ" and not text.endswith("何", 0, start):
+        return "なんじごろ"
+    if base.startswith("辛") and reading.startswith("つら") and spicy_context(text, start):
+        return "から" + reading[2:]
     for kana, contexts in _FOLLOWING.get(base, ()):
         if text.startswith(contexts, end):
             return kana
