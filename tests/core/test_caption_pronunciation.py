@@ -26,9 +26,35 @@ def guide(converter, text, language):
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
+        ("私は日本にいます", "わたしはにほんにいます"),
+        ("私生活", "しせいかつ"),
+        ("日本一", "にっぽんいち"),
+        ("何してる？", "なにしてる？"),
+        ("何か月", "なんかげつ"),
+        ("何も聞こえない", "なにもきこえない"),
+        ("空の箱", "からのはこ"),
+        ("空の色", "そらのいろ"),
+        ("人気のない道", "ひとけのないみち"),
+        ("人気の店", "にんきのみせ"),
+        ("窓が開く", "まどがあく"),
+        ("本を開く", "ほんをひらく"),
+        ("気に入った", "きにいった"),
+        ("株式会社", "かぶしきがいしゃ"),
+        ("お風呂", "おふろ"),
+        ("露天風呂", "ろてんぶろ"),
+        ("誕生日", "たんじょうび"),
+        ("日曜日", "にちようび"),
+        ("月曜日", "げつようび"),
+        ("何曜日", "なんようび"),
+        ("六回", "ろっかい"),
+        ("三階", "さんがい"),
+        ("六個", "ろっこ"),
+        ("十冊", "じゅっさつ"),
+        ("八歳", "はっさい"),
+        ("三杯", "さんばい"),
         ("日本人ですか？", "にほんじんですか？"),
         ("中国人と韓国人", "ちゅうごくじんとかんこくじん"),
-        ("日本人形", "にっぽんにんぎょう"),
+        ("日本人形", "にほんにんぎょう"),
         ("日本 人", "にっぽん にん"),
         ("四月一日", "しがつついたち"),
         ("４月１日", "しがつついたち"),
@@ -65,6 +91,14 @@ def test_japanese_guides_agree(converter, text, expected):
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
+        ("你說得對", "nǐshuōdeduì"),
+        ("我得去", "wǒděiqù"),
+        ("得到", "dédào"),
+        ("看一下", "kànyíxià"),
+        ("想一想", "xiǎngyixiǎng"),
+        ("第一名", "dìyīmíng"),
+        ("不会", "búhuì"),
+        ("你好！一楼", "nǐhǎo！yìlóu"),
         ("銀行行長", "yínhánghángzhǎng"),
         ("重慶", "chóngqìng"),
         ("音樂", "yīnyuè"),
@@ -82,3 +116,27 @@ def test_mandarin_preserves_original_script(converter, text, expected):
 def test_decomposed_korean_keeps_offsets(converter, language):
     text = "🎧 " + unicodedata.normalize("NFD", "같이") + "! 서울"
     assert guide(converter, text, language) == "🎧 gachi! seoul"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("닫히다", "dachida"),
+        ("굳히다", "guchida"),
+        ("잡혀", "japyeo"),
+        ("입히다", "ipida"),
+        ("막히다", "makida"),
+        ("같이", "gachi"),
+        ("꽃잎", "kkonnip"),
+        ("알약", "allyak"),
+        ("담요", "damnyo"),
+        ("청담요양원", "cheongdamyoyang-won"),
+        ("서울역", "seoullyeok"),
+        ("학여울", "hangnyeoul"),
+        ("깻잎", "kkaennip"),
+        ("한여름", "hannyeoreum"),
+    ],
+)
+def test_korean_sound_changes(converter, text, expected):
+    for form in ("NFC", "NFD"):
+        assert guide(converter, unicodedata.normalize(form, text), "ko") == expected
