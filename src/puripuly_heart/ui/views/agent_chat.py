@@ -31,6 +31,7 @@ from puripuly_heart.ui.agent_chat_model import (
     response_handoff,
     select_left,
 )
+from puripuly_heart.ui.components.history_caption import history_caption
 from puripuly_heart.ui.components.power_button import PowerButton
 from puripuly_heart.ui.flet_runtime import (
     control_page,
@@ -38,7 +39,6 @@ from puripuly_heart.ui.flet_runtime import (
     run_control_method,
     update_control_if_mounted,
 )
-from puripuly_heart.ui.fonts import font_for_language
 from puripuly_heart.ui.i18n import provider_label, t
 from puripuly_heart.ui.motion import press
 from puripuly_heart.ui.scroll_controls import PuriScrollView
@@ -1634,43 +1634,7 @@ class AgentChatView(ft.Row):
         ruby = reading_segments(text, parts)
         if not ruby and self._history_furigana:
             ruby = japanese_readings(text, language)
-        family = font_for_language(language)
-        if not ruby:
-            return ft.Text(text, size=size, color=color, font_family=family)
-        reading_size = max(15, size * 0.75)
-        rows: list[list[ft.Control]] = [[]]
-        for segment in ruby:
-            units = (
-                [(segment.text, segment.reading)]
-                if segment.reading
-                else [(char, "") for char in segment.text]
-            )
-            for base, reading in units:
-                if base in {"\n", "\r"}:
-                    if base == "\n":
-                        rows.append([])
-                    continue
-                rows[-1].append(
-                    ft.Column(
-                        [
-                            ft.Text(base, size=size, color=color, font_family=family),
-                            ft.Text(
-                                reading or " ",
-                                size=reading_size,
-                                color=color,
-                                font_family=family,
-                            ),
-                        ],
-                        spacing=0,
-                        tight=True,
-                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                    )
-                )
-        return ft.Column(
-            [ft.Row(cells, wrap=True, spacing=0, run_spacing=4) for cells in rows],
-            spacing=4,
-            tight=True,
-        )
+        return history_caption(text, language, size, color, ruby)
 
     def _history_text(self, text: ft.Text, *, animated: bool) -> ft.Container:
         if animated:

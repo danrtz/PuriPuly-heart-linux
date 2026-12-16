@@ -4,7 +4,7 @@ import sys
 
 import flet as ft
 
-if sys.platform.startswith("linux"):
+if sys.platform == "darwin" or sys.platform.startswith("linux"):
     PuriListView = ft.ListView
     PuriCaptionColumn = ft.Column
 

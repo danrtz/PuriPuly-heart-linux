@@ -9,7 +9,7 @@ from puripuly_heart.ui.foundation.tokens import (
     FoundationPaletteTokens,
 )
 
-MAIN_WINDOW_THEME_SUPPORTED = sys.platform == "win32" or sys.platform.startswith("linux")
+MAIN_WINDOW_THEME_SUPPORTED = sys.platform in ("win32", "darwin") or sys.platform.startswith("linux")
 _LIGHT = FOUNDATION_DESIGN_TOKENS.palette
 COLOR_BACKGROUND = _LIGHT.background
 
