@@ -1,12 +1,16 @@
 # PuriPuly Heart for Mac
 
-A local Apple Silicon desktop port of PuriPuly Heart 2.14.0. The main window uses the project's Python and Flet interface. The Mac host handles audio, permissions, the menu bar, Keychain and the floating window. Run it directly on macOS, outside Obelisk.
+An Apple Silicon desktop port of PuriPuly Heart 2.14.0. The main window uses the project's Python and Flet interface. The Mac host handles audio, permissions, the menu bar, Keychain and the floating window. Run it directly on macOS, outside Obelisk.
+
+[Build from source](#build-from-source) · [Settings and usage](#use-it) · [Validation](Validation.md) · [Linux branch](https://github.com/danrtz/PuriPuly-heart-ports/tree/linux-port)
+
+![PuriPuly Heart on macOS with English and Japanese selected](Dashboard.png)
 
 **Open PuriPuly Heart.app** to go directly to the same TALK, LISTEN, TRANS and CAPTIONS dashboard as the other desktop versions. You can type a private translation right away. The first translation loads the models. No sign-in, Python installation, model download or server is required to run the built app.
 
 This build targets macOS 15 or later on Apple Silicon. It was tested locally on one M2 Pro. It is ad hoc signed for local testing. It has no Developer ID signature or notarization. See [test results and limitations](Validation.md) before using live audio or sending anything.
 
-The local delivery includes the app and a read-only disk image of the same build. For a clean installation, quit the running copy, open the disk image, and copy **PuriPuly Heart.app** to Applications. The app is self-contained. You only need one copy to run it.
+This branch distributes the source. Build the app locally and copy **PuriPuly Heart.app** to Applications before granting recording permissions.
 
 ## Use it
 
@@ -32,26 +36,27 @@ The Mac host checks the selected audio process, default devices and frame arriva
 Use an arm64 Mac with the Xcode command line tools and Swift 6, plus `uv`. A first build needs network access to Python packages, the pinned Flet release and three model snapshots. Keep staging and signing outside cloud-synced folders. The build needs an unused destination.
 
 ```bash
-git switch macos-port
+git clone --branch macos-port https://github.com/danrtz/PuriPuly-heart-ports.git
+cd PuriPuly-heart-ports
 build_root="$(mktemp -d /private/tmp/PuriPuly.XXXXXXXX)"
 app="$build_root/PuriPuly Heart.app"
 bash macOS/Tools/build.sh "$build_root/stage" "$app"
-open "$app"
+open -R "$app"
 ```
 
 The script installs a private CPython 3.14.10 runtime, stages the locked subset of Python packages, verifies the model artifacts against pinned revisions and checks the Flet archive's SHA-256. It moves the MLX Whisper word-timing import into its optional branch in the staged package. The app does not request word timestamps. This avoids shipping Torch, SciPy, Numba and LLVM just for that optional path. It builds arm64 Swift, selects native arm64 slices from the desktop client and signs and verifies the bundle. Move the completed bundle to a stable location before granting recording permissions. Keep the app intact when copying it. A file provider can add Finder metadata that interferes with strict signature checks after copying.
 
 ## Reuse and updates
 
-This separate local repository preserves [upstream dev](https://github.com/kapitalismho/PuriPuly-heart/tree/dev) through `dcbcee17` and [linux-port](https://github.com/danrtz/PuriPuly-heart-linux/tree/linux-port) through `84fe7f8e`. Merge `69e1cdcc` has both histories. The two fetch remotes have disabled push URLs. No GitHub repository or pull request was created.
+The [shared fork](https://github.com/danrtz/PuriPuly-heart-ports) uses `linux-port` as its default branch. The `macos-port` branch includes [upstream dev](https://github.com/kapitalismho/PuriPuly-heart/tree/dev) through `dcbcee17` and [Linux](https://github.com/danrtz/PuriPuly-heart-ports/tree/linux-port) through `84fe7f8e`. Merge `69e1cdcc` preserved both histories.
 
 - [Engine/display.py](Engine/display.py) mounts the shared dashboard, shell, language selection, navigation, fonts, theme, About view and caption renderer. The conversation layout is adapted for the Mac host. [Settings](Sources/Settings.swift) and [floating captions](Sources/Caption.swift) use native Mac windows. There is one dashboard implementation.
 - [Engine/heart.py](Engine/heart.py) uses the Linux speech gate, reading converters and Conversation Assist. It replaces the Linux inference transport with MLX. The worker shares a single selected Qwen model between translation and replies. The two model sizes are bundled so changing quality needs no download.
 - [Studio](Sources/Studio.swift) owns session state. [Bridge](Sources/Bridge.swift) owns the process pipes, credential operations and outgoing OSC checks. [Audio](Sources/Audio.swift) isolates Core Audio taps and AVAudioEngine.
-- When updating, fetch each remote and merge into the Mac branch locally. Recheck [Flet integration](Engine/display.py), especially its private socket-server entry point and dashboard callbacks. Update the Flet Python pins, desktop archive and checksum together. Rerun [validation](Validation.md) after any changes to language identifiers, model adapters, Assist events, or the shared controls. Changes are inherited through merges and still need testing.
+- When updating, fetch this fork and the original project. Review upstream and Linux changes on the Mac branch before merging. Recheck [Flet integration](Engine/display.py), especially its private socket-server entry point and dashboard callbacks. Update the Flet Python pins, desktop archive and checksum together. Rerun [validation](Validation.md) after any changes to language identifiers, model adapters, Assist events, or the shared controls. Changes are inherited through merges and still need testing.
 
 ## Credits
 
-PuriPuly Heart is by salee and the original contributors. Linux implementation and improvements come from danrtz and the contributors credited in the retained history. See the [AGPL-3.0-or-later license](../LICENSE), [project notices](../src/puripuly_heart/data/THIRD_PARTY_NOTICES.txt), and [additional license texts](Licenses). The bundle includes those notices, package metadata, Flutter notices and model cards. The [model manifest](Tools/models.py) identifies the exact MLX Community conversions of OpenAI Whisper and Qwen3. This is a private local build. Review dependency and model redistribution terms before any publication.
+PuriPuly Heart is by salee and the original contributors. Linux implementation and improvements come from danrtz and the contributors credited in the retained history. See the [AGPL-3.0-or-later license](../LICENSE), [project notices](../src/puripuly_heart/data/THIRD_PARTY_NOTICES.txt), and [additional license texts](Licenses). The bundle includes those notices, package metadata, Flutter notices and model cards. The [model manifest](Tools/models.py) identifies the exact MLX Community conversions of OpenAI Whisper and Qwen3. Check the licenses of bundled dependencies and model weights before redistributing a binary build.
 
-The inherited root README and platform manuals still describe the Windows and Linux builds. The Mac entry point, permissions and inference differ from `docs/architecture.md`, `PRIVACY.md` and `docs/cli.md`. The Mac test and outbound-only OSC paths differ from `docs/verification.md` and `docs/vrchat-osc.md`. Use this README and the [Mac validation record](Validation.md) for this branch.
+The shared root README covers both ports. The inherited platform manuals describe the Windows and Linux builds. The Mac entry point, permissions and inference differ from `docs/architecture.md`, `PRIVACY.md` and `docs/cli.md`. The Mac test and outbound-only OSC paths differ from `docs/verification.md` and `docs/vrchat-osc.md`. Use this README and the [Mac validation record](Validation.md) for this branch.
